@@ -124,7 +124,7 @@ pub fn declarations() -> String {
         };
     }
     workspace_commands!(
-        open_project:OpenProjectRequest=>Project,open_recent:PathRequest=>Project,recent_projects:EmptyRequest=>Vec<RecentProject>,
+        startup_project_path:EmptyRequest=>Option<String>,open_project:OpenProjectRequest=>Project,open_recent:PathRequest=>Project,recent_projects:EmptyRequest=>Vec<RecentProject>,
         create_project:CreateProjectRequest=>ImportedProject,
         import_project_archive:PathRequest=>ImportedProject,export_project_archive:ProjectFileRequest=>(),import_image:ProjectFileRequest=>ImportedImage,
         review_encoding:PathRequest=>EncodingReview,preview_encoding:EncodingPreviewRequest=>String,convert_encoding:ConvertEncodingRequest=>ImportedProject,

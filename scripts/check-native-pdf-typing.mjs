@@ -298,7 +298,9 @@ try{
     requests.delete(message.id);
     if(message.error)call.reject(Error(message.error.message));else call.resolve(message.result);
   });
-  await until('document.querySelector(".line-hit")!==null','startup page');
+  await until('document.getElementById("home-example")!==null || document.querySelector(".line-hit")!==null','startup view');
+  if(await evaluate('document.getElementById("home-example")!==null'))await button('home-example');
+  await until('document.querySelector(".line-hit")!==null','example PDF');
   if(process.argv.includes('--line-boundaries')){
     await checkLineBoundaries();
   }else if(process.argv.includes('--full-report')){

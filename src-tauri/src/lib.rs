@@ -3,6 +3,7 @@ mod document_protocol;
 mod build_protocol;
 mod compile_transport;
 mod workspace_protocol;
+mod startup;
 #[cfg(feature = "typegen")]
 pub use document_protocol::bindings as protocol_bindings;
 
@@ -41,6 +42,12 @@ async fn preview_text_edit(
 ) -> Result<String, String> {
     let request=workspace_protocol::TextPreviewRequest{content,document,edits,spacing_edits};
     background(move||service::preview_edit_parameters(&request.content,&request.content,&request.document,&request.edits,&request.spacing_edits.unwrap_or_default())).await
+}
+
+#[tauri::command]
+fn startup_project_path() -> Option<String> {
+    let _request = workspace_protocol::EmptyRequest {};
+    startup::requested_tex_path(std::env::args_os().skip(1))
 }
 
 #[tauri::command]
@@ -430,6 +437,7 @@ pub fn run() {
             recent_projects,create_project,open_recent,import_project_archive,export_project_archive,review_encoding,preview_encoding,convert_encoding,import_image,
             describe_adapters,
             plan_adapter,
+            startup_project_path,
             open_project,
             save_document,
             copy_document,
