@@ -61,6 +61,7 @@ impl Fixture {
             cancel: job.map(|l| l.cancel.clone()).unwrap_or_default(),
             sequence: job.map(|l| l.id).unwrap_or(0),
             bytes: pdf.len() as u64,
+            inline_probe: Default::default(),
         });
         self.backend
             .builds
@@ -1065,6 +1066,7 @@ fn structured_inline_caret_shipped_real_engine_workflow() {
         let backend = &fixture.backend;
         let id = &project.id;
         let mut expected = source.to_owned();
+        let mut previous_build = None;
         for revision in 0..5 {
             let (prefix, first_glyph) = if revision < 2 { ("Best regards,", "B") }
                 else if revision == 2 { ("Unchanged heading.", "U") }
@@ -1095,8 +1097,16 @@ fn structured_inline_caret_shipped_real_engine_workflow() {
                     String::new()
                 }
             };
-            let baseline = backend.compile_document(id, revision, None, None, revision * 2 + 1).unwrap();
-            let artifact = backend.layout_build(&baseline.build_id).unwrap();
+            let baseline = match previous_build.take() {
+                Some(build_id) => build_id,
+                None => backend.compile_document(id, revision, None, None, revision * 2 + 1).unwrap().build_id,
+            };
+            let artifact = backend.layout_build(&baseline).unwrap();
+            let damaged_probe = revision == 1 && engine == "lualatex";
+            if damaged_probe {
+                let retained = artifact.inline_probe.get().unwrap();
+                fs::write(retained.directory.join(".out/preview.pdf"), b"changed probe").unwrap();
+            }
             let inspection = backend.inspect_layout(&artifact, None, &Cancellation::default())
                 .unwrap_or_else(|error| panic!("{engine} revision {revision} baseline inspection: {error}"));
             let glyph = inspection.view.glyphs.iter().find(|glyph| glyph.text == first_glyph).unwrap();
@@ -1113,13 +1123,27 @@ fn structured_inline_caret_shipped_real_engine_workflow() {
                 expected = planned.sources["main.tex"].clone();
             }
             let prepared = backend.document_prepare_visual(
-                id, revision, planned.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
+                id, revision, planned.sources, &baseline, Some(VisualOperation::Text { request }),
             ).unwrap();
             let candidate = backend.compile_document(id, revision, Some(&prepared.token), None, revision * 2 + 2)
                 .unwrap_or_else(|error| panic!("{engine} revision {revision} {error}"));
+            let probe_count = backend.builds.lock().unwrap().values()
+                .filter(|build| build.sequence == candidate.job_id && build.purpose == "verification")
+                .count();
+            assert_eq!(
+                probe_count,
+                if revision == 4 || (revision == 1 && !damaged_probe) { 1 } else { 2 },
+                "{engine} revision {revision}",
+            );
+            let edited = backend.layout_build(&candidate.build_id).unwrap();
+            assert!(edited.inline_probe.get().is_none());
             let committed = backend.document_commit(id, &prepared.token, &candidate.build_id).unwrap();
+            assert_eq!(edited.inline_probe.get().is_some(), revision != 4);
             assert_eq!(committed.sources, sources(&expected));
             assert_eq!(fs::read_to_string(&path).unwrap(), source);
+            if revision < 2 {
+                previous_build = Some(candidate.build_id);
+            }
         }
         assert_eq!(backend.document_history(id, 5, false).unwrap().revision, 6);
         println!("{engine}: shipped signature macro, hard-break join, literal punctuation, blank lines, and deletion");

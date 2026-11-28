@@ -638,6 +638,9 @@ impl Backend {
         slot.session
             .commit(pending.candidate, Origin::Canvas, None)
             .map_err(fail)?;
+        if let Some(approval) = pending.approval {
+            approval.retain_inline_probe();
+        }
         if let Some(mutation) = mutation { self.record_typing_recovery(id, slot, base, mutation); }
         Ok(slot.snapshot())
     }
