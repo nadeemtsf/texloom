@@ -537,16 +537,45 @@ impl Backend {
                 verify_reorder_order(new_order.iter().map(|index| bounds[*index].1))?;
                 private_builds.extend([before, after]);
             }
-            Policy::DirectText { marker, before_probe, after_probe, origin:Some(origin), .. } => {
-                let sources=before_probe.as_ref().ok_or("The inline edit is missing its source proof")?;
-                let probe=self.private_layout_build(request,sources.clone(),lease)?;
-                same_recipe(&plan.baseline,&probe)?;
-                let before=self.inline_evidence(&plan.baseline,Some((&probe,marker)),Some(origin),&lease.cancel)?;
+            Policy::DirectText { marker, before_probe, after_probe, origin: Some(origin), .. } => {
+                let sources = before_probe.as_ref().ok_or("The inline edit is missing its source proof")?;
+                let probe = self.private_layout_build(request, sources.clone(), lease)?;
+                same_recipe(&plan.baseline, &probe)?;
+                let verify_before = || self.inline_evidence(
+                    &plan.baseline, Some((&probe, marker)), Some(origin), &lease.cancel,
+                );
+                let (before, next) = if let Some(sources) = after_probe {
+                    // Share the job's cancellation and keep the before PDFs
+                    // pinned while the single compiler builds the after probe.
+                    std::thread::scope(|scope| -> Result<_> {
+                        let inspection = std::thread::Builder::new().spawn_scoped(scope, || {
+                            let result = verify_before();
+                            if result.is_err() {
+                                lease.cancel.cancel();
+                            }
+                            result
+                        });
+                        let (before, next) = match inspection {
+                            Ok(inspection) => {
+                                let next = self.private_layout_build(request, sources.clone(), lease);
+                                let before = inspection.join().map_err(|_| "Inline verification stopped unexpectedly")??;
+                                (before, next?)
+                            }
+                            Err(_) => (verify_before()?, self.private_layout_build(request, sources.clone(), lease)?),
+                        };
+                        Ok((before, Some(next)))
+                    })?
+                } else {
+                    (verify_before()?, None)
+                };
                 private_builds.push(probe);
-                let next=after_probe.as_ref().map(|sources|self.private_layout_build(request,sources.clone(),lease)).transpose()?;
-                if let Some(probe)=&next {same_recipe(&build,probe)?;}
-                let after=self.inline_evidence(&build,next.as_ref().map(|probe|(probe.as_ref(),marker.as_str())),None,&lease.cancel)?;
-                if before.outside!=after.outside || before.graphics!=after.graphics {
+                if let Some(probe) = &next {
+                    same_recipe(&build, probe)?;
+                }
+                let after = self.inline_evidence(
+                    &build, next.as_ref().map(|probe| (probe.as_ref(), marker.as_str())), None, &lease.cancel,
+                )?;
+                if before.outside != after.outside || before.graphics != after.graphics {
                     return Err("Text or graphics outside the edited passage changed".into());
                 }
                 private_builds.extend(next);

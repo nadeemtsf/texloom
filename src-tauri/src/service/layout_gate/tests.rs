@@ -658,10 +658,29 @@ fn inline_caret_real_engine_workflow() {
         expected.replace_range(start..end, &format!(r"{line}\mbox{{\ \ \ \ }}{line}"));
         let planned = visual::plan_object_edit(request.clone()).unwrap();
         assert_eq!(planned.sources, sources(&expected));
+        let sequence = if engine == "pdflatex" {
+            let mut mismatched = request.clone();
+            mismatched.inline_origin = Some(wrong_row);
+            let rejected = f.backend.document_prepare_visual(
+                id, 0, planned.sources.clone(), &baseline.build_id,
+                Some(VisualOperation::Text { request: mismatched }),
+            ).unwrap();
+            let error = f.backend.compile_document(id, 0, Some(&rejected.token), None, 3)
+                .err().expect("A build of the after probe cannot approve the wrong clicked row");
+            assert!(error.contains("did not match the clicked text"), "{error}");
+            let snapshot = f.backend.document_snapshot(id).unwrap();
+            assert_eq!(snapshot.revision, 0);
+            assert_eq!(snapshot.sources, sources(&source));
+            assert!(!snapshot.can_undo);
+            f.backend.document_discard(id, &rejected.token).unwrap();
+            4
+        } else {
+            3
+        };
         let prepared = f.backend.document_prepare_visual(
             id, 0, planned.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
         ).unwrap();
-        let result = f.backend.compile_document(id, 0, Some(&prepared.token), None, 3).unwrap();
+        let result = f.backend.compile_document(id, 0, Some(&prepared.token), None, sequence).unwrap();
         let committed = f.backend.document_commit(id, &prepared.token, &result.build_id).unwrap();
         assert_eq!(committed.sources, sources(&expected));
         assert_eq!(fs::read_to_string(&path).unwrap(), source);
