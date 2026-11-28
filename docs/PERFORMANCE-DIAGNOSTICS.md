@@ -23,6 +23,32 @@ cargo run --locked --release -p texloom-build --example compile_profile -- (Join
 python research/tools/compare_compile_profiles.py $output.FullName (Join-Path $output.FullName 'summary.json') --pages
 ```
 
+## Overlapping inline proof work
+
+For a nonempty inline edit, Texloom builds a tagged version of the original
+paragraph and another of the edited paragraph. It checks the first tagged PDF
+against the original while TeX builds the second tagged PDF in a private
+snapshot. The jobs share cancellation. Failure to verify the original cancels
+any pending probe work and retains the original refusal reason. Approval waits
+for both jobs, checks the second tagged PDF against the edited PDF, and
+rechecks the receipts. A complete passage deletion has only a before probe.
+
+An instrumented Windows backend replay used the same source edit on page two
+of the 47-page report in both arms with the same packaged PDFium worker.
+After one warm-up pair, three measured pairs alternated arm order. Median
+native compile and approval time was 32.049 seconds with serial proof and
+26.748 seconds with overlap. Individual paired savings ranged from 4.615 to
+5.518 seconds. Each run checked the complete PDFs, committed the expected
+source edit, kept the original files intact and restored the source on Undo.
+These timings cover the Rust service through approval.
+
+One separate run per arm sampled the replay process and its descendants about
+every 100 ms. Peak sampled private memory was 237 MiB with serial proof and
+302 MiB with overlap. Both arms showed at most one TeX or bibliography
+process and one verifier at a time. The two were active together in 43
+samples of the overlap run. These are sampled peaks for this report on one
+Windows machine.
+
 ## Temporary raster storage on Windows
 
 The verification worker closes its page rasters before the host reads them.
