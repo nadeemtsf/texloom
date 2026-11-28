@@ -62,9 +62,16 @@ pub(super) struct Approval {
     build: Arc<Build>,
     baseline: Arc<Build>,
     private_builds: Vec<Arc<Build>>,
+    inline_probe: Option<Arc<Build>>,
     cancel: Cancellation,
 }
 impl Approval {
+    pub(super) fn retain_inline_probe(self) {
+        if let Some(probe) = self.inline_probe {
+            let _ = self.build.inline_probe.set(probe);
+        }
+    }
+
     pub(super) fn check(&self, project: &str, base: u64, build_id: &str) -> Result<()> {
         if self.build_id != build_id
             || self.build.project_id != project
@@ -79,6 +86,7 @@ impl Approval {
         self.build.cancel.check()?;
         for build in std::iter::once(&self.baseline)
             .chain(&self.private_builds)
+            .chain(&self.inline_probe)
             .chain(std::iter::once(&self.build))
         {
             build.receipt.verify()?;
@@ -94,14 +102,13 @@ fn object(sources: &Sources, file: &str, id: &str) -> Result<texloom_core::TextO
         .ok_or("Text object is missing".into())
 }
 fn source_receipt(build: &Build, sources: &Sources, main: &str) -> Result<()> {
-    let mut expected = sources.clone();
-    expected
-        .entry("texloom-objects.sty".into())
-        .or_insert_with(|| OBJECT_STYLE.into());
-    let mut expected = expected
+    let mut expected = sources
         .iter()
         .map(|(n, s)| (n.clone(), Fingerprint::bytes(s.as_bytes())))
         .collect::<BTreeMap<_, _>>();
+    expected
+        .entry("texloom-objects.sty".into())
+        .or_insert_with(|| Fingerprint::bytes(OBJECT_STYLE.as_bytes()));
     expected.extend(
         build
             .receipt
@@ -128,9 +135,14 @@ impl Plan {
                 if request.sources != *before || request.main != main { return Err("The adapter request does not match the current document".into()); }
                 (super::plan_adapter(request)?.sources, Policy::Semantic)
             }
-            VisualOperation::Text { request } => {
+            VisualOperation::Text { mut request } => {
                 if request.sources != *before || request.main != main {
                     return Err("The visual request does not match the current document".into());
+                }
+                if request.action == "edit_plain_flow" {
+                    // The marker is private to this project session. Reusing its
+                    // spelling lets the next edit request the exact same bytes.
+                    request.id = format!("inline-{}", baseline.project_id);
                 }
                 let marker = format!("Texloom_{}", request.id);
                 if request.action == "reorder_paragraph" {
@@ -509,6 +521,7 @@ impl Backend {
         same_recipe(&plan.baseline, &build)?;
         source_receipt(&build, &request.sources, &request.main)?;
         let mut private_builds = Vec::new();
+        let mut inline_probe = None;
         match &plan.policy {
             Policy::Semantic => {
                 // Parameter/style edits explicitly permit reflow. The exact
@@ -539,7 +552,16 @@ impl Backend {
             }
             Policy::DirectText { marker, before_probe, after_probe, origin: Some(origin), .. } => {
                 let sources = before_probe.as_ref().ok_or("The inline edit is missing its source proof")?;
-                let probe = self.private_layout_build(request, sources.clone(), lease)?;
+                let retained = plan.baseline.inline_probe.get().filter(|probe| {
+                    probe.revision == plan.baseline.revision
+                        && same_recipe(&plan.baseline, probe).is_ok()
+                        && source_receipt(probe, sources, &request.main).is_ok()
+                        && probe.receipt.verify().is_ok()
+                });
+                let probe = match retained {
+                    Some(probe) => Arc::clone(probe),
+                    None => self.private_layout_build(request, sources.clone(), lease)?,
+                };
                 same_recipe(&plan.baseline, &probe)?;
                 let verify_before = || self.inline_evidence(
                     &plan.baseline, Some((&probe, marker)), Some(origin), &lease.cancel,
@@ -578,7 +600,7 @@ impl Backend {
                 if before.outside != after.outside || before.graphics != after.graphics {
                     return Err("Text or graphics outside the edited passage changed".into());
                 }
-                private_builds.extend(next);
+                inline_probe = next;
             }
             Policy::DirectText { marker, before_probe, after_probe, displacement, origin:None } => {
                 let baseline = if let Some(sources) = before_probe {
@@ -656,6 +678,7 @@ impl Backend {
             build,
             baseline: plan.baseline.clone(),
             private_builds,
+            inline_probe,
             cancel: lease.cancel.clone(),
         };
         approval.check(

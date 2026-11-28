@@ -23,6 +23,28 @@ cargo run --locked --release -p texloom-build --example compile_profile -- (Join
 python research/tools/compare_compile_profiles.py $output.FullName (Join-Path $output.FullName 'summary.json') --pages
 ```
 
+## Reusing the verified proof for the same passage
+
+After Texloom commits an inline edit, the accepted build retains its tagged
+probe in the private build cache. A later edit can reuse that probe as its
+before build when the source fingerprints, revision and compile recipe match
+and the probe receipt still verifies. Texloom checks the new click and
+compares the full PDFs again. A different passage or a damaged receipt
+triggers a fresh before build.
+
+The Windows backend replay edited the same passage on page two of the
+47-page report twice, without a separate compile between edits. One warm-up
+pair preceded three measured pairs in alternating order. For the first edit,
+both arms built two probes. For the second edit, reuse reduced the probe
+count from two to one and the median native approval time from 25.048 to
+19.298 seconds. The individual second-edit savings were 5.398 to 6.002
+seconds. The median first-edit times were 25.172 and 25.402 seconds.
+
+All runs committed the expected source twice, produced matching extracted
+text for each edit, preserved the disk copy and restored the original
+source after two Undo steps. The benchmark covers native compile and approval
+for one repeated passage.
+
 ## Overlapping inline proof work
 
 For a nonempty inline edit, Texloom builds a tagged version of the original

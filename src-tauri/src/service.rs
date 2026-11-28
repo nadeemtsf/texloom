@@ -198,6 +198,7 @@ struct Build {
     cancel: texloom_build::scheduler::Cancellation,
     sequence: u64,
     bytes: u64,
+    inline_probe: std::sync::OnceLock<Arc<Build>>,
 }
 
 pub struct Backend {
@@ -446,6 +447,7 @@ impl Backend {
                     cancel: lease.cancel.clone(),
                     sequence: lease.id,
                     bytes: build_cache::directory_bytes(&output.receipt.directory)?,
+                    inline_probe: Default::default(),
                 }),
             );
             workspace.keep = true;

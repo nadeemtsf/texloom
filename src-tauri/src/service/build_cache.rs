@@ -364,6 +364,7 @@ mod tests {
                 cancel: lease.cancel.clone(),
                 sequence: lease.id,
                 bytes: 1,
+                inline_probe: Default::default(),
             }),
         );
         drop(lease);
