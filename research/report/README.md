@@ -1,4 +1,6 @@
-Latest artifact, 21 November, **v32, 45 pages and 35 references**. This revision adds recovery-session checks and a three-engine native source-error and repair control. All pages were rendered and reviewed. See `docs/evidence/report-full-draft-v32-2026-11-21.json` and `docs/evidence/native-settled-repair-2026-11-21.json`.
+The current draft starts at [main.tex](main.tex). The 29 November build has 47 pages and includes paired native PDF verification timings and a preamble-cache experiment. The compile log and extracted passage passed, and pages 32–33 were checked after adding the timing table. See [the performance records](../../docs/evidence/native-pdf-edit-performance-2026-11-29.json).
+
+Archived artifact, 21 November, **v32, 45 pages and 35 references**. This revision adds recovery-session checks and a three-engine native source-error and repair control. All pages were rendered and reviewed. See `docs/evidence/report-full-draft-v32-2026-11-21.json` and `docs/evidence/native-settled-repair-2026-11-21.json`.
 
 Previous artifact, 21 November, **v31, 45 pages and 35 references**. This revision adds export and preview publication checks and the adjacent-paragraph reading-order diagnostic. All pages were rendered and reviewed. See `docs/evidence/report-full-draft-v31-2026-11-21.json` and `docs/evidence/adjacent-paragraph-order-2026-11-21.json`.
 

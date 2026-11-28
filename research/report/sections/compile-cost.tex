@@ -820,3 +820,58 @@ These component timings describe refusal cost on the sampled files. The
 end-to-end compile comparisons above use their own fixtures and timings.
 The 21 November engineering evidence linked from the source README
 contains the individual pairs, including warm-ups.
+
+\subsection{Native verification costs on a long report}
+\label{sec:long-report-verification}
+
+Separate paired controls used a 47-page copy of the report on Windows 11
+with the pinned PDFium worker. The first control checks one fixed PDF.
+The two edit controls time the native service through build and approval.
+Each row compares one change against its own baseline.
+
+\begin{center}
+\begin{tabular}{lrrr}
+\toprule
+Control & Measured pairs & Baseline (s) & Revised (s) \\
+\midrule
+Temporary raster files, one PDF & 5 & 3.285 & 2.679 \\
+Overlapping TeX and inspection, one edit & 3 & 32.049 & 26.748 \\
+Retaining a tagged proof, repeat edit & 3 & 25.048 & 19.298 \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+The raster control used four-page windows. Each pair agreed on geometry,
+text, graphics, links and pixels. Overlapping the checks of the original
+with compilation of the edited proof saved a paired median of 5.301~s.
+One separate run per arm sampled private memory about every 100~ms.
+Peak samples were 237~MiB in the serial run and 302~MiB in the overlap
+run. Both used at most one TeX or bibliography process and one verifier
+at a time.
+
+For repeat edits, an accepted build retains a tagged PDF of that passage.
+Texloom verifies the cached source fingerprints, revision, recipe and
+receipt, then checks the new click and compares the PDFs again. The
+second edit built one new probe in place of two. A different passage
+or a damaged cached proof triggered a fresh build in the real-engine
+checks. All replay runs committed the intended source changes and
+restored them on Undo. These timings end at native approval. The physical
+input and display measurements remain part of the evaluation plan.
+
+\paragraph{Preamble reuse with dependency checks.}
+A separate MiKTeX pdf\LaTeX{} experiment included the cost of checking
+and copying a format created with \texttt{mylatexformat}. Three measured
+pairs each on a plain and a TikZ article and two on the report agreed
+on extracted text and 96~DPI rasters. The plain article added 0.595~s
+at the paired median. The TikZ article saved 0.358~s. The report's TeX
+processes saved 0.724~s, with a combined saving of 0.003~s after format
+checks, copying and bibliography processing. Each fixture used a format
+generated once before the paired runs.
+
+The key rejected changes to a local style file, font bytes, environment,
+simulated compiler version and format bytes. In a counterexample with a
+matching key, a later clean pass found its newly generated auxiliary file
+and changed the output. The cached format retained the original value.
+The ordinary compiler recipe remains the default for general projects.
+\path{docs/evidence/native-pdf-edit-performance-2026-11-29.json}
+records the pair-level results.
