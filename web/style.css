@@ -85,3 +85,14 @@ header{gap:7px;padding:0 12px}header #project-name{max-width:160px;overflow:hidd
 .canvas-tools{height:auto;min-height:42px;flex-wrap:wrap;padding-block:5px;row-gap:4px}
 #last-compile-time{color:#4b614f;font-variant-numeric:tabular-nums;white-space:nowrap}
 .canvas-tools :is(#last-compile-time,#compile-state):empty{display:none}
+
+/* Match the source editor's inherited Monaco light-theme scrollbars. */
+@media (forced-colors: none) {
+  :is(#file-list,#preview-scroll)::-webkit-scrollbar{width:14px;height:12px}
+  :is(#file-list,#preview-scroll)::-webkit-scrollbar-thumb{background:#64646466}
+  :is(#file-list,#preview-scroll)::-webkit-scrollbar-thumb:hover{background:#646464b3}
+  :is(#file-list,#preview-scroll)::-webkit-scrollbar-thumb:active{background:#00000099}
+  :is(#file-list,#preview-scroll)::-webkit-scrollbar-track,
+  :is(#file-list,#preview-scroll)::-webkit-scrollbar-corner{background:transparent}
+  :is(#file-list,#preview-scroll)::-webkit-scrollbar-button{display:none}
+}
