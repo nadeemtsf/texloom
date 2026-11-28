@@ -8,8 +8,10 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
     io::{Read, Write},
+    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_TEMPORARY;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50,6 +52,17 @@ fn create(path: &Path, bytes: &[u8]) -> Result<()> {
     f.write_all(bytes)
         .and_then(|_| f.sync_all())
         .map_err(|e| e.to_string())
+}
+fn write_temporary_raster(path: &Path, pixels: &[u8]) -> Result<()> {
+    // The parent reads these bytes after worker exit, checks their digest and
+    // deletes the workspace. A raster is never used to recover a past edit.
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .attributes(FILE_ATTRIBUTE_TEMPORARY)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    file.write_all(pixels).map_err(|e| e.to_string())
 }
 fn check(ok: bool, message: &str) -> Result<()> {
     if ok {
@@ -260,7 +273,7 @@ fn inspect(request: &Request, prefix: &Path) -> Result<Value> {
         // PDFium owns this exact stride*height allocation until bitmap drops.
         let pixels = unsafe { std::slice::from_raw_parts(buffer.cast::<u8>(), length) };
         let path = prefix.with_extension(format!("p{local_page}.raster"));
-        create(&path, pixels)?;
+        write_temporary_raster(&path, pixels)?;
         rasters.push(json!({"path":path,"width":w,"height":h,"stride":stride,"channels":3,"scale":2,"sha256":digest(pixels)}));
     }
     if request.target_marker.is_some() {
