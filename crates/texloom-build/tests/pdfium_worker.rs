@@ -155,6 +155,14 @@ fn native_inspector_matches_reference_and_refuses_overwrite_and_malformed_pdf() 
         result,
         fs::read(path.with_extension("inspection.json")).unwrap()
     );
+    let occupied = Directory::new();
+    let request_path = occupied.request(request(&library));
+    let raster = request_path.with_extension("inspection.p1.raster");
+    fs::write(&raster, b"existing raster").unwrap();
+    let collision = run(&request_path);
+    assert!(!collision.success && !collision.timed_out);
+    assert_eq!(fs::read(raster).unwrap(), b"existing raster");
+    assert!(!request_path.with_extension("inspection.json").exists());
     let bad = Directory::new();
     let pdf = bad.0.join("malformed.pdf");
     let bytes = b"%PDF-1.7\ntruncated";

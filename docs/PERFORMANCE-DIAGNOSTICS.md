@@ -23,6 +23,40 @@ cargo run --locked --release -p texloom-build --example compile_profile -- (Join
 python research/tools/compare_compile_profiles.py $output.FullName (Join-Path $output.FullName 'summary.json') --pages
 ```
 
+## Temporary raster storage on Windows
+
+The verification worker closes its page rasters before the host reads them.
+It marks them as temporary to let Windows keep short-lived data in its file
+cache. The host checks the raster dimensions, byte counts and SHA-256
+digests as before, compares the pixels and removes the inspection workspace.
+The worker still synchronizes its JSON receipt. See [Windows file attributes](https://learn.microsoft.com/en-us/windows/win32/fileio/file-attribute-constants#file_attribute_temporary).
+
+The inspection profile compared release builds of the original and revised
+worker on the same 47-page report PDF and PDFium pin used below. A warm-up
+pair preceded five measured pairs in alternating worker order. Each worker
+ran the four-page and eight-page variants in that order. Windows 11 Pro
+(build 26300) ran on an Intel i7-11370H.
+
+| Pages per request | Original median (s) | Temporary files median (s) | Paired median saving (s) | Faster pairs |
+| ---: | ---: | ---: | ---: | ---: |
+| 4 | 3.285 | 2.679 | 0.606 | 5 of 5 |
+| 8 | 2.513 | 2.289 | 0.318 | 4 of 5 |
+
+Every run agreed on page order and geometry, links, glyphs, graphics and the
+exact returned rasters. At the production window size of four pages,
+individual savings ranged from 0.281 to 0.859 seconds. In the eight-page arm
+one run added 1.180 seconds. The timings cover one unmarked PDF through host
+receipt verification, before the benchmark's evidence digest. A full inline
+edit has separate TeX, tagging and comparison costs.
+
+In a separate ordinary-compile control, three warmed builds of a disposable
+copy of the canonical report took a median of 7.09 seconds in the native
+build library. Median TeX execution across its three passes was 5.59
+seconds, and median bibliography work was 1.18 seconds. The warm-up and all
+three measured runs produced 47 pages and identical extracted text. Each
+build receipt passed verification and the report source files matched their
+original bytes. This endpoint ends before WebView preparation or edit approval.
+
 ## Independent PDF inspection by window size
 
 The `inspection_profile` example measures the packaged PDFium worker and host receipt checks against a fixed PDF. It alternates four- and eight-page requests and compares page geometry, links, text, graphics and raster bytes in physical page order. It rejects changes in page coverage or evidence. The separately recorded total includes the benchmark's comparison digest.
