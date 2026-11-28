@@ -712,3 +712,54 @@ test('dropping inside an unrelated wrapped paragraph cannot commit or fall back 
  assert.equal(t.native.history.length,0);
  assert.equal(t.native.sources['main.tex'],'Original source');
 });
+
+test('an old zoom completion cannot relabel a replacement PDF',async()=>{
+ const t=await setup();
+ t.run(`
+   state.pdf={};state.zoom=0;
+   $('preview-scroll').clientWidth=500;
+   state.view={scale:1,pages:[],pageSizes:new Map([[1,{width:500}]]),
+     zoomTo(scale){this.scale=scale},
+     finishZoom(){return new Promise(resolve=>{globalThis.finishOldZoom=resolve})}};
+ `);
+ const old=t.run('renderPDF()');
+ t.run(`
+   state.view={pageCount:1,pages:[],scale:1.75};
+   state.zoom=1.75;$('fit').textContent='175%';
+   finishOldZoom(true);
+ `);
+ await old;
+ assert.equal(t.elements.get('fit').textContent,'175%');
+ assert.equal(t.run('state.zoom'),1.75);
+});
+
+test('a blocked zoom command leaves the PDF scale and label alone',async()=>{
+ const t=await setup();
+ t.run(`
+   state.pdf={};state.zoom=1.25;$('fit').textContent='125%';
+   state.view={scale:1.25,pages:[],pageSizes:new Map([[1,{width:500}]]),
+     zoomTo(){throw Error('A draft cannot be moved by a zoom command')},
+     finishZoom:async()=>false};
+   inlineEditContext={};
+ `);
+ await t.elements.get('zoom-in').onclick();
+ assert.equal(t.run('state.zoom'),1.25);
+ assert.equal(t.elements.get('fit').textContent,'125%');
+});
+
+test('a stale source-to-PDF failure stays silent after the cursor moves',async()=>{
+ const t=await setup();
+ t.run(`
+   globalThis.sourceLine=3;
+   editor.getPosition=()=>({lineNumber:sourceLine});
+   state.client.forward=()=>new Promise((_,reject)=>{globalThis.failOldMapping=reject});
+ `);
+ const old=t.run('showCurrentSourceInPDF()');
+ t.run("sourceLine=4;failOldMapping(Error('An earlier mapping failed'));");
+ await old;
+ assert.equal(t.run("$('toast').textContent"),'');
+ const current=t.run('showCurrentSourceInPDF()');
+ t.run("failOldMapping(Error('The current mapping failed'));");
+ await current;
+ assert.equal(t.run("$('toast').textContent"),'The current mapping failed');
+});

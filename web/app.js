@@ -816,13 +816,14 @@ function showSource(selection){
   editor.setSelection(new monaco.Selection(start.lineNumber,start.column,end.lineNumber,end.column));
   editor.revealRangeInCenter(new monaco.Range(start.lineNumber,start.column,end.lineNumber,end.column));editor.focus();
 }
-function zoomPDF(scale,origin){
+function zoomPDF(scale,origin,fit=false){
   const view=state.view;if(!view?.zoomTo||state.busy||inlineEditContext)return;
   if(!state.previewZooming){canvas.clear();state.previewZooming=true;surfaceElements.pages.classList.add('zooming')}
-  state.zoom=scale;
+  state.zoom=fit?0:scale;
   // PDF.js stretches its existing canvas synchronously; no compilation or view replacement.
   view.zoomTo(scale,surfaceElements,origin);
-  $('fit').textContent=Math.round(scale*100)+'%';updateControls();
+  $('fit').textContent=fit?'Fit':Math.round(scale*100)+'%';updateControls();
+  return true;
 }
 async function finishPDFZoom(){
   const view=state.view;if(!view?.finishZoom)return;
@@ -836,11 +837,13 @@ async function finishPDFZoom(){
     toast(message(error));
   }
 }
-function renderPDF(){
+function renderPDF(requestedZoom=state.zoom){
   if(!state.view||!state.pdf||!state.result||state.busy)return;
   const first=state.view.pageSizes.get(1);
-  const scale=state.zoom||Math.max(0.2,Math.min(1.5,(surfaceElements.scroller.clientWidth-48)/first.width));
-  const fit=!state.zoom;zoomPDF(scale);if(fit)state.zoom=0;return finishPDFZoom().then(()=>{$('fit').textContent=state.zoom?Math.round(scale*100)+'%':'Fit'});
+  const scale=requestedZoom||Math.max(0.2,Math.min(1.5,(surfaceElements.scroller.clientWidth-48)/first.width));
+  if(!zoomPDF(scale,undefined,!requestedZoom))return;
+  pdfNavigation.cancelZoom();
+  return finishPDFZoom();
 }
 
 async function showCurrentSourceInPDF(){
@@ -848,16 +851,17 @@ async function showCurrentSourceInPDF(){
   const identity=sessionIdentity(state),client=state.client,view=state.view;
   const file=state.file,line=editor.getPosition()?.lineNumber;
   if(!line||!file.endsWith('.tex'))return toast('Place the cursor on a typeset source line.');
+  const current=()=>identity===sessionIdentity(state)&&state.view===view&&state.file===file&&editor.getPosition()?.lineNumber===line;
   try{
     const mapped=await client.forward(state.result.build_id,file,line);
-    if(identity!==sessionIdentity(state)||state.view!==view||state.file!==file||editor.getPosition()?.lineNumber!==line)return;
+    if(!current())return;
     const page=view.pages[mapped.page-1];
     if(!page)throw Error('Could not locate that source line in the PDF.');
     const scroller=surfaceElements.scroller;
     const offset=page.shell.getBoundingClientRect().top-scroller.getBoundingClientRect().top
       +mapped.y*view.scale-scroller.clientHeight/2;
     scroller.scrollTop+=offset;
-  }catch(error){if(identity===sessionIdentity(state))toast(message(error))}
+  }catch(error){if(current())toast(message(error))}
 }
 async function appendParagraph(context,content){
   if(!fresh()||context.identity!==sessionIdentity(state))return toast('Compile the current source before adding a paragraph.');
@@ -1211,9 +1215,9 @@ $('object-apply').onclick=()=>{const selection=state.objectSelection;if(!selecti
 for(const mode of ['select','inline','read']){
   $(mode+'-mode').onclick=async()=>{if(await finishInlineEdit())setMode(mode)};
 }
-$('zoom-in').onclick=()=>{pdfNavigation.cancelZoom();state.zoom=Math.min(2.5,(state.zoom||state.view?.scale||1)+0.1);renderPDF()};
-$('zoom-out').onclick=()=>{pdfNavigation.cancelZoom();state.zoom=Math.max(0.2,(state.zoom||state.view?.scale||1)-0.1);renderPDF()};
-$('fit').onclick=()=>{pdfNavigation.cancelZoom();state.zoom=0;renderPDF()};
+$('zoom-in').onclick=()=>renderPDF(Math.min(2.5,(state.zoom||state.view?.scale||1)+0.1));
+$('zoom-out').onclick=()=>renderPDF(Math.max(0.2,(state.zoom||state.view?.scale||1)-0.1));
+$('fit').onclick=()=>renderPDF(0);
 let resizeTimer;window.addEventListener('resize',()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>{if(!state.zoom)renderPDF()},180)});
 $('log-toggle').onclick=()=>$('log-panel').classList.toggle('hidden');$('close-log').onclick=()=>$('log-panel').classList.add('hidden');
 $('banner').onclick=()=>$('log-panel').classList.remove('hidden');
