@@ -600,13 +600,13 @@ Save. Those checks retain the earlier editor and avoid reporting a reopened
 project when its snapshot was refused.
 
 \subsection{Paragraph boundaries around section headings}
-The lossless projection treats standalone top-level section, subsection and
-subsubsection commands with literal titles as opaque boundaries. Paragraph
-candidates can be identified on either side without a blank line. Source-model
-checks preserve the heading bytes, refuse reordering across the heading and
-allow a supported reorder within one section. A same-line literal label
-is retained with the heading. This extends lexical coverage;
-rendered acceptance still requires the existing independent checks.
+The projection treats standalone part, chapter and section headings as
+opaque boundaries and preserves literal short titles and labels. The same
+rule applies to \texttt{\string\newpage}, \texttt{\string\clearpage} and a
+blank-line-bounded \texttt{\string\input} of project-local literal prose.
+Reorder retains a standalone \texttt{\textbackslash{}par} in its original source
+slot. On all three engines, reorder within a section preserved the included
+file and its directive. The planner refused crossing the include boundary.
 
 \subsection{Adjacent paragraph reorder as a protected source draft}
 \label{sec:adjacent-paragraph-draft}
@@ -682,6 +682,22 @@ Save, reopening and an external build. Its evidence is scoped to this fixture
 and the tested engine configurations. Physical pointer interaction is
 checked separately.
 
+\paragraph{Continuous caret input on the typeset page.}
+Texloom prepares source-backed caret positions before displaying each
+verified page. The active draft accepts input during background verification.
+At \texttt{56108eb}, Windows input tests edited the literal and macro
+signature, switched passages during verification, and checked line and
+paragraph joins, Tab, Undo and Save. Five focus samples ranged from
+2.1 to 7.6~ms inside WebView2.
+
+At \texttt{c2fd684}, the full 47-page report passed edits on pages 2 and 21
+in separate included files. Save changed only the target file, Undo
+restored its bytes, and a clean compile matched the edited page. Four-page
+verification windows preserved the tagged probe checks. The two edits took
+about 127~s each from input to verified publication on this Windows host.
+A control moved a paragraph from page~21 to a new page~22.
+Cross-page selections and complex text shaping need further checks.
+
 \subsection{Verified reorder within a run of source paragraphs}
 The PDF gesture exposes insertion cues above and below text lines. A
 drop must resolve to the edge of an independently identified destination
@@ -703,6 +719,19 @@ its marker. In a two-page fixture, all three engines reproduced the unmarked
 rasters, identified the complete first paragraph of page two, and reordered
 it below its neighbor with exact source bytes. Moves across pages and
 structured-source reorder require separate policies.
+
+A development probe compared two one-page, three-item lists, an
+\texttt{itemize} and an \texttt{enumerate}, before and after swapping two
+item bodies. The paragraph marker changed all twelve 96 DPI Poppler
+raster pairs across pdfLaTeX, XeLaTeX and LuaLaTeX. A variant omitted
+\texttt{\string\leavevmode} before the item text and suppressed the
+extra line ending in the probe argument. It matched all twelve unmarked
+rasters and text extractions. The pinned PDFium worker attributed the
+list label with the body. The glyph multiset matched in all six
+bullet-item comparisons. In all six numbered comparisons, the visible
+number followed its source slot and changed for the moved item.
+Numbered lists therefore need a verification rule that distinguishes
+the item body from its generated counter.
 
 \subsection{Free positioning of explicit line groups}
 The group planner applies one standard LaTeX positioning edit per selected

@@ -1,5 +1,5 @@
 // Generated from frontend/protocol/workspace-protocol.ts. Run npm run protocol:emit; do not edit.
-import { assertSnapshot, preparedReply } from './document-protocol.js';
+import { assertSnapshot, editorText, preparedReply } from './document-protocol.js';
 export class WorkspaceProtocolError extends Error {
     constructor(message) { super(message); this.name = 'WorkspaceProtocolError'; }
 }
@@ -93,7 +93,7 @@ const commands = new Set([
     'open_project', 'open_recent', 'recent_projects', 'create_project', 'import_project_archive', 'export_project_archive', 'import_image',
     'review_encoding', 'preview_encoding', 'convert_encoding', 'copy_document', 'project_recoveries', 'recover_document',
     'discard_document_recovery', 'typing_drafts', 'open_typing_draft', 'discard_typing_draft', 'close_document', 'mark_clean_exit',
-    'document_snapshot', 'document_prepare', 'describe_adapters', 'plan_adapter', 'plan_text_object', 'describe_text_edit', 'preview_text_edit',
+    'document_snapshot', 'document_prepare', 'describe_adapters', 'plan_adapter', 'plan_text_object', 'describe_text_edit', 'preview_text_edit', 'inline_flows',
 ]);
 export function acceptWorkspaceReply(name, args, value) {
     const a = args;
@@ -146,6 +146,31 @@ export function acceptWorkspaceReply(name, args, value) {
     }
     else if (name === 'describe_adapters')
         controls(value, a.source);
+    else if (name === 'inline_flows') {
+        buffers(a.sources);
+        require(nonempty(a.main) && Object.hasOwn(a.sources, a.main) && Array.isArray(value));
+        const ends = new Map();
+        for (const group of value) {
+            record(group, ['file', 'primary', 'paragraphs']);
+            require(text(group.file) && Object.hasOwn(a.sources, group.file) && Array.isArray(group.paragraphs));
+            const buffer = a.sources[group.file];
+            require(text(buffer));
+            const source = editorText(buffer);
+            const checkRange = (flow, previousEnd, limit) => {
+                record(flow, ['range', 'expected', 'text']);
+                require(Array.isArray(flow.range) && flow.range.length === 2 && text(flow.expected) && text(flow.text));
+                const [start, end] = flow.range;
+                require(integer(start, previousEnd) && integer(end, start + 1) && end <= limit &&
+                    source.slice(start, end) === flow.expected.replace(/\r\n?/gu, '\n'));
+                return { start, end };
+            };
+            const { start, end } = checkRange(group.primary, ends.get(group.file) ?? 0, source.length);
+            let previous = start;
+            for (const part of group.paragraphs)
+                previous = checkRange(part, previous, end).end;
+            ends.set(group.file, end);
+        }
+    }
     else if (name === 'describe_text_edit')
         model(value);
     else if (name === 'plan_adapter' || name === 'plan_text_object') {
@@ -154,7 +179,7 @@ export function acceptWorkspaceReply(name, args, value) {
         buffers(a.request.sources);
         buffers(value.sources);
         require(value.file === a.request.file && Object.hasOwn(value.sources, String(value.file)), 'Source plan changed its target');
-        const direct = name === 'plan_text_object' && (a.request.action === 'replace_source' || a.request.action === 'append_paragraph' || a.request.action === 'move_source' || a.request.action === 'reorder_paragraph');
+        const direct = name === 'plan_text_object' && (a.request.action === 'replace_source' || a.request.action === 'append_paragraph' || a.request.action === 'move_source' || a.request.action === 'reorder_paragraph' || a.request.action === 'edit_plain_flow');
         const allowed = new Set([String(a.request.file)]);
         if (!direct) {
             allowed.add(String(a.request.main));

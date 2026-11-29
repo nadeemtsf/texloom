@@ -36,7 +36,11 @@ pub use visual::{
     TextEditModel,
     LiteralRunView, SpacingView,
 };
-pub use visual::{ObjectEditRequest, ObjectPlan, ResolvedSelection, SelectionPoint};
+pub use visual::{project_inline_flows, InlineFlowView, InlineProjectRequest, ObjectEditRequest, ObjectPlan, ResolvedSelection, SelectionPoint};
+#[cfg(feature="typegen")]
+pub(crate) use visual::InlineRangeView;
+#[cfg(feature="typegen")]
+pub use visual::InlineOrigin;
 
 const EXAMPLE: &str = include_str!("../../resources/main.tex");
 const OBJECT_STYLE: &str = include_str!("../../resources/texloom-objects.sty");
@@ -194,6 +198,7 @@ struct Build {
     cancel: texloom_build::scheduler::Cancellation,
     sequence: u64,
     bytes: u64,
+    inline_probe: std::sync::OnceLock<layout_gate::RetainedInlineProbe>,
 }
 
 pub struct Backend {
@@ -442,6 +447,7 @@ impl Backend {
                     cancel: lease.cancel.clone(),
                     sequence: lease.id,
                     bytes: build_cache::directory_bytes(&output.receipt.directory)?,
+                    inline_probe: Default::default(),
                 }),
             );
             workspace.keep = true;

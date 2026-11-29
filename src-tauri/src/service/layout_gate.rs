@@ -6,7 +6,7 @@ use texloom_build::{
     inspection_worker::{CheckedInspection, Worker},
     scheduler::{Cancellation, Lease},
     snapshot::Fingerprint,
-    verification::{self, Inspection, Operation},
+    verification::{self, Inspection, Operation, Rect},
 };
 type Sources = BTreeMap<String, String>;
 
@@ -50,8 +50,9 @@ enum Policy {
     DirectText {
         marker: String,
         before_probe: Option<Sources>,
-        after_probe: Sources,
+        after_probe: Option<Sources>,
         displacement: Option<(f64, f64)>,
+        origin: Option<visual::InlineOrigin>,
     },
 }
 /// Retained only inside the pending native transaction. Artifacts are pinned
@@ -61,9 +62,16 @@ pub(super) struct Approval {
     build: Arc<Build>,
     baseline: Arc<Build>,
     private_builds: Vec<Arc<Build>>,
+    inline_probe: Option<RetainedInlineProbe>,
     cancel: Cancellation,
 }
 impl Approval {
+    pub(super) fn retain_inline_probe(self) {
+        if let Some(probe) = self.inline_probe {
+            let _ = self.build.inline_probe.set(probe);
+        }
+    }
+
     pub(super) fn check(&self, project: &str, base: u64, build_id: &str) -> Result<()> {
         if self.build_id != build_id
             || self.build.project_id != project
@@ -78,6 +86,7 @@ impl Approval {
         self.build.cancel.check()?;
         for build in std::iter::once(&self.baseline)
             .chain(&self.private_builds)
+            .chain(self.inline_probe.iter().map(|probe| &probe.build))
             .chain(std::iter::once(&self.build))
         {
             build.receipt.verify()?;
@@ -93,14 +102,13 @@ fn object(sources: &Sources, file: &str, id: &str) -> Result<texloom_core::TextO
         .ok_or("Text object is missing".into())
 }
 fn source_receipt(build: &Build, sources: &Sources, main: &str) -> Result<()> {
-    let mut expected = sources.clone();
-    expected
-        .entry("texloom-objects.sty".into())
-        .or_insert_with(|| OBJECT_STYLE.into());
-    let mut expected = expected
+    let mut expected = sources
         .iter()
         .map(|(n, s)| (n.clone(), Fingerprint::bytes(s.as_bytes())))
         .collect::<BTreeMap<_, _>>();
+    expected
+        .entry("texloom-objects.sty".into())
+        .or_insert_with(|| Fingerprint::bytes(OBJECT_STYLE.as_bytes()));
     expected.extend(
         build
             .receipt
@@ -127,9 +135,14 @@ impl Plan {
                 if request.sources != *before || request.main != main { return Err("The adapter request does not match the current document".into()); }
                 (super::plan_adapter(request)?.sources, Policy::Semantic)
             }
-            VisualOperation::Text { request } => {
+            VisualOperation::Text { mut request } => {
                 if request.sources != *before || request.main != main {
                     return Err("The visual request does not match the current document".into());
+                }
+                if request.action == "edit_plain_flow" {
+                    // The marker is private to this project session. Reusing its
+                    // spelling lets the next edit request the exact same bytes.
+                    request.id = format!("inline-{}", baseline.project_id);
                 }
                 let marker = format!("Texloom_{}", request.id);
                 if request.action == "reorder_paragraph" {
@@ -138,13 +151,17 @@ impl Plan {
                         original_order: plan.original_order, new_order: plan.new_order,
                         before_probe: plan.before_probe, after_probe: plan.after_probe,
                     })
-                } else if matches!(request.action.as_str(), "replace_source" | "append_paragraph" | "move_source") {
+                } else if matches!(request.action.as_str(), "replace_source" | "append_paragraph" | "move_source" | "edit_plain_flow") {
+                    let origin = (request.action == "edit_plain_flow").then(|| {
+                        request.inline_origin.clone().ok_or("The edit needs a location in the displayed PDF")
+                    }).transpose()?;
                     let plan = visual::plan_direct_text(&request)?;
                     (plan.sources, Policy::DirectText {
                         marker,
                         before_probe: plan.before_probe,
                         after_probe: plan.after_probe,
                         displacement: plan.displacement,
+                        origin,
                     })
                 } else {
                     let planned = visual::plan_object_edit(request.clone())?;
@@ -214,7 +231,48 @@ fn same_recipe(a: &Build, b: &Build) -> Result<()> {
     }
     Ok(())
 }
+/// The checked first target glyph and the nearby glyphs that could make the
+/// same click ambiguous. Coordinates are on the absolute physical PDF page.
+struct InlineOriginEvidence {
+    page: usize,
+    first: Rect,
+    overlapping: Vec<Rect>,
+}
+
+impl InlineOriginEvidence {
+    fn from_window(view: &Inspection, window_start: usize) -> Option<Self> {
+        let first = view.glyphs.iter().find(|glyph| glyph.target)?;
+        let a = first.bounds;
+        let overlapping = view.glyphs.iter().filter(|glyph| !glyph.target && glyph.page == first.page)
+            .map(|glyph| glyph.bounds)
+            .filter(|b| {
+                let overlap_x = (a.x + a.width).min(b.x + b.width) - a.x.max(b.x);
+                let overlap_y = (a.y + a.height).min(b.y + b.height) - a.y.max(b.y);
+                overlap_x > a.width.min(b.width) * 0.5 && overlap_y > a.height.min(b.height) * 0.5
+            }).collect();
+        Some(Self { page: window_start.checked_add(first.page)?.checked_add(1)?, first: a, overlapping })
+    }
+
+    fn verify(&self, origin: &visual::InlineOrigin) -> Result<()> {
+        // PDF.js and PDFium report slightly different text bounds.
+        let matches = |bounds: Rect| (bounds.x - origin.x).abs() <= 4.0
+            && origin.y >= bounds.y - 4.0 && origin.y <= bounds.y + bounds.height + 4.0;
+        if self.page != origin.page || !matches(self.first) {
+            return Err("The edit did not match the clicked text in the compiled PDF".into());
+        }
+        if self.overlapping.iter().copied().any(matches) {
+            return Err("More than one passage overlaps the clicked text in the compiled PDF".into());
+        }
+        Ok(())
+    }
+}
+
+
 fn reflow(old: &Inspection, new: &Inspection) -> Result<()> {
+    verify_text_reflow(old, new, true)
+}
+
+fn verify_text_reflow(old: &Inspection, new: &Inspection, expect_target: bool) -> Result<()> {
     // Reflow may change page/line positions, but must not silently change the
     // content of unrelated text. Membership comes from inspected mark handles.
     let outside = |v: &Inspection| {
@@ -230,10 +288,38 @@ fn reflow(old: &Inspection, new: &Inspection) -> Result<()> {
     if old.graphics.len() != new.graphics.len() {
         return Err("A text edit changed non-text object count".into());
     }
-    if !new.glyphs.iter().any(|g| g.target) {
+    if expect_target && !new.glyphs.iter().any(|g| g.target) {
         return Err("The edited text has no visible target".into());
     }
     Ok(())
+}
+
+#[derive(Default)]
+struct InlineEvidence {
+    outside: BTreeMap<String,usize>,
+    graphics: usize,
+    targets: usize,
+    origin: Option<InlineOriginEvidence>,
+}
+impl InlineEvidence {
+    fn verify_origin(&self, origin: &visual::InlineOrigin) -> Result<()> {
+        self.origin.as_ref().ok_or("The edit did not match the clicked text in the compiled PDF")?.verify(origin)
+    }
+
+    fn can_retain(&self) -> bool {
+        // Preserve the reusable TeX artifact for large documents even when
+        // their inspection summary is too large to keep between edits.
+        self.origin.as_ref().is_some_and(|origin| origin.overlapping.len() <= 128)
+            && self.outside.len() <= 2048
+            && self.outside.keys().map(String::len).sum::<usize>() <= 16 * 1024
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct RetainedInlineProbe {
+    build: Arc<Build>,
+    marker: String,
+    evidence: Option<Arc<InlineEvidence>>,
 }
 
 // Compare the two independently marked occurrences. Counts retain repeated
@@ -386,6 +472,60 @@ impl Backend {
         verification::compare(&original.view, &marked.view, Operation::Identity).map_err(fail)?;
         Ok(probe)
     }
+    /// Fold contiguous windows into document-wide reflow evidence. Only the
+    /// current two windows retain rasters. Compare every tagged page with its
+    /// own unmarked build before granting source authority.
+    fn inline_evidence(&self,base:&Build,probe:Option<(&Build,&str)>,
+                       origin:Option<&visual::InlineOrigin>,cancel:&Cancellation) -> Result<InlineEvidence> {
+        const BATCH:usize=4;
+        let verifier=self.verifier.as_ref().ok_or("Layout verification is unavailable in this build")?
+            .as_ref().map_err(Clone::clone)?;
+        let bind=|build:&Build| -> Result<(PathBuf,String)> {
+            build.receipt.verify()?;
+            let output=build.receipt.outputs.get(".out/preview.pdf").ok_or("PDF receipt is missing")?;
+            Ok((build.directory.join(".out/preview.pdf"),output.sha256.clone()))
+        };
+        let (pdf,sha)=bind(base)?;
+        let tagged=probe.map(|(build,marker)|bind(build).map(|(pdf,sha)|(pdf,sha,marker))).transpose()?;
+        let mut evidence=InlineEvidence::default();
+        let (mut start,mut total)=(0,None);
+        loop {
+            cancel.check()?;
+            let ordinary=verifier.inspect_window(&pdf,&sha,None,start,BATCH,cancel)?;
+            if total.is_some_and(|count|count!=ordinary.page_total) {
+                return Err("PDF page count changed during inline verification".into());
+            }
+            total=Some(ordinary.page_total);
+            let count=ordinary.view.pages.len();
+            if let Some((pdf,sha,marker))=&tagged {
+                let mut marked=verifier.inspect_window(pdf,sha,Some(marker),start,BATCH,cancel)?;
+                if marked.page_total!=ordinary.page_total || marked.links!=ordinary.links {
+                    return Err("The inline probe changed the PDF page count or links".into());
+                }
+                evidence.targets+=marked.target_instances;
+                if evidence.targets>1 {return Err("The selected source has more than one rendered occurrence".into())}
+                if marked.target_instances == 1 {
+                    evidence.origin = InlineOriginEvidence::from_window(&marked.view, start);
+                    if let Some(origin) = origin { evidence.verify_origin(origin)?; }
+                }
+                evidence.graphics+=marked.view.graphics.len();
+                for glyph in &mut marked.view.glyphs {
+                    if !glyph.target {*evidence.outside.entry(glyph.text.clone()).or_default()+=1;}
+                    glyph.target=false;
+                }
+                verification::compare_inline_probe(&ordinary.view,&marked.view).map_err(fail)?;
+            }else{
+                evidence.graphics+=ordinary.view.graphics.len();
+                for glyph in ordinary.view.glyphs {
+                    *evidence.outside.entry(glyph.text).or_default()+=1;
+                }
+            }
+            start+=count;
+            if Some(start)==total {break}
+        }
+        if tagged.is_some()&&evidence.targets!=1{return Err("The edit has no unique visible target".into())}
+        Ok(evidence)
+    }
     fn predict_layout(&self,build:&Build,marker:&str,dx:f64,dy:f64,cancel:&Cancellation)->Result<CheckedInspection>{
         let sha=&build.receipt.outputs.get(".out/preview.pdf").ok_or("PDF receipt is missing")?.sha256;
         self.verifier.as_ref().ok_or("Layout verification is unavailable in this build")?.as_ref().map_err(Clone::clone)?.predict_displacement(&build.directory.join(".out/preview.pdf"),sha,marker,dx,dy,cancel)
@@ -413,6 +553,7 @@ impl Backend {
         same_recipe(&plan.baseline, &build)?;
         source_receipt(&build, &request.sources, &request.main)?;
         let mut private_builds = Vec::new();
+        let mut inline_probe = None;
         match &plan.policy {
             Policy::Semantic => {
                 // Parameter/style edits explicitly permit reflow. The exact
@@ -441,7 +582,70 @@ impl Backend {
                 verify_reorder_order(new_order.iter().map(|index| bounds[*index].1))?;
                 private_builds.extend([before, after]);
             }
-            Policy::DirectText { marker, before_probe, after_probe, displacement } => {
+            Policy::DirectText { marker, before_probe, after_probe, origin: Some(origin), .. } => {
+                let sources = before_probe.as_ref().ok_or("The inline edit is missing its source proof")?;
+                let retained = plan.baseline.inline_probe.get().filter(|probe| {
+                    probe.marker == *marker
+                        && probe.build.revision == plan.baseline.revision
+                        && same_recipe(&plan.baseline, &probe.build).is_ok()
+                        && source_receipt(&probe.build, sources, &request.main).is_ok()
+                        && probe.build.receipt.verify().is_ok()
+                });
+                let probe = match retained {
+                    Some(probe) => Arc::clone(&probe.build),
+                    None => self.private_layout_build(request, sources.clone(), lease)?,
+                };
+                same_recipe(&plan.baseline, &probe)?;
+                let verify_before = || -> Result<Arc<InlineEvidence>> {
+                    if let Some(evidence) = retained.and_then(|probe| probe.evidence.as_ref()) {
+                        lease.cancel.check()?;
+                        plan.baseline.receipt.verify()?;
+                        evidence.verify_origin(origin)?;
+                        return Ok(Arc::clone(evidence));
+                    }
+                    self.inline_evidence(&plan.baseline, Some((&probe, marker)), Some(origin), &lease.cancel).map(Arc::new)
+                };
+                let (before, next) = if let Some(sources) = after_probe {
+                    // Share the job's cancellation and keep the before PDFs
+                    // pinned while the single compiler builds the after probe.
+                    std::thread::scope(|scope| -> Result<_> {
+                        let inspection = std::thread::Builder::new().spawn_scoped(scope, || {
+                            let result = verify_before();
+                            if result.is_err() {
+                                lease.cancel.cancel();
+                            }
+                            result
+                        });
+                        let (before, next) = match inspection {
+                            Ok(inspection) => {
+                                let next = self.private_layout_build(request, sources.clone(), lease);
+                                let before = inspection.join().map_err(|_| "Inline verification stopped unexpectedly")??;
+                                (before, next?)
+                            }
+                            Err(_) => (verify_before()?, self.private_layout_build(request, sources.clone(), lease)?),
+                        };
+                        Ok((before, Some(next)))
+                    })?
+                } else {
+                    (verify_before()?, None)
+                };
+                private_builds.push(probe);
+                if let Some(probe) = &next {
+                    same_recipe(&build, probe)?;
+                }
+                let after = self.inline_evidence(
+                    &build, next.as_ref().map(|probe| (probe.as_ref(), marker.as_str())), None, &lease.cancel,
+                )?;
+                if before.outside != after.outside || before.graphics != after.graphics {
+                    return Err("Text or graphics outside the edited passage changed".into());
+                }
+                inline_probe = next.map(|build| RetainedInlineProbe {
+                    build,
+                    marker: marker.clone(),
+                    evidence: after.can_retain().then(|| Arc::new(after)),
+                });
+            }
+            Policy::DirectText { marker, before_probe, after_probe, displacement, origin:None } => {
                 let baseline = if let Some(sources) = before_probe {
                     let probe = self.equivalent_text_probe(request, sources, &plan.baseline, lease)?;
                     private_builds.push(probe.clone());
@@ -449,19 +653,24 @@ impl Backend {
                 } else {
                     plan.baseline.clone()
                 };
-                let candidate = self.equivalent_text_probe(request, after_probe, &build, lease)?;
                 let before = self.inspect_layout(
                     &baseline, before_probe.as_ref().map(|_| marker.as_str()), &lease.cancel,
                 )?;
-                let after = self.inspect_layout(&candidate, Some(marker), &lease.cancel)?;
+                let after = if let Some(sources) = after_probe {
+                    let probe = self.equivalent_text_probe(request, sources, &build, lease)?;
+                    let inspection = self.inspect_layout(&probe, Some(marker), &lease.cancel)?;
+                    private_builds.push(probe);
+                    inspection
+                } else {
+                    self.inspect_layout(&build, None, &lease.cancel)?
+                };
                 if let Some((dx, dy)) = displacement {
                     let prediction = self.predict_layout(&baseline, marker, *dx, *dy, &lease.cancel)?;
                     verification::compare_prediction(&before.view, &after.view, *dx, *dy, &prediction.view)
                         .map_err(fail)?;
                 } else {
-                    reflow(&before.view, &after.view)?;
+                    verify_text_reflow(&before.view, &after.view, after_probe.is_some())?;
                 }
-                private_builds.push(candidate);
             }
             Policy::Move { marker, .. } | Policy::Reflow { marker } => {
                 let tagged = &plan.baseline;
@@ -512,6 +721,7 @@ impl Backend {
             build,
             baseline: plan.baseline.clone(),
             private_builds,
+            inline_probe,
             cancel: lease.cancel.clone(),
         };
         approval.check(

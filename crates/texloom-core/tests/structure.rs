@@ -125,7 +125,7 @@ fn standalone_heading_lines_preserve_surrounding_paragraphs_and_exact_bytes() {
 
 #[test]
 fn literal_label_stays_with_its_heading_in_the_opaque_region() {
-    let heading = "\\subsection{مقدمة} \\label {sec:ch_1.intro}";
+    let heading = "\\subsection[Introduction]{مقدمة} \\label {sec:ch_1.intro}";
     let source = document(&format!("Before.\r\n  {heading}\r\nAfter."));
     let s = session(&source);
     let projection = s.source_projection("main.tex").unwrap();
@@ -143,9 +143,105 @@ fn literal_label_stays_with_its_heading_in_the_opaque_region() {
 }
 
 #[test]
+fn following_literal_label_and_heading_share_one_opaque_boundary() {
+    let heading = "\\section[Methods]{Full methods}\r\n  \\label{sec:methods}";
+    let source = document(&format!("Before.\r\n{heading}\r\nAfter."));
+    let s = session(&source);
+    let projection = s.source_projection("main.tex").unwrap();
+    exact_partition(&projection, &source);
+    let paragraphs: Vec<_> = candidates(&projection)
+        .into_iter()
+        .map(|index| projection.text(index).unwrap())
+        .collect();
+    assert_eq!(paragraphs, ["Before.", "After."]);
+    let index = projection
+        .regions()
+        .iter()
+        .position(|region| &source[region.range()] == heading)
+        .unwrap();
+    assert!(projection.entity_reference(index).is_none());
+}
+
+#[test]
+fn standalone_page_breaks_preserve_neighboring_paragraphs() {
+    for page_break in [r"\newpage", r"\clearpage"] {
+        let source = document(&format!("Before.\r\n  {page_break}\t\r\nAfter."));
+        let s = session(&source);
+        let projection = s.source_projection("main.tex").unwrap();
+        exact_partition(&projection, &source);
+        let paragraphs: Vec<_> = candidates(&projection)
+            .into_iter()
+            .map(|index| projection.text(index).unwrap())
+            .collect();
+        assert_eq!(paragraphs, ["Before.", "After."]);
+        let index = projection
+            .regions()
+            .iter()
+            .position(|region| source[region.range()].contains(page_break))
+            .unwrap();
+        assert!(projection.entity_reference(index).is_none());
+    }
+}
+
+#[test]
+fn explicit_paragraph_break_is_preserved_without_becoming_editable_content() {
+    let source = document("Before.\r\n  \\par\t\r\n\r\nAfter.");
+    let s = session(&source);
+    let projection = s.source_projection("main.tex").unwrap();
+    exact_partition(&projection, &source);
+    let breaks: Vec<_> = projection.regions().iter().enumerate()
+        .filter(|(_, region)| region.kind() == RegionKind::ParagraphBreak)
+        .collect();
+    assert_eq!(breaks.len(), 1);
+    let (index, region) = breaks[0];
+    assert_eq!(projection.text(index), Some("\r\n  \\par\t\r\n\r\n"));
+    assert!(projection.entity_reference(index).is_none());
+    assert_eq!(region.readiness(OperationKind::ReorderContent), Readiness::Unavailable(UnavailableReason::NotContent));
+}
+
+#[test]
+fn inline_and_nested_paragraph_breaks_stay_opaque() {
+    for source in [
+        "Before.\\par\nAfter.",
+        "Before.\n\\par{}",
+        "Before.\n\\par % trailing comment",
+        "\\begin{quote}\nBefore.\n\\par\nAfter.\n\\end{quote}",
+    ] {
+        let source = document(source);
+        let s = session(&source);
+        let projection = s.source_projection("main.tex").unwrap();
+        exact_partition(&projection, &source);
+        assert!(candidates(&projection).is_empty(), "{source}");
+    }
+}
+
+#[test]
+fn complex_page_breaks_do_not_expose_unproven_paragraphs() {
+    for page_break in [
+        r"\newpage{}",
+        r"\newpage trailing text",
+        r"Inline \clearpage",
+        r"\clearpage% comment",
+        "\\begin{quote}\n\\newpage\n\\end{quote}",
+    ] {
+        let source = document(&format!("Before.\n{page_break}\nAfter."));
+        let s = session(&source);
+        let projection = s.source_projection("main.tex").unwrap();
+        exact_partition(&projection, &source);
+        assert!(candidates(&projection).is_empty(), "{page_break}");
+    }
+}
+
+#[test]
 fn complex_headings_do_not_expose_unproven_paragraphs() {
     for heading in [
-        "\\section[Short]{Long}",
+        "\\section*[Short]{Long}",
+        "\\section[Short {formatted}]{Long}",
+        "\\section[Short[bracket]]{Long}",
+        "\\section[Short\ncontinued]{Long}",
+        "\\section[Short% comment]{Long}",
+        "\\section[Short{Long}",
+        "\\section[]{Long}",
         "\\section{\\textbf{Title}}",
         "\\section{^^5cfoo}",
         "\\section{Title} inline",
@@ -156,6 +252,10 @@ fn complex_headings_do_not_expose_unproven_paragraphs() {
         "\\section{Title}\\label{sec:x}\\label{sec:y}",
         "\\section{Title}\\label{sec:x}% comment",
         "\\section{Title}\\label{sec:x} trailing text",
+        "\\section{Title}\n\\label{\\key}",
+        "\\section{Title}\n\n\\label{sec:detached}",
+        "\\section{Title}\\label{sec:a}\n\\label{sec:b}",
+        "\\section{Title}\n\\label{sec:a} trailing text",
         "Inline \\section{Title}",
         "\\section{\nMultiline}",
         "\\begin{quote}\n\\section{Title}\n\\end{quote}",
@@ -396,6 +496,51 @@ fn source_fragments_wait_for_included_file_context() {
     let p = s.source_projection("part.tex").unwrap();
     exact_partition(&p, "Included prose.");
     assert!(candidates(&p).is_empty());
+}
+
+#[test]
+fn a_blank_line_bounded_literal_input_preserves_main_paragraph_candidates() {
+    let input = "\\input{chapters/notes.tex}";
+    let source = document(&format!("Before.\n\n{input}\n\nAfter.\n\nNext."));
+    let part = "First note.\r\n\\par\r\nSecond note.\r\n";
+    let s = Session::new(
+        BTreeMap::from([("main.tex".into(), source.clone()), ("chapters/notes.tex".into(), part.into())]),
+        Profile { main: "main.tex".into(), engine: "auto".into() },
+    ).unwrap();
+    let main = s.source_projection("main.tex").unwrap();
+    exact_partition(&main, &source);
+    assert_eq!(candidates(&main).into_iter().filter_map(|index| main.text(index)).collect::<Vec<_>>(),
+        ["Before.", "After.", "Next."]);
+    let (index, _) = main.regions().iter().enumerate().find(|(index, _)| main.text(*index) == Some(input)).unwrap();
+    assert!(main.entity_reference(index).is_none());
+    let included = s.source_projection("chapters/notes.tex").unwrap();
+    exact_partition(&included, part);
+    assert!(candidates(&included).is_empty());
+}
+
+#[test]
+fn input_with_unknown_content_or_context_keeps_the_main_projection_opaque() {
+    for (include_line, fragment) in [
+        ("\\input{part.tex}", None),
+        ("\\input{part.tex}", Some("\\input{nested.tex}")),
+        ("\\input{part.tex}", Some("\\newpage\nA paragraph.")),
+        ("\\input{part.tex}", Some("\\global\\let\\par\\relax")),
+        ("\\input{part.tex}", Some("A paragraph. % comment")),
+        ("\\input{../part.tex}", Some("A paragraph.")),
+        ("\\input{part}", Some("A paragraph.")),
+        ("More text \\input{part.tex}", Some("A paragraph.")),
+        ("\\input{part.tex}\nContinued on the next source line.", Some("A paragraph.")),
+    ] {
+        let source = document(&format!("Before.\n\n{include_line}\n\nAfter."));
+        let mut sources = BTreeMap::from([("main.tex".into(), source.clone())]);
+        if let Some(fragment) = fragment {
+            sources.insert("part.tex".into(), fragment.into());
+        }
+        let s = Session::new(sources, Profile { main: "main.tex".into(), engine: "auto".into() }).unwrap();
+        let main = s.source_projection("main.tex").unwrap();
+        exact_partition(&main, &source);
+        assert!(candidates(&main).is_empty(), "{include_line} {fragment:?}");
+    }
 }
 
 #[test]

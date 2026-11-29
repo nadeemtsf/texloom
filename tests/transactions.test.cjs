@@ -2,11 +2,13 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const vm=require('node:vm');
+const inlineGroup=(primary,file='main.tex',paragraphs=[])=>({file,primary,paragraphs});
 
 async function setup({tracing=false,presentation=false}={}){
  const transactions=await import('../web/core/transactions.js');
  const {bindPDFScrolling}=await import('../web/core/pdf-scroll.js');
  const selectionProof=await import('../web/core/selection-proof.js');
+ const inlineText=await import('../web/core/inline-text.js');
  const {DocumentClient,editorText,sameSources}=await import('../web/core/document-client.js');
  const {TypingRecoveryController}=await import('../web/core/typing-recovery.js');
  const {CloseController}=await import('../web/core/close-controller.js');
@@ -24,7 +26,7 @@ async function setup({tracing=false,presentation=false}={}){
  const {applyTextInputAppearance,renderProtectedCommands}=await import('../web/core/text-input-appearance.js');
  const {positionDialogNear,clearDialogPosition}=await import('../web/core/dialog-anchor.js');
  const elements=new Map();
- function element(id){if(!elements.has(id))elements.set(id,{value:'',checked:false,disabled:false,open:false,textContent:'',style:{},classList:{add(){},remove(){},toggle(){}},setAttribute(){},replaceChildren(){},append(){},listeners:new Map(),addEventListener(name,fn){this.listeners.set(name,fn)},removeEventListener(name,fn){if(this.listeners.get(name)===fn)this.listeners.delete(name)},focus(){},showModal(){this.open=true},close(){this.open=false}});return elements.get(id)}
+ function element(id){if(!elements.has(id))elements.set(id,{id,value:'',checked:false,disabled:false,open:false,textContent:'',style:{},classList:{add(){},remove(){},toggle(){}},setAttribute(){},replaceChildren(){},append(){},listeners:new Map(),addEventListener(name,fn){this.listeners.set(name,fn)},removeEventListener(name,fn){if(this.listeners.get(name)===fn)this.listeners.delete(name)},contains(){return false},focus(){},showModal(){this.open=true},close(){this.open=false}});return elements.get(id)}
  const model={setValue(){},setEOL(){},getValue:()=>'',getOffsetAt:p=>p.column-1};
  const composition={};
  const editor={onDidChangeModelContent(fn){control.onEdit=fn},onDidChangeCursorPosition(){},onDidChangeCursorSelection(fn){control.onSelection=fn},addCommand(){},
@@ -35,7 +37,8 @@ async function setup({tracing=false,presentation=false}={}){
  const context=vm.createContext({
   createCompileInvoke,startPDFWorker,PreliminaryPreview,PreliminaryPDFSurface,renderPreliminaryPDF,acceptUnverifiedPreview,
   capturePDFScrollAnchor:()=>null,Channel:class{constructor(callback){this.onmessage=callback}},
-  ...transactions,...selectionProof,bindPDFScrolling,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,validateSelectionProbe:(...args)=>control.prove?control.prove(...args):selectionProof.validateSelectionProbe(...args),DocumentClient,editorText,sameSources,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,PDFSearch,SetupHelp,installPerformanceDiagnostics,performanceOutcome,initialSnapshot:native.snapshot(),inside:()=>true,PDFPageView:class{},EventBus:class{},SimpleLinkService:class{},self:{},EditorWorker:class{},pdfWorkerURL:'test-worker',
+  InlineSurface:class { constructor(element){this.element=element}get value(){return this.element.value}initialize(entry){this.element.value=entry.text}position(){}drawSelection(){}clearSelection(){}refresh(){}dispose(){}offsetAt(row,x){return row.offsets[inlineText.caretOffset(row.stops,x)]}select(i){this.element.range=[i,i]}insert(s){const el=this.element,pos=el.range[0];el.value=el.value.slice(0,pos)+s+el.value.slice(el.range[1]);this.select(pos+s.length);el.oninput({})}},
+  ...transactions,...selectionProof,...inlineText,bindPDFScrolling,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,validateSelectionProbe:(...args)=>control.prove?control.prove(...args):selectionProof.validateSelectionProbe(...args),DocumentClient,editorText,sameSources,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,PDFSearch,SetupHelp,installPerformanceDiagnostics,performanceOutcome,initialSnapshot:native.snapshot(),inside:()=>true,PDFPageView:class{},EventBus:class{},SimpleLinkService:class{},self:{},EditorWorker:class{},pdfWorkerURL:'test-worker',
   CanvasController:class{clear(){}bind(){}selectObject(){}},
   monaco:{languages:{register(){},setMonarchTokensProvider(){},setLanguageConfiguration(){}},editor:{defineTheme(){},createModel:()=>model,create:()=>editor,EndOfLineSequence:{LF:0}},KeyMod:{CtrlCmd:1,Shift:2},KeyCode:{KeyS:1,Enter:2,KeyZ:3,KeyY:4}},
   pdfjs:{GlobalWorkerOptions:{}},structuredClone,crypto:require('node:crypto').webcrypto,
@@ -66,6 +69,21 @@ test('PDF wheel scrolling and Ctrl zoom never compile or mutate native document 
  t.run('pdfNavigation.cancelZoom()');
  assert.equal(viewport.scrollTop,40);assert.equal(compiles,0);
  assert.equal(JSON.stringify(t.native.snapshot()),before);assert.equal(t.native.history.length,0);
+});
+
+test('the timer next to Auto compile follows the displayed build for this project',async()=>{
+ const t=await setup();
+ t.run("$('auto').checked=false;updateControls();");
+ const timer=t.elements.get('last-compile-time');
+ assert.equal(timer.textContent,'');
+ t.control.compile=async()=>({ok:true,log:'',seconds:1.28,engine:'pdflatex',build_id:'timed-pdf',objects:[]});
+ await t.run("compile('manual')");
+ assert.equal(timer.textContent,'Last compile 1.28 s');
+ t.control.compile=async()=>{throw Error('Candidate compilation failed')};
+ await t.run("compile('manual')");
+ assert.equal(timer.textContent,'Last compile 1.28 s');
+ t.run('state.result=null;updateControls();');
+ assert.equal(timer.textContent,'');
 });
 
 for(const failure of ['prepare','compile'])test(`paragraph insertion keeps the accepted source and PDF after ${failure} rejection`,async()=>{
@@ -359,6 +377,144 @@ async function probeSetup(){
  t.control.prove=()=>({schema:1,build_id:'last-good',page:1,x:20,y:30,width:100,height:12,runs:[],lines:[]});
  return t;
 }
+test('typing directly on a proved PDF line retains newer keystrokes across verification',async()=>{
+ const t=await probeSetup();
+ const original='Original source';
+ const line={text:original,x:20,y:32,width:150,height:12,baseline:42,runs:[{size:12}]};
+ const viewport=t.elements.get('preview-scroll');
+ viewport.getBoundingClientRect=()=>({top:0,left:0,bottom:600,right:550,width:550});
+ viewport.scrollTop=viewport.scrollLeft=0;
+ let compiles=0;
+ t.control.compile=async()=>{compiles++;throw Error('Clicking the PDF must not run TeX')};
+ t.run('state.view').pages=[{number:1,lines:[line]}];
+ const input=t.run("$('inline-text')");input.hidden=true;
+ const shell={getBoundingClientRect:()=>({left:0,top:0,width:550,height:700})};
+ line.page=1;
+ const page={number:1,shell,lines:[line]};
+ t.run('state.view').pages=[page];
+ const {buildInlineIndex}=await import('../web/core/inline-text.js');
+ t.control.flows=source=>[{range:[0,source.length],text:source,expected:source}];
+ t.run('state.view').inlineIndex=buildInlineIndex(t.run('state.view'),t.control.flows(original).map(flow=>inlineGroup(flow)),{'main.tex':original});
+ t.run('openInlineEdit')(line,page,105);
+ assert.equal(compiles,0);
+ assert.deepEqual(input.range,[8,8]);
+ assert.equal(input.value,original);
+ assert.equal(input.hidden,false);
+ t.run('document').activeElement=input;
+ t.run("publishPrepared=(prepared,result)=>{state.pdf=prepared.pdf;state.result=result;state.view=prepared;state.compiled=state.revision}");
+ let candidateText,holdBuild,completeBuild;
+ t.control.plan=async request=>{
+   assert.equal(request.action,'edit_plain_flow');
+   assert.equal(request.plain,true);
+   assert.equal(request.inline_origin.page,1);
+   assert.deepEqual(Array.from(request.selection),[0,request.expected.length]);
+   candidateText=request.content;
+   return {sources:{'main.tex':candidateText,'custom.sty':'Style source'},file:'main.tex'};
+ };
+ t.control.compile=async()=>{
+   if(candidateText==='Original text')await new Promise(resolve=>{completeBuild=resolve;holdBuild()});
+   return {ok:true,build_id:'updated-pdf'};
+ };
+ t.control.prepare=async result=>({
+   result,pdf:{destroy:async()=>{}},scale:1,pageCount:1,pages:[{number:1,shell,lines:[{...line,text:candidateText}]}]
+ });
+ const compiling=new Promise(resolve=>{holdBuild=resolve});
+ input.value='Original text';
+ t.run('queueInlineEdit(inlineEditContext)');
+ assert.equal(t.native.sources['main.tex'],original);
+ const first=t.run('flushInlineEdit(inlineEditContext)');
+ await compiling;
+ input.value='Original texts';input.range=[14,14];
+ t.run('queueInlineEdit(inlineEditContext)');
+ completeBuild();
+ assert.equal(await first,true);
+ assert.equal(input.value,'Original texts');
+ assert.deepEqual(input.range,[14,14]);
+ assert.equal(input.hidden,false);
+ assert.equal(t.native.sources['main.tex'],'Original text');
+
+ assert.equal(await t.run('flushInlineEdit(inlineEditContext)'),true);
+ assert.equal(t.native.sources['main.tex'],'Original texts');
+ assert.equal(t.native.sources['custom.sty'],'Style source');
+ assert.equal(input.hidden,false);
+ assert.equal(t.native.history.length,2);
+
+ input.value='This line now wraps';
+ t.control.prepare=async result=>({result,pdf:{destroy:async()=>{}},scale:1,pageCount:1,pages:[{number:1,shell,lines:[line]}]});
+ assert.equal(await t.run('flushInlineEdit(inlineEditContext)'),false);
+ assert.equal(t.native.sources['main.tex'],'Original texts');
+ assert.equal(input.value,'This line now wraps');
+ t.run('closeInlineEdit(inlineEditContext)');
+ assert.equal(input.hidden,true);
+});
+
+test('published rows share logical offsets through paragraphs, wrapping and a font change',async()=>{
+ const {inlineRows,buildInlineIndex}=await import('../web/core/inline-text.js');
+ const text='A red word wraps here.\nBlue text follows.';
+ const lines=['A red word','wraps here.','Blue text follows.'].map(text=>({text,page:1}));
+ const rows=inlineRows(lines,text);
+ assert.deepEqual(rows.map(row=>[row.start,row.end]),[[0,10],[11,22],[23,41]]);
+ assert.equal(text[rows[2].start-1],'\n');
+ assert.equal(text[rows[1].start-1],' ');
+ const index=buildInlineIndex({pages:[{lines}]},[inlineGroup({text,expected:'formatted',range:[10,19]})],{'main.tex':'formatted'});
+ assert.equal(index.byLine.get(lines[0]).entry,index.byLine.get(lines[2]).entry);
+ assert.equal(inlineRows([{text:'Good bye.'}],'Goodbye.')[0].end,8);
+ assert.equal(inlineRows([{text:'Unexpected'}],text),null);
+});
+
+test('repeated passages need a unique correspondence before caret placement',async()=>{
+ const {buildInlineIndex}=await import('../web/core/inline-text.js');
+ const lines=['Again.','Again.'].map(text=>({text,page:1}));
+ const view={pages:[{lines}]},first={text:'Again.',range:[0,6],expected:'Again.'};
+ assert.equal(buildInlineIndex(view,[inlineGroup(first)],{'main.tex':''}).byLine.size,0);
+ const second={...first,range:[20,26]};
+ assert.equal(buildInlineIndex(view,[first,second].map(flow=>inlineGroup(flow)),{'main.tex':''}).byLine.get(lines[1]).entry.start,20);
+});
+
+test('long pages map separate project files and split a flow that crosses a page',async()=>{
+ const {buildInlineIndex,findInlineFlow}=await import('../web/core/inline-text.js');
+ const line=(text,page)=>({text,page,runs:[]});
+ const lead=line('Lead sentence.',20),next=line('Continued paragraph.',21),last=line('Final paragraph.',22);
+ const pages=[{number:20,lines:[lead],inlineReason:null,selectionReason:'Object movement is unavailable'},
+   {number:21,lines:[next],inlineReason:null},{number:22,lines:[last],inlineReason:null}];
+ const part=(text,start)=>({range:[start,start+text.length],text,expected:text});
+ const first='Lead sentence.\nContinued paragraph.';
+ const groups=[inlineGroup(part(first,0),'sections/part.tex',[part(lead.text,0),part(next.text,15)]),
+   inlineGroup(part(last.text,0),'sections/end.tex')];
+ const view={pages};
+ view.inlineIndex=buildInlineIndex(view,groups,{'sections/part.tex':first,'sections/end.tex':last.text});
+ assert.equal(view.inlineIndex.byLine.get(next).entry.start,15);
+ assert.equal(findInlineFlow(view,{file:'sections/end.tex',start:0,text:last.text}).page.number,22);
+ assert.equal(findInlineFlow(view,{file:'sections/part.tex',start:0,text:lead.text}).page.number,20);
+});
+
+test('adjacent paragraphs on the same physical page keep one editable flow',async()=>{
+ const {buildInlineIndex}=await import('../web/core/inline-text.js');
+ const [lead,first,next]=['Lead.','First.','Second.'].map((text,i)=>({text,page:i?21:20}));
+ const part=(line,start)=>({range:[start,start+line.text.length],text:line.text,expected:line.text});
+ const file='sections/example.tex',source='\uFEFFLead.\r\n\r\nFirst.\r\n\r\nSecond.';
+ const primary={range:[0,source.replace(/^\uFEFF/u,'').replaceAll('\r\n','\n').length],expected:source.slice(1),
+   text:'Lead.\nFirst.\nSecond.'};
+ const groups=[inlineGroup(primary,file,[part(lead,0),part(first,7),part(next,15)])];
+ const view={pages:[{lines:[lead]},{lines:[first,next]}]};
+ const index=buildInlineIndex(view,groups,{[file]:source});
+ const firstEntry=index.byLine.get(first).entry;
+ assert.equal(index.byLine.get(next).entry,firstEntry);
+ assert.equal(firstEntry.content,'First.\r\n\r\nSecond.');
+ assert.equal(firstEntry.text,'First.\nSecond.');
+ assert.equal(index.byLine.get(next).row.offsets[0],7);
+ assert.notEqual(index.byLine.get(lead).entry,firstEntry);
+});
+
+test('a rendered line without matching source starts no mapping or compilation',async()=>{
+ const t=await probeSetup();
+ const line={text:'Generated text',runs:[{size:12}]},page={number:1,lines:[line]};
+ t.run('state.view').pages=[page];
+ t.run('openInlineEdit')(line,page,30);
+ assert.match(t.elements.get('toast').textContent,/no unique editable source/);
+ assert.equal(t.native.pending.size,0);assert.equal(t.native.history.length,0);
+});
+
 test('paragraph selection uses an anchored probe without committing source, history or the displayed PDF',async()=>{
  const t=await probeSetup();let finish,destroyed=false;t.control.prepare=()=>new Promise(r=>finish=r);
  const plan=t.control.plan;
@@ -555,4 +711,247 @@ test('dropping inside an unrelated wrapped paragraph cannot commit or fall back 
  assert.equal(plans,0);
  assert.equal(t.native.history.length,0);
  assert.equal(t.native.sources['main.tex'],'Original source');
+});
+
+test('an old zoom completion cannot relabel a replacement PDF',async()=>{
+ const t=await setup();
+ t.run(`
+   state.pdf={};state.zoom=0;
+   $('preview-scroll').clientWidth=500;
+   state.view={scale:1,pages:[],pageSizes:new Map([[1,{width:500}]]),
+     zoomTo(scale){this.scale=scale},
+     finishZoom(){return new Promise(resolve=>{globalThis.finishOldZoom=resolve})}};
+ `);
+ const old=t.run('renderPDF()');
+ t.run(`
+   state.view={pageCount:1,pages:[],scale:1.75};
+   state.zoom=1.75;$('fit').textContent='175%';
+   finishOldZoom(true);
+ `);
+ await old;
+ assert.equal(t.elements.get('fit').textContent,'175%');
+ assert.equal(t.run('state.zoom'),1.75);
+});
+
+test('a blocked zoom command leaves the PDF scale and label alone',async()=>{
+ const t=await setup();
+ t.run(`
+   state.pdf={};state.zoom=1.25;$('fit').textContent='125%';
+   state.view={scale:1.25,pages:[],pageSizes:new Map([[1,{width:500}]]),
+     zoomTo(){throw Error('A draft cannot be moved by a zoom command')},
+     finishZoom:async()=>false};
+   inlineEditContext={};
+ `);
+ await t.elements.get('zoom-in').onclick();
+ assert.equal(t.run('state.zoom'),1.25);
+ assert.equal(t.elements.get('fit').textContent,'125%');
+});
+
+test('a stale source-to-PDF failure stays silent after the cursor moves',async()=>{
+ const t=await setup();
+ t.run(`
+   globalThis.sourceLine=3;
+   editor.getPosition=()=>({lineNumber:sourceLine});
+   state.client.forward=()=>new Promise((_,reject)=>{globalThis.failOldMapping=reject});
+ `);
+ const old=t.run('showCurrentSourceInPDF()');
+ t.run("sourceLine=4;failOldMapping(Error('An earlier mapping failed'));");
+ await old;
+ assert.equal(t.run("$('toast').textContent"),'');
+ const current=t.run('showCurrentSourceInPDF()');
+ t.run("failOldMapping(Error('The current mapping failed'));");
+ await current;
+ assert.equal(t.run("$('toast').textContent"),'The current mapping failed');
+});
+
+test('compiler profile and history stay with the project while another project is opening',async()=>{
+ const t=await setup();
+ const before=JSON.stringify(t.native.snapshot());
+ let admit, rejectOpen;
+ const requested=new Promise(resolve=>{admit=resolve});
+ const invocations=[];
+ t.native.invoke=async(name,args)=>{
+   invocations.push({name,args});
+   if(name!=='open_project')throw new Error(`Unexpected command ${name}`);
+   return new Promise((_resolve,reject)=>{rejectOpen=reject;admit()});
+ };
+ t.run('state.canUndo=true;state.canRedo=true');
+ const opening=t.run("openProject('other/main.tex')");
+ await requested;
+ const engine=t.elements.get('engine'), main=t.elements.get('main-file');
+ assert.equal(engine.disabled,true);
+ assert.equal(main.disabled,true);
+ for(const id of ['undo','redo','compile','save'])assert.equal(t.elements.get(id).disabled,true,id);
+ engine.value='xelatex';
+ engine.onchange();
+ main.value='other.tex';
+ main.onchange();
+ await t.run('undo()');
+ await t.run('undo(true)');
+ await t.run('state.client.flush()');
+ assert.equal(t.run('state.engine'),'auto');
+ assert.equal(t.run('state.project.main'),'main.tex');
+ assert.equal(t.run('state.revision'),0);
+ assert.equal(engine.value,'auto');
+ assert.equal(main.value,'main.tex');
+ assert.equal(JSON.stringify(t.native.snapshot()),before);
+ assert.deepEqual(invocations.map(item=>item.name),['open_project']);
+ rejectOpen(new Error('File disappeared'));
+ await opening;
+ for(const id of ['engine','main-file','undo','redo','compile','save'])assert.equal(t.elements.get(id).disabled,false,id);
+
+ t.native.invoke=async(name,args)=>{
+   assert.equal(name,'document_profile');
+   assert.equal(args.projectId,'test');
+   assert.equal(args.main,'main.tex');
+   assert.equal(args.engine,'xelatex');
+   return {...t.native.snapshot(),engine:args.engine,revision:args.revision+1};
+ };
+ engine.value='xelatex';
+ engine.onchange();
+ await t.run('state.client.flush()');
+ assert.equal(t.run('state.client.snapshot.engine'),'xelatex');
+});
+
+async function pausedPDFDraft(){
+ const t=await probeSetup();
+ const original=t.native.sources['main.tex'];
+ const line={text:original,page:1,x:20,y:32,width:150,height:12,baseline:42,runs:[{size:12}]};
+ const shell={getBoundingClientRect:()=>({left:0,top:0,width:550,height:700})};
+ const page={number:1,shell,lines:[line]};
+ t.run('state.view').pages=[page];
+ const {buildInlineIndex}=await import('../web/core/inline-text.js');
+ t.control.flows=source=>[{range:[0,source.length],text:source,expected:source}];
+ t.run('state.view').inlineIndex=buildInlineIndex(t.run('state.view'),[inlineGroup(t.control.flows(original)[0])],{'main.tex':original});
+ const input=t.run("$('inline-text')");
+ input.hidden=true;
+ t.run('openInlineEdit')(line,page,50);
+ t.run("document.activeElement=$('inline-text');publishPrepared=(prepared,result)=>{state.pdf=prepared.pdf;state.result=result;state.view=prepared;state.compiled=state.revision}");
+ let candidateText,builds=0;
+ t.control.plan=async request=>{
+   candidateText=request.content;
+   return {sources:{...request.sources,'main.tex':candidateText},file:'main.tex'};
+ };
+ t.control.compile=async()=>{
+   builds++;
+   if(t.control.holdInline)await t.control.holdInline();
+   return {ok:true,build_id:'draft-'+builds};
+ };
+ t.control.prepare=async result=>({result,pdf:{destroy:async()=>{}},scale:1,pageCount:1,
+   pages:[{number:1,shell,lines:[{...line,text:candidateText}]}]});
+ t.run(`self.timers=[];
+   setTimeout=(fn,delay)=>{const timer={fn,delay,canceled:false};self.timers.push(timer);return timer};
+   clearTimeout=timer=>{if(timer)timer.canceled=true};`);
+ const timers=t.run('self.timers');
+ const auto=t.elements.get('auto');
+ const edit=text=>{input.value=text;input.oninput({})};
+ const nextInlineTimer=()=>timers.filter(timer=>timer.delay===650).at(-1);
+ return {t,input,auto,edit,timers,nextInlineTimer,builds:()=>builds,original};
+}
+
+test('Auto compile off keeps PDF typing and blur local until Compile',async()=>{
+ const f=await pausedPDFDraft();
+ f.auto.checked=false;
+ f.edit('Updated source');
+ assert.equal(f.nextInlineTimer(),undefined);
+ f.t.run('document.activeElement=null');
+ f.input.onblur();
+ const blur=f.timers.find(timer=>timer.delay===0);
+ blur.fn();
+ assert.equal(f.nextInlineTimer(),undefined);
+ assert.equal(await f.t.run('finishInlineEdit()'),false);
+ assert.equal(f.builds(),0);
+ assert.equal(f.t.native.sources['main.tex'],f.original);
+ assert.equal(f.input.value,'Updated source');
+ assert.match(f.t.elements.get('selection-hint').textContent,/waiting/i);
+ await f.t.elements.get('compile').onclick();
+ assert.equal(f.builds(),1);
+ assert.equal(f.t.native.sources['main.tex'],'Updated source');
+ assert.equal(f.t.native.history.length,1);
+});
+
+test('toggling Auto compile retires queued PDF edit callbacks and resumes the draft when enabled',async()=>{
+ const f=await pausedPDFDraft();
+ f.auto.checked=true;
+ f.edit('Updated source');
+ const stale=f.nextInlineTimer();
+ assert.ok(stale);
+ f.auto.checked=false;
+ f.auto.onchange();
+ assert.equal(stale.canceled,true);
+ await stale.fn();
+ assert.equal(f.builds(),0);
+ assert.equal(f.t.native.sources['main.tex'],f.original);
+ f.auto.checked=true;
+ f.auto.onchange();
+ const live=f.nextInlineTimer();
+ assert.notEqual(live,stale);
+ await stale.fn();
+ assert.equal(live.canceled,false);
+ await live.fn();
+ assert.equal(f.builds(),1);
+ assert.equal(f.t.native.sources['main.tex'],'Updated source');
+});
+
+test('Auto compile off stops a second PDF edit waiting behind in-flight verification',async()=>{
+ const f=await pausedPDFDraft();
+ f.auto.checked=true;
+ let started,release;
+ const pending=new Promise(resolve=>{started=resolve});
+ f.t.control.holdInline=()=>new Promise(resolve=>{release=resolve;started()});
+ f.edit('First update');
+ const first=f.nextInlineTimer().fn();
+ await pending;
+ f.edit('Second update');
+ const next=f.nextInlineTimer().fn();
+ f.auto.checked=false;
+ f.auto.onchange();
+ f.t.control.holdInline=null;
+ release();
+ assert.equal(await first,true);
+ assert.equal(await next,false);
+ assert.equal(f.builds(),1);
+ assert.equal(f.t.native.sources['main.tex'],'First update');
+ assert.equal(f.input.value,'Second update');
+ await f.t.elements.get('compile').onclick();
+ assert.equal(f.builds(),2);
+ assert.equal(f.t.native.sources['main.tex'],'Second update');
+ assert.equal(f.input.hidden,false);
+});
+
+test('closing with paused PDF typing uses the usual save or discard decision',async()=>{
+ const f=await pausedPDFDraft();
+ f.auto.checked=false;
+ f.edit('Pending history');
+ f.t.run('closeController.closeWindow=async()=>{self.closeApproved=true}');
+ let prevented=false;
+ const closing=f.t.control.onClose({preventDefault(){prevented=true}});
+ const dialog=f.t.elements.get('unsaved-close-dialog');
+ assert.equal(prevented,true);
+ assert.equal(dialog.open,true);
+ dialog.returnValue='discard';
+ dialog.listeners.get('close')();
+ await closing;
+ assert.equal(f.t.run('self.closeApproved'),true);
+ assert.equal(f.t.native.sources['main.tex'],f.original);
+ assert.equal(f.builds(),0);
+});
+
+test('Save with Auto compile off verifies the PDF edit before writing source',async()=>{
+ const f=await pausedPDFDraft();
+ f.auto.checked=false;
+ f.edit('Save this edit');
+ const invoke=f.t.native.invoke.bind(f.t.native);
+ let saved;
+ f.t.native.invoke=async(name,args)=>{
+   if(name!=='save_document')return invoke(name,args);
+   saved=f.t.native.snapshot();
+   assert.equal(args.revision,saved.revision);
+   return {revision:saved.revision,recovery:saved.recovery};
+ };
+ await f.t.elements.get('save').onclick();
+ assert.equal(f.builds(),1);
+ assert.equal(saved.sources['main.tex'],'Save this edit');
+ assert.equal(f.t.native.history.length,1);
+ assert.equal(f.input.hidden,true);
 });

@@ -1,0 +1,191 @@
+import {paintInlineDraft} from './inline-draft.js';
+import {caretOffset} from './inline-text.js';
+
+// The browser owns the caret, IME, selection and keyboard editing. Keep each
+// logical break as an actual newline so Backspace can traverse styled spans.
+export class InlineSurface {
+  constructor(element) {
+    this.element=element;
+    this.markers=element.ownerDocument.createElement('div');
+    this.markers.className='pdf-typing-selection';
+    this.markers.setAttribute('aria-hidden','true');
+    this.draft=element.ownerDocument.createElement('canvas');
+    this.draft.className='pdf-typing-line-draft';
+    this.draft.setAttribute('aria-hidden','true');
+    this.draft.hidden=true;
+  }
+  get value() { return this.element.innerText.replace(/\r\n?/gu,'\n'); }
+  get selection() {
+    const node=this.element,selection=node.ownerDocument.getSelection();
+    if(!selection?.rangeCount||!node.contains(selection.focusNode)||!node.contains(selection.anchorNode))return null;
+    const offset=(child,end)=>{
+      // A prefix ending at the beginning of a block omits its leading newline
+      // in innerText. Measure with a sentinel at the exact DOM position.
+      const doc=node.ownerDocument,path=[];
+      for(let current=child;current!==node;current=current.parentNode)
+        path.push(Array.prototype.indexOf.call(current.parentNode.childNodes,current));
+      const box=node.cloneNode(true);
+      box.removeAttribute('id');box.removeAttribute('contenteditable');
+      box.style.cssText='position:fixed;left:-100000px;white-space:pre-wrap;opacity:0';
+      let boundary=box;
+      for(const index of path.reverse())boundary=boundary.childNodes[index];
+      let sentinel='\uFFFF';
+      while(box.textContent.includes(sentinel))sentinel+='\uFFFF';
+      const range=doc.createRange();range.setStart(boundary,end);range.collapse(true);
+      range.insertNode(doc.createTextNode(sentinel));
+      doc.body.append(box);
+      try{return box.innerText.indexOf(sentinel)}finally{box.remove()}
+    };
+    const head=offset(selection.focusNode,selection.focusOffset);
+    const anchor=selection.isCollapsed?head:offset(selection.anchorNode,selection.anchorOffset);
+    return head>=0&&anchor>=0?{anchor,head}:null;
+  }
+  select(offset,row) {
+    const node=this.element,selection=node.ownerDocument.getSelection();
+    this.preferredRow=row;
+    node.focus({preventScroll:true});
+    const range=document.createRange();
+    for(const block of node.children){
+      const length=block.textContent.length;
+      if(offset>length){offset-=length+1;continue}
+      const walker=document.createTreeWalker(block,NodeFilter.SHOW_TEXT);
+      let text;
+      while((text=walker.nextNode())&&offset>text.length)offset-=text.length;
+      range.setStart(text||block,text?offset:0);range.collapse(true);
+      selection.removeAllRanges();selection.addRange(range);return;
+    }
+    range.selectNodeContents(node);range.collapse(false);selection.removeAllRanges();selection.addRange(range);
+  }
+  initialize(entry,scale) {
+    const node=this.element,fragment=document.createDocumentFragment(),rows=entry.rows;
+    const left=Math.min(...rows.map(r=>r.line.x));
+    const newBlock=()=>{const block=document.createElement('div');fragment.append(block);return block};
+    let block=newBlock(),cursor=0;
+    const literal=end=>{
+      const parts=entry.text.slice(cursor,end).split('\n');
+      for(const [i,part] of parts.entries()){
+        if(i){if(!block.hasChildNodes())block.append(document.createElement('br'));block=newBlock()}
+        if(part)block.append(document.createTextNode(part));
+      }
+      cursor=end;
+    };
+    for(const [i,row] of rows.entries()){
+      literal(row.start);
+      if(!block.hasChildNodes()){
+        block.style.textIndent=(row.line.x-left)*scale+'px';
+        if(i){
+          const previous=rows[i-1].line;
+          block.style.paddingTop=Math.max(0,(row.line.y-previous.y-previous.height*1.2)*scale)+'px';
+        }
+      }
+      let column=0;
+      for(const [j,run] of row.line.runs.entries()){
+        if(j)column++;
+        const end=row.offsets[column+(run.text??row.line.text).length];
+        const span=document.createElement('span');
+        span.textContent=entry.text.slice(cursor,end);cursor=end;
+        span.style.fontFamily=run.font?JSON.stringify(run.font)+', serif':'serif';
+        span.style.fontSize=run.size*scale+'px';
+        block.append(span);column+=(run.text??row.line.text).length;
+      }
+    }
+    literal(entry.text.length);
+    if(!block.hasChildNodes())block.append(document.createElement('br'));
+    node.replaceChildren(fragment);
+  }
+  dispose() {
+    this.draft.remove();
+    this.markers.remove();
+    this.element.classList.remove('pdf-typing-draft');
+  }
+  refresh() {
+    const value=this.value, changed=value!==this.entry.text;
+    this.draftRows=changed?paintInlineDraft(this.draft,this.page,this.entry,value,this.scale,this.preferredRow):null;
+    this.draft.hidden=!this.draftRows;
+    this.element.classList.toggle('pdf-typing-draft',changed&&!this.draftRows);
+    this.drawSelection();
+  }
+  offsetAt(row,x) {
+    const mapped=this.draftRows?.find(item=>item.line===row.line)||row;
+    const column=caretOffset(mapped.stops,x);
+    return column===null?null:mapped.offsets[column];
+  }
+  clearSelection() { this.markers.replaceChildren(); }
+  rowAt(offset,rows=this.draftRows||this.entry.rows) {
+    const contains=row=>row.start<=offset&&offset<=row.end;
+    return rows.find(row=>row.line===this.preferredRow?.line&&contains(row))||rows.find(contains)
+      ||rows.findLast(row=>row.end<offset)||rows[0];
+  }
+  navigate(key) {
+    if(this.element.classList.contains('pdf-typing-draft'))return false;
+    const selection=this.selection;
+    if(!selection||selection.anchor!==selection.head)return false;
+    const rows=this.draftRows||this.entry.rows,row=this.rowAt(selection.head,rows);
+    if(key==='Home'||key==='End'){
+      this.select(key==='Home'?row.start:row.end,row);
+    }else{
+      const target=rows[rows.indexOf(row)+(key==='ArrowUp'?-1:1)];
+      if(!target)return false;
+      const col=row.offsets.findIndex(offset=>offset>=selection.head);
+      this.select(this.offsetAt(target,col<0?row.stops.at(-1):row.stops[col]),target);
+    }
+    this.drawSelection();
+    return true;
+  }
+  drawSelection() {
+    const node=this.element;
+    if(node.ownerDocument.activeElement!==node||node.classList.contains('pdf-typing-draft')){
+      this.clearSelection();
+      return;
+    }
+    const selection=this.selection;
+    if(!selection){this.clearSelection();return}
+    const rows=this.draftRows||this.entry.rows;
+    const {anchor,head}=selection, start=Math.min(anchor,head), end=Math.max(anchor,head);
+    const fragment=node.ownerDocument.createDocumentFragment();
+    const draw=(row,from,to,caret=false)=>{
+      const x=offset=>{
+        const column=row.offsets.findIndex(boundary=>boundary>=offset);
+        return column<0?row.stops.at(-1):row.stops[column];
+      };
+      const marker=node.ownerDocument.createElement('span'), left=x(from);
+      marker.className=caret?'pdf-typing-caret':'pdf-typing-range';
+      Object.assign(marker.style,{left:left*this.scale+'px',top:row.line.y*this.scale+'px',
+        height:row.line.height*this.scale+'px',width:caret?'1px':Math.max(1,(x(to)-left)*this.scale)+'px'});
+      fragment.append(marker);
+    };
+    if(start===end){
+      const row=this.rowAt(head,rows);
+      if(row)draw(row,head,head,true);
+    }else{
+      for(const row of rows){
+        const from=Math.max(row.start,start),to=Math.min(row.end,end);
+        if(to>from)draw(row,from,to);
+      }
+    }
+    this.markers.replaceChildren(fragment);
+  }
+  insert(text) {
+    // Chromium dispatches a real input event and keeps this operation in the
+    // browser's typing history (and replaces any active selection).
+    document.execCommand('insertText',false,text);
+  }
+  position(page,entry,scale,scroller) {
+    const node=this.element,rows=entry.rows,lines=rows.map(r=>r.line);
+    const first=lines[0],last=lines.at(-1),rect=page.shell.getBoundingClientRect(),viewport=scroller.getBoundingClientRect();
+    const left=Math.min(...lines.map(l=>l.x)),natural=first.height*1.2;
+    const soft=rows.filter(r=>entry.text[r.end]===' ').map(r=>r.line.x+r.line.width);
+    const right=soft.length?Math.max(...soft,...lines.map(l=>l.x+l.width)):Math.max(rect.width/scale-left,...lines.map(l=>l.x+l.width));
+    const next=page.lines.find(l=>l.y>last.y+1);
+    const maxHeight=(next?next.y:rect.height/scale)-first.y;
+    Object.assign(node.style,{left:rect.left-viewport.left+scroller.scrollLeft+left*scale+'px',
+      top:rect.top-viewport.top+scroller.scrollTop+first.y*scale+'px',
+      width:Math.max(1,(right-left)*scale+1)+'px',minHeight:Math.min(maxHeight,last.y-first.y+natural)*scale+'px',maxHeight:Math.max(natural,maxHeight)*scale+'px',
+      fontSize:first.height*scale+'px',lineHeight:natural*scale+'px'});
+    this.entry=entry;
+    this.page=page;
+    this.scale=scale;
+    if(this.markers.parentNode!==page.shell)page.shell.append(this.draft,this.markers);
+    this.refresh();
+  }
+}

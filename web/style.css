@@ -9,6 +9,27 @@
 .read-mode .textLayer{pointer-events:auto;user-select:text}
 .line-hit,.text-object-hit,.text-object-frame{position:absolute;border:1px solid transparent;border-radius:1px;background:transparent;padding:0;min-height:0;touch-action:none}
 .line-hit{cursor:crosshair;z-index:2}.line-hit:hover{border-color:#799d7566;background:#799d7512}
+.inline-mode .line-hit{cursor:text}
+.inline-mode .line-hit[data-inline-source]::before{content:'';position:absolute;inset:0 100% 0 -6px}
+.inline-mode.stale .line-hit{pointer-events:auto;visibility:visible}
+.inline-mode .line-hit:hover,.inline-mode .line-hit:focus-visible{border-color:transparent;background:transparent;outline:none}
+.selection-tools{position:fixed;top:119px;right:18px;width:min(300px,40vw);z-index:14;pointer-events:none}
+.selection-tools #object-selection{pointer-events:auto;max-height:calc(100vh - 150px);overflow:auto;background:#f8faf1;border:1px solid #dfe5d7;border-radius:7px;padding:12px;box-shadow:0 6px 24px #31452b29}
+.selection-tools h2{font-size:14px;margin:0 0 8px}
+.inline-mode .text-object-hit{pointer-events:none;visibility:hidden}
+#preview-scroll{position:relative}
+.pdf-typing{white-space:pre-wrap;overflow-wrap:break-word;cursor:text;position:absolute;z-index:5;border:0;border-radius:0;padding:0;background:#fff;color:#111;caret-color:#315d4d;overflow:hidden;resize:none;tab-size:4}
+/* Keep the real PDF visible while the browser accepts caret and keyboard input. */
+.pdf-typing:not(.pdf-typing-draft){opacity:0;pointer-events:none}
+.pdf-typing-line-draft{position:absolute;pointer-events:none;z-index:3}
+.pdf-page .pdf-typing-line-draft[hidden]{display:none}
+.pdf-typing-selection{position:absolute;inset:0;pointer-events:none;z-index:4}
+.pdf-typing-selection span{position:absolute;display:block}
+.pdf-typing-caret{background:#315d4d}
+.pdf-typing-range{background:#7aa26455}
+@media (forced-colors:active){.pdf-typing-selection span{forced-color-adjust:none;background:Highlight}}
+.pdf-typing:focus-visible{outline:0}
+.pdf-typing::selection,.pdf-typing ::selection{background:#c4d7b8}
 .text-object-hit{z-index:3;cursor:move}.text-object-hit:hover{border-color:#668f5088;background:#9ab57b12}
 .text-object-frame{z-index:5;border:1px solid #668f50;background:#9ab57b0a;cursor:move;outline-offset:3px}
 .text-object-frame:hover{background:#9ab57b12}.text-object-frame.dragging{background:transparent}
@@ -61,3 +82,17 @@ header{gap:7px;padding:0 12px}header #project-name{max-width:160px;overflow:hidd
 .preliminary-pages canvas{max-width:100%;box-shadow:0 5px 24px #243d2422;pointer-events:none}
 
 .paragraph-drop-line{position:absolute;z-index:8;border-top:3px solid #288249;pointer-events:none}
+.canvas-tools{height:auto;min-height:42px;flex-wrap:wrap;padding-block:5px;row-gap:4px}
+#last-compile-time{color:#4b614f;font-variant-numeric:tabular-nums;white-space:nowrap}
+.canvas-tools :is(#last-compile-time,#compile-state):empty{display:none}
+
+/* Match the source editor's inherited Monaco light-theme scrollbars. */
+@media (forced-colors: none) {
+  :is(#file-list,#preview-scroll)::-webkit-scrollbar{width:14px;height:12px}
+  :is(#file-list,#preview-scroll)::-webkit-scrollbar-thumb{background:#64646466}
+  :is(#file-list,#preview-scroll)::-webkit-scrollbar-thumb:hover{background:#646464b3}
+  :is(#file-list,#preview-scroll)::-webkit-scrollbar-thumb:active{background:#00000099}
+  :is(#file-list,#preview-scroll)::-webkit-scrollbar-track,
+  :is(#file-list,#preview-scroll)::-webkit-scrollbar-corner{background:transparent}
+  :is(#file-list,#preview-scroll)::-webkit-scrollbar-button{display:none}
+}

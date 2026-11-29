@@ -61,6 +61,7 @@ impl Fixture {
             cancel: job.map(|l| l.cancel.clone()).unwrap_or_default(),
             sequence: job.map(|l| l.id).unwrap_or(0),
             bytes: pdf.len() as u64,
+            inline_probe: Default::default(),
         });
         self.backend
             .builds
@@ -577,12 +578,119 @@ fn direct_text_plans_keep_packages_out_of_the_candidate_and_refuse_stale_text() 
     assert_eq!(plan.sources["custom.sty"], "% Keep me");
     assert_eq!(plan.sources.len(), 2);
     assert!(plan.before_probe.unwrap()["main.tex"].contains("\\TexloomObject"));
-    assert!(plan.after_probe["main.tex"].contains("\\TexloomObject"));
+    assert!(plan.after_probe.unwrap()["main.tex"].contains("\\TexloomObject"));
     request.expected = Some("Stale text".into());
     assert!(visual::plan_direct_text(&request).is_err());
     request.expected = Some(content.into());
     request.dx = Some(1.0);
     assert!(visual::plan_direct_text(&request).is_err());
+}
+
+#[test]
+fn inline_origin_rejects_overlapping_unrelated_occurrences() {
+    let first = verification::Glyph {
+        text: "R".into(), page: 0, target: true,
+        bounds: verification::Rect { x: 12.0, y: 20.0, width: 6.0, height: 11.0 },
+    };
+    let mut other = first.clone();
+    other.target = false;
+    other.bounds.y += 15.0;
+    let mut view = Inspection { pages: vec![], glyphs: vec![first, other], graphics: vec![], rasters: vec![] };
+    let origin = visual::InlineOrigin { page: 5, x: 11.5, y: 24.0 };
+    let evidence = InlineOriginEvidence::from_window(&view, 4).unwrap();
+    assert!(evidence.verify(&origin).is_ok());
+    let wrong_line = visual::InlineOrigin { y: 39.0, ..origin.clone() };
+    assert!(evidence.verify(&wrong_line).is_err());
+    let wrong_page = visual::InlineOrigin { page: 6, ..origin.clone() };
+    assert!(evidence.verify(&wrong_page).is_err());
+    view.glyphs[1].bounds.y = 21.0;
+    view.glyphs[1].bounds.x = 12.5;
+    assert!(InlineOriginEvidence::from_window(&view, 4).unwrap().verify(&origin).unwrap_err().contains("overlaps"));
+}
+
+
+#[test]
+#[ignore = "requires installed pdfLaTeX, XeLaTeX, LuaLaTeX and the pinned Windows verifier"]
+fn inline_caret_real_engine_workflow() {
+    let line = "Change red text.";
+    let source = format!("\\documentclass{{article}}\n\\pagestyle{{empty}}\n\\begin{{document}}\n{line}\n\n{line}\n\\end{{document}}\n");
+    let marker = "selection-1a2b3c4d";
+    for engine in ["pdflatex", "xelatex", "lualatex"] {
+        let mut f = Fixture::new(&source);
+        prepare_test_verifier(&mut f);
+        let path = f.root.join("project/main.tex").to_string_lossy().into_owned();
+        let project = f.backend.open_project_with_profile(Some(path.clone()), Some(ProjectProfile {
+            schema: 1, main: "main.tex".into(), engine: engine.into(),
+        })).unwrap();
+        let id = &project.id;
+        let baseline = f.backend.compile_document(id, 0, None, None, 1).unwrap();
+        assert!(baseline.ok && baseline.verification_eligible, "{engine}: {}", baseline.log);
+        let start = source.find(line).unwrap();
+        let end = source.rfind(line).unwrap() + line.len();
+        let original = &source[start..end];
+        let mut request: ObjectEditRequest = serde_json::from_value(json!({
+            "sources":project.sources, "main":"main.tex", "file":"main.tex",
+            "action":"probe_paragraph", "id":marker, "selection":[start,end], "expected":original,
+        })).unwrap();
+        let planned = visual::plan_object_edit(request.clone()).unwrap();
+        let token = f.backend.document_prepare_visual(id, 0, planned.sources, &baseline.build_id, None).unwrap().token;
+        let probe = f.backend.compile_document(id, 0, Some(&token), None, 2).unwrap();
+        let marked = f.backend.layout_build(&probe.build_id).unwrap();
+        let inspected = f.backend.inspect_layout(&marked, Some(&format!("Texloom_{marker}")), &Cancellation::default()).unwrap();
+        let starts: Vec<_> = inspected.view.glyphs.iter().filter(|glyph| glyph.text == "C" && glyph.target).collect();
+        assert_eq!(starts.len(), 2, "{engine} did not mark both paragraphs");
+        assert!(starts[0].bounds.y < starts[1].bounds.y, "{engine} reversed the paragraph order");
+        let points = starts.iter().map(|glyph| SelectionPoint {
+            x: glyph.bounds.x + 15.0, y: glyph.bounds.y + glyph.bounds.height / 2.0,
+        }).collect();
+        let mapped = f.backend.resolve_text_selection(id, 0, &baseline.build_id, 1, points, 0).unwrap();
+        assert_eq!(mapped.kind, "group", "{engine} did not resolve the page text as one run");
+        assert_eq!(mapped.content, original, "{engine} mapped a different source range");
+        f.backend.document_discard(id, &token).unwrap();
+        assert_eq!(f.backend.document_snapshot(id).unwrap().sources, sources(&source));
+
+        request.action = "edit_plain_flow".into();
+        let bounds = starts[0].bounds;
+        request.inline_origin = Some(visual::InlineOrigin { page: 1, x: bounds.x, y: bounds.y + bounds.height / 2.0 });
+        let wrong_row = visual::InlineOrigin { page: 1, x: bounds.x, y: starts[1].bounds.y };
+        assert!(InlineOriginEvidence::from_window(&inspected.view, 0).unwrap().verify(&wrong_row).is_err());
+        request.id = "inline-caret-edit".into();
+        let joined = format!("{line}\t{line}");
+        request.content = Some(joined);
+        request.plain = true;
+        let mut expected = source.clone();
+        expected.replace_range(start..end, &format!(r"{line}\mbox{{\ \ \ \ }}{line}"));
+        let planned = visual::plan_object_edit(request.clone()).unwrap();
+        assert_eq!(planned.sources, sources(&expected));
+        let sequence = if engine == "pdflatex" {
+            let mut mismatched = request.clone();
+            mismatched.inline_origin = Some(wrong_row);
+            let rejected = f.backend.document_prepare_visual(
+                id, 0, planned.sources.clone(), &baseline.build_id,
+                Some(VisualOperation::Text { request: mismatched }),
+            ).unwrap();
+            let error = f.backend.compile_document(id, 0, Some(&rejected.token), None, 3)
+                .err().expect("A build of the after probe cannot approve the wrong clicked row");
+            assert!(error.contains("did not match the clicked text"), "{error}");
+            let snapshot = f.backend.document_snapshot(id).unwrap();
+            assert_eq!(snapshot.revision, 0);
+            assert_eq!(snapshot.sources, sources(&source));
+            assert!(!snapshot.can_undo);
+            f.backend.document_discard(id, &rejected.token).unwrap();
+            4
+        } else {
+            3
+        };
+        let prepared = f.backend.document_prepare_visual(
+            id, 0, planned.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
+        ).unwrap();
+        let result = f.backend.compile_document(id, 0, Some(&prepared.token), None, sequence).unwrap();
+        let committed = f.backend.document_commit(id, &prepared.token, &result.build_id).unwrap();
+        assert_eq!(committed.sources, sources(&expected));
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+        assert_eq!(f.backend.document_history(id, committed.revision, false).unwrap().sources, sources(&source));
+        println!("{engine}: source range, origin check, join with Tab spacing, and Undo");
+    }
 }
 
 #[test]
@@ -813,10 +921,25 @@ fn verified_reorder_real_engine_workflow() {
     let long = "First paragraph wraps across PDF lines. ".repeat(5).trim_end().to_owned();
     let middle = "This intervening paragraph stays ahead of the destination.";
     let short = "The destination paragraph is shorter.";
-    let source = format!("\\documentclass[12pt]{{article}}\n\\begin{{document}}\nText before heading.\n\\section{{Ordering}}\\label{{sec:ordering}}\n{long}\n\n{middle}\n\n{short}\n\\subsection*{{Next scope}}\nA neighboring paragraph stays here.\n\\end{{document}}\n");
-    let swapped = format!("\\documentclass[12pt]{{article}}\n\\begin{{document}}\nText before heading.\n\\section{{Ordering}}\\label{{sec:ordering}}\n{middle}\n\n{short}\n\n{long}\n\\subsection*{{Next scope}}\nA neighboring paragraph stays here.\n\\end{{document}}\n");
+    let prefix = "\\documentclass[12pt]{report}\n\\begin{document}\n\\part{Main matter}\n\\chapter{First chapter}\\label{ch:first}\nText before heading.\n\\section[Order]{Ordering}\n\\label{sec:ordering}\n";
+    let suffix = "\n\\subsection*{Next scope}\nA neighboring paragraph stays here.\n\n\\input{parts/notes.tex}\n\nA paragraph follows the included file.\n\\newpage\nA paragraph stays on this later page.\n\\end{document}\n";
+    let source = format!("{prefix}{long}\n\n{middle}\n\\par\n{short}{suffix}");
+    let swapped = format!("{prefix}{middle}\n\n{short}\n\\par\n{long}{suffix}");
+    let included = "Included notes stay in their own file.\n\nA second included paragraph.\n";
+    let with_input = |main: &str| {
+        let mut project_sources = sources(main);
+        project_sources.insert("parts/notes.tex".into(), included.into());
+        project_sources
+    };
+    let request_with_input = |main: &str, target: &str, neighbor: &str, before: bool| {
+        let mut request = reorder_request(main, target, neighbor, before);
+        request.sources = with_input(main);
+        request
+    };
     for engine in ["pdflatex", "xelatex", "lualatex"] {
         let mut f = Fixture::new(&source);
+        fs::create_dir(f.root.join("project/parts")).unwrap();
+        fs::write(f.root.join("project/parts/notes.tex"), included).unwrap();
         prepare_test_verifier(&mut f);
         let path = f.root.join("project/main.tex").to_string_lossy().into_owned();
         let project = f.backend.open_project_with_profile(Some(path.clone()), Some(ProjectProfile {
@@ -826,11 +949,25 @@ fn verified_reorder_real_engine_workflow() {
         for (base, input, expected, neighbor, before) in [(0, &source, &swapped, short, false), (1, &swapped, &source, middle, true)] {
             let baseline = f.backend.compile_document(id, base, None, None, base * 2 + 1).unwrap();
             assert!(baseline.ok && baseline.verification_eligible, "{engine}: {}", baseline.log);
-            let crossing = reorder_request(input, &long, "Text before heading.", false);
+            let crossing = request_with_input(input, &long, "Text before heading.", false);
             assert!(visual::plan_object_edit(crossing).is_err());
-            let request = reorder_request(input, &long, neighbor, before);
+            let across_input = request_with_input(
+                input, "A neighboring paragraph stays here.", "A paragraph follows the included file.", false,
+            );
+            assert!(visual::plan_object_edit(across_input).is_err());
+            let across_page_break = request_with_input(
+                input, "A paragraph follows the included file.", "A paragraph stays on this later page.", false,
+            );
+            assert!(visual::plan_object_edit(across_page_break).is_err());
+            for text in [long.as_str(), neighbor] {
+                let offset = input.find(text).unwrap();
+                let line = input[..offset].bytes().filter(|byte| *byte == b'\n').count() + 1;
+                let selected = texloom_core::resolve_text_unit(input, line).unwrap();
+                assert_eq!(selected.content, text, "{engine}: PDF selection source unit");
+            }
+            let request = request_with_input(input, &long, neighbor, before);
             let planned = visual::plan_object_edit(request.clone()).unwrap();
-            assert_eq!(planned.sources, sources(expected), "{engine}");
+            assert_eq!(planned.sources, with_input(expected), "{engine}");
             let prepared = f.backend.document_prepare_visual(
                 id, base, planned.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
             ).unwrap();
@@ -838,22 +975,24 @@ fn verified_reorder_real_engine_workflow() {
                 .unwrap_or_else(|error| panic!("{engine} reorder {base}: {error}"));
             assert!(result.ok && result.verification_eligible, "{engine}: {}", result.log);
             assert!(result.objects.is_empty());
-            assert_eq!(f.backend.document_commit(id, &prepared.token, &result.build_id).unwrap().sources,sources(expected));
+            assert_eq!(f.backend.document_commit(id, &prepared.token, &result.build_id).unwrap().sources, with_input(expected));
         }
         let undone = f.backend.document_history(id, 2, false).unwrap();
-        assert_eq!(undone.sources, sources(&swapped));
+        assert_eq!(undone.sources, with_input(&swapped));
         let redone = f.backend.document_history(id, undone.revision, true).unwrap();
-        assert_eq!(redone.sources, sources(&source));
+        assert_eq!(redone.sources, with_input(&source));
         let swapped_again = f.backend.document_history(id, redone.revision, false).unwrap();
         f.backend.save_document(id, swapped_again.revision).unwrap();
-        assert_eq!(f.backend.open_project(Some(path)).unwrap().sources, sources(&swapped));
+        assert_eq!(f.backend.open_project(Some(path)).unwrap().sources, with_input(&swapped));
+        assert_eq!(fs::read_to_string(f.root.join("project/parts/notes.tex")).unwrap(), included);
         let result = Command::new(find_program(engine).unwrap())
             .args(["-no-shell-escape", "-halt-on-error", "-interaction=nonstopmode", "main.tex"])
             .current_dir(f.root.join("project")).output().unwrap();
         assert!(result.status.success(), "{engine}: {}", String::from_utf8_lossy(&result.stdout));
         let aux = fs::read_to_string(f.root.join("project/main.aux")).unwrap();
         assert!(aux.contains(r"\newlabel{sec:ordering}{"), "{engine}: section label missing");
-        println!("{engine}: reordered a wrapped paragraph in both directions and verified history, Save and external compile");
+        assert!(aux.contains("Order}"), "{engine}: short title missing from auxiliary output");
+        println!("{engine}: verified reorder, static input boundaries, unchanged included source and external compile");
     }
 }
 
@@ -913,5 +1052,119 @@ fn later_page_paragraph_real_engine_workflow() {
             sources(&expected),
         );
         println!("{engine}: selected the first paragraph on page two and reordered it below its neighbor");
+    }
+}
+
+#[test]
+#[ignore = "requires installed pdfLaTeX, XeLaTeX, LuaLaTeX and the pinned Windows verifier"]
+fn structured_inline_caret_shipped_real_engine_workflow() {
+    let source = crate::service::EXAMPLE;
+    for engine in ["pdflatex", "xelatex", "lualatex"] {
+        let mut fixture = Fixture::new(source);
+        prepare_test_verifier(&mut fixture);
+        let path = fixture.root.join("project/main.tex").to_string_lossy().into_owned();
+        let project = fixture.backend.open_project_with_profile(Some(path.clone()), Some(ProjectProfile {
+            schema: 1, main: "main.tex".into(), engine: engine.into(),
+        })).unwrap();
+        let backend = &fixture.backend;
+        let id = &project.id;
+        let mut expected = source.to_owned();
+        let mut previous_build = None;
+        for revision in 0..5 {
+            let (prefix, first_glyph) = if revision < 2 { ("Best regards,", "B") }
+                else if revision == 2 { ("Unchanged heading.", "U") }
+                else { ("The paragraph after", "T") };
+            let current = backend.document_snapshot(id).unwrap();
+            let flows = visual::inline_flows(&current.sources["main.tex"]).unwrap();
+            let flow = flows.iter().find(|flow| flow.text.starts_with(prefix)).unwrap();
+            let draft = match revision {
+                0 => {
+                    assert_eq!(flow.text, "Best regards,\nDr. Example Researcher\nHead of the Example Department\nExample University");
+                    expected = expected.replace(r"\textbf{\PersonName}", r"\textbf{Dr. Sample Researcher}");
+                    flow.text.replace("Dr. Example", "Dr. Sample")
+                }
+                1 => {
+                    expected = expected.replace("\\\\[2pt]\nHead", "Head");
+                    flow.text.replace("Researcher\nHead", "ResearcherHead")
+                }
+                2 => {
+                    expected = expected.replace("Unchanged heading.", r"Unchanged heading.\ \&\ \textbackslash{}");
+                    flow.text.replace("Unchanged heading.", "Unchanged heading. & \\")
+                }
+                3 => {
+                    expected = expected.replace(&flow.expected, &format!("{}\n\n\\mbox{{}}\n\nCafé.", flow.expected));
+                    format!("{}\n\nCafé.", flow.text)
+                }
+                _ => {
+                    expected = expected.replace(&flow.expected, r"\mbox{}");
+                    String::new()
+                }
+            };
+            let baseline = match previous_build.take() {
+                Some(build_id) => build_id,
+                None => backend.compile_document(id, revision, None, None, revision * 3 + 1).unwrap().build_id,
+            };
+            let artifact = backend.layout_build(&baseline).unwrap();
+            let damaged_probe = revision == 1 && engine == "lualatex";
+            if damaged_probe {
+                let retained = artifact.inline_probe.get().unwrap();
+                fs::write(retained.build.directory.join(".out/preview.pdf"), b"changed probe").unwrap();
+            }
+            let inspection = backend.inspect_layout(&artifact, None, &Cancellation::default())
+                .unwrap_or_else(|error| panic!("{engine} revision {revision} baseline inspection: {error}"));
+            let glyph = inspection.view.glyphs.iter().find(|glyph| glyph.text == first_glyph).unwrap();
+            let request: ObjectEditRequest = serde_json::from_value(json!({
+                "sources": current.sources, "main":"main.tex", "file":"main.tex", "action":"edit_plain_flow",
+                "id":"structured-inline", "selection":flow.range, "expected":flow.expected, "content":draft, "plain":true,
+                "inline_origin":{"page":glyph.page+1, "x":glyph.bounds.x, "y":glyph.bounds.y+glyph.bounds.height/2.0},
+            })).unwrap();
+            let planned = visual::plan_object_edit(request.clone()).unwrap();
+            // The source may express spaces differently, but the edit cannot introduce TeX commands.
+            if revision != 2 { assert_eq!(planned.sources, sources(&expected)); }
+            else {
+                assert!(planned.sources["main.tex"].contains(r"heading.\ \& \textbackslash{}"));
+                expected = planned.sources["main.tex"].clone();
+            }
+            if revision == 1 && engine == "pdflatex" {
+                assert!(artifact.inline_probe.get().and_then(|probe| probe.evidence.as_ref()).is_some());
+                let mut mismatched = request.clone();
+                mismatched.inline_origin.as_mut().unwrap().y += 100.0;
+                let rejected = backend.document_prepare_visual(
+                    id, revision, planned.sources.clone(), &baseline,
+                    Some(VisualOperation::Text { request: mismatched }),
+                ).unwrap();
+                let error = backend.compile_document(id, revision, Some(&rejected.token), None, revision * 3 + 2)
+                    .err().expect("Retained inspection cannot approve a different click");
+                assert!(error.contains("did not match the clicked text"), "{error}");
+                let unchanged = backend.document_snapshot(id).unwrap();
+                assert_eq!(unchanged.revision, revision);
+                assert_eq!(unchanged.sources, current.sources);
+                backend.document_discard(id, &rejected.token).unwrap();
+            }
+            let prepared = backend.document_prepare_visual(
+                id, revision, planned.sources, &baseline, Some(VisualOperation::Text { request }),
+            ).unwrap();
+            let candidate = backend.compile_document(id, revision, Some(&prepared.token), None, revision * 3 + 3)
+                .unwrap_or_else(|error| panic!("{engine} revision {revision} {error}"));
+            let probe_count = backend.builds.lock().unwrap().values()
+                .filter(|build| build.sequence == candidate.job_id && build.purpose == "verification")
+                .count();
+            assert_eq!(
+                probe_count,
+                if revision == 4 || (revision == 1 && !damaged_probe) { 1 } else { 2 },
+                "{engine} revision {revision}",
+            );
+            let edited = backend.layout_build(&candidate.build_id).unwrap();
+            assert!(edited.inline_probe.get().is_none());
+            let committed = backend.document_commit(id, &prepared.token, &candidate.build_id).unwrap();
+            assert_eq!(edited.inline_probe.get().is_some(), revision != 4);
+            assert_eq!(committed.sources, sources(&expected));
+            assert_eq!(fs::read_to_string(&path).unwrap(), source);
+            if revision < 2 {
+                previous_build = Some(candidate.build_id);
+            }
+        }
+        assert_eq!(backend.document_history(id, 5, false).unwrap().revision, 6);
+        println!("{engine}: shipped signature macro, hard-break join, literal punctuation, blank lines, and deletion");
     }
 }

@@ -1,11 +1,13 @@
 //! Read-only, lossless first slice of the visual editor's source projection.
 //! A lexical candidate is never permission to edit or evidence of PDF identity.
-use super::{EditError, EditResult, Revision, Session};
+use super::{EditError, EditResult, Revision, Session, Sources};
 use std::{ops::Range, sync::Arc};
 
 const MAX_STEPS: usize = 200_000;
 const MAX_SCOPES: usize = 128;
 const MAX_REGIONS: usize = 10_000;
+const MAX_STATIC_INPUTS: usize = 8;
+const MAX_STATIC_INPUT_BYTES: usize = 64_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OperationKind {
@@ -33,6 +35,7 @@ pub enum OpaqueReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegionKind {
     PlainParagraph,
+    ParagraphBreak,
     Trivia,
     Opaque(OpaqueReason),
 }
@@ -73,7 +76,7 @@ impl SourceRegion {
         }
         match self.kind {
             RegionKind::Opaque(_) => Readiness::Unavailable(OpaqueSource),
-            RegionKind::Trivia => Readiness::Unavailable(NotContent),
+            RegionKind::Trivia | RegionKind::ParagraphBreak => Readiness::Unavailable(NotContent),
             RegionKind::PlainParagraph => match operation {
                 OperationKind::AdjustSpacing => Readiness::Unavailable(NoLocalParameter),
                 OperationKind::RemovePositioning => Readiness::Unavailable(NotPositioned),
@@ -156,12 +159,13 @@ impl Session {
             .sources
             .get_key_value(file)
             .ok_or_else(|| EditError::MissingFile(file.into()))?;
+        let root_sources = (file == &self.profile.main && !file.contains('/')).then_some(&self.sources);
         Ok(SourceProjection {
             owner: self.owner.clone(),
             file,
             revision: self.revision,
             source,
-            regions: project(source),
+            regions: project(source, root_sources),
         })
     }
     /// Resolves source identity only; it grants no mutation or render authority.
@@ -204,10 +208,15 @@ fn opaque(source: &str, reason: OpaqueReason) -> Vec<SourceRegion> {
     }
 }
 
+struct Boundary {
+    range: Range<usize>,
+    kind: RegionKind,
+}
+
 struct Envelope {
     body: Range<usize>,
     blocked: Vec<Range<usize>>,
-    heading_lines: Vec<usize>,
+    boundaries: Vec<Boundary>,
 }
 
 /// Bounded lexical forms in the preamble only. This preserves their bytes and
@@ -303,51 +312,119 @@ fn preamble_form(source: &str, command: &str, end: usize) -> Option<Result<usize
     .contains(&command)
     .then(parsed)
 }
-// Preserve a simple heading and its optional literal label as one boundary.
-fn standalone_heading(source: &str, start: usize, after_command: usize) -> Option<Range<usize>> {
+// Recognize standalone flow commands without consuming the surrounding prose.
+fn standalone_boundary(
+    source: &str,
+    command: &str,
+    start: usize,
+    after_command: usize,
+) -> Option<Range<usize>> {
     let line_start = source[..start].rfind('\n').map_or(0, |offset| offset + 1);
     if !source[line_start..start].bytes().all(|b| matches!(b, b' ' | b'\t')) {
         return None;
     }
-    let remainder = source[after_command..].split('\n').next()?;
-    let (title, suffix) = remainder
-        .strip_prefix('*')
-        .unwrap_or(remainder)
-        .trim_start_matches(ascii_space)
-        .strip_prefix('{')?
-        .split_once('}')?;
-    if title.trim().is_empty()
-        || title.chars().any(|c| {
-            c.is_control() || matches!(c, '\\' | '{' | '}' | '%' | '$' | '&' | '#' | '_' | '^' | '~')
-        })
-    {
-        return None;
+    let mut lines = source[after_command..].split('\n');
+    let remainder = lines.next()?;
+    let line_end = after_command + remainder.len();
+    if matches!(command, "\\newpage" | "\\clearpage" | "\\par") {
+        return remainder.chars().all(ascii_space).then_some(line_start..line_end);
     }
-    let suffix = suffix.trim_matches(ascii_space);
-    if !suffix.is_empty() {
-        let label = suffix
-            .strip_prefix("\\label")?
-            .trim_start_matches(ascii_space)
-            .strip_prefix('{')?
-            .strip_suffix('}')?;
-        if label.is_empty()
-            || !label.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'-' | b'_' | b'.' | b'/'))
-        {
-            return None;
+
+    fn literal_title(title: &str) -> bool {
+        !title.trim().is_empty()
+            && !title.chars().any(|c| {
+                c.is_control() || matches!(c, '\\' | '{' | '}' | '%' | '$' | '&' | '#' | '_' | '^' | '~')
+            })
+    }
+
+    let starred = remainder.strip_prefix('*');
+    let mut arguments = starred.unwrap_or(remainder).trim_start_matches(ascii_space);
+    if starred.is_none() {
+        if let Some(optional) = arguments.strip_prefix('[') {
+            let (short, rest) = optional.split_once(']')?;
+            if !literal_title(short) || short.contains('[') {
+                return None;
+            }
+            arguments = rest.trim_start_matches(ascii_space);
         }
     }
-    Some(line_start..after_command + remainder.len())
+    let (title, suffix) = arguments.strip_prefix('{')?.split_once('}')?;
+    if !literal_title(title) {
+        return None;
+    }
+    fn literal_label(line: &str) -> bool {
+        line.trim_matches(ascii_space)
+            .strip_prefix("\\label")
+            .and_then(|text| text.trim_start_matches(ascii_space).strip_prefix('{'))
+            .and_then(|text| text.strip_suffix('}'))
+            .is_some_and(|key| {
+                !key.is_empty()
+                    && key.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'-' | b'_' | b'.' | b'/')
+                    })
+            })
+    }
+
+    let suffix = suffix.trim_matches(ascii_space);
+    if !suffix.is_empty() {
+        return literal_label(suffix).then_some(line_start..line_end);
+    }
+    // An immediately following literal label belongs to this heading. Leave
+    // anything else to the normal scanner, including an invalid label.
+    let mut boundary_end = line_end;
+    if let Some(next) = lines.next() {
+        if literal_label(next) {
+            boundary_end += 1 + next.len();
+        }
+    }
+    Some(line_start..boundary_end)
 }
 
-fn envelope(source: &str) -> Result<Envelope, OpaqueReason> {
+/// A project-local input can bound main-file paragraphs only when its whole
+/// source is ordinary text or explicit paragraph separators. Nested inputs
+/// and context-changing commands are opaque in this check.
+fn static_input(source: &str, command_start: usize, sources: &Sources) -> Option<Range<usize>> {
+    let line_start = source[..command_start].rfind('\n')? + 1;
+    let line_end = command_start + source[command_start..].find('\n')? + 1;
+    let line = source[line_start..line_end].trim_matches(ascii_space);
+    let path = line.strip_prefix("\\input{")?.strip_suffix('}')?;
+    if !path.ends_with(".tex") || !path.split('/').all(|part| {
+        !matches!(part, "" | "." | "..")
+            && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    }) {
+        return None;
+    }
+    let previous = source[..line_start - 1].rsplit('\n').next()?;
+    let next = source[line_end..].split('\n').next()?;
+    if !previous.chars().all(ascii_space) || !next.chars().all(ascii_space) {
+        return None;
+    }
+    let fragment = sources.get(path)?;
+    if fragment.is_empty() || fragment.len() > MAX_STATIC_INPUT_BYTES {
+        return None;
+    }
+    let prefix = "\\begin{document}\n";
+    let wrapped = format!("{prefix}{fragment}\n\\end{{document}}\n");
+    let regions = project(&wrapped, None);
+    let fragment_range = prefix.len()..prefix.len() + fragment.len();
+    let mut body = regions.iter().filter(|region| {
+        region.range.start < fragment_range.end && fragment_range.start < region.range.end
+    }).peekable();
+    (body.peek().is_some() && body.all(|region| matches!(region.kind,
+        RegionKind::PlainParagraph | RegionKind::ParagraphBreak | RegionKind::Trivia
+    ))).then_some(line_start..line_end)
+}
+
+fn envelope(source: &str, sources: Option<&Sources>) -> Result<Envelope, OpaqueReason> {
     let mut i = 0;
     let mut steps = 0;
     let mut groups = Vec::new();
     let mut envs: Vec<(&str, usize)> = Vec::new();
     let mut blocked = Vec::new();
-    let mut heading_lines = Vec::new();
+    let mut boundaries = Vec::new();
     let mut begin = None;
     let mut finish = None;
+    let mut inputs = 0;
     while i < source.len() {
         steps += 1;
         if steps > MAX_STEPS {
@@ -412,6 +489,19 @@ fn envelope(source: &str) -> Result<Envelope, OpaqueReason> {
                     i = after;
                     continue;
                 }
+                if command == "\\input" && finish.is_none() && groups.is_empty()
+                    && matches!(envs.as_slice(), [("document", _)])
+                {
+                    if inputs == MAX_STATIC_INPUTS {
+                        return Err(OpaqueReason::BudgetExceeded);
+                    }
+                    let boundary = sources.and_then(|sources| static_input(source, i, sources))
+                        .ok_or(OpaqueReason::DynamicSyntax)?;
+                    i = boundary.end;
+                    inputs += 1;
+                    boundaries.push(Boundary { range: boundary, kind: RegionKind::Opaque(OpaqueReason::UnsupportedSyntax) });
+                    continue;
+                }
                 if command == "\\begin" || command == "\\end" {
                     let (arg, after) = crate::argument(source, end)
                         .map_err(|_| OpaqueReason::IncompleteStructure)?;
@@ -451,16 +541,24 @@ fn envelope(source: &str) -> Result<Envelope, OpaqueReason> {
                     i = after;
                     continue;
                 }
-                if matches!(command, "\\section" | "\\subsection" | "\\subsubsection")
+                if matches!(
+                    command,
+                    "\\part" | "\\chapter" | "\\section" | "\\subsection" | "\\subsubsection"
+                        | "\\newpage" | "\\clearpage" | "\\par"
+                )
                     && finish.is_none()
                     && groups.is_empty()
                     && matches!(envs.as_slice(), [("document", _)])
                 {
-                    let heading = standalone_heading(source, i, end)
+                    let boundary = standalone_boundary(source, command, i, end)
                         .ok_or(OpaqueReason::UnsupportedSyntax)?;
-                    heading_lines.push(heading.start);
-                    i = heading.end;
-                    blocked.push(heading);
+                    i = boundary.end;
+                    let kind = if command == "\\par" {
+                        RegionKind::ParagraphBreak
+                    } else {
+                        RegionKind::Opaque(OpaqueReason::UnsupportedSyntax)
+                    };
+                    boundaries.push(Boundary { range: boundary, kind });
                     continue;
                 }
                 // First slice recognizes literal prose, not markup expansion.
@@ -533,7 +631,7 @@ fn envelope(source: &str) -> Result<Envelope, OpaqueReason> {
     Ok(Envelope {
         body,
         blocked: merged,
-        heading_lines,
+        boundaries,
     })
 }
 
@@ -551,16 +649,24 @@ fn append(regions: &mut Vec<SourceRegion>, source: &str, range: Range<usize>, ki
     };
     if let Some(last) = regions
         .last_mut()
-        .filter(|last| last.kind == kind && last.range.end == range.start)
+        .filter(|last| {
+            last.range.end == range.start
+                && (last.kind == kind || matches!((last.kind, kind),
+                    (RegionKind::Trivia, RegionKind::ParagraphBreak)
+                    | (RegionKind::ParagraphBreak, RegionKind::Trivia)))
+        })
     {
         last.range.end = range.end;
+        if kind == RegionKind::ParagraphBreak {
+            last.kind = kind;
+        }
     } else {
         regions.push(SourceRegion { range, kind });
     }
 }
 
-fn project(source: &str) -> Vec<SourceRegion> {
-    let view = match envelope(source) {
+fn project(source: &str, sources: Option<&Sources>) -> Vec<SourceRegion> {
+    let view = match envelope(source, sources) {
         Ok(view) => view,
         Err(reason) => return opaque(source, reason),
     };
@@ -575,15 +681,24 @@ fn project(source: &str) -> Vec<SourceRegion> {
     let mut offset = chunk;
     let mut blocked_index = 0;
     let mut chunks = Vec::new();
-    let mut heading_lines = view.heading_lines.into_iter().peekable();
+    let mut boundaries = view.boundaries.into_iter().peekable();
     for line in source[view.body.clone()].split_inclusive('\n') {
         let end = offset + line.len();
-        let heading = heading_lines.next_if_eq(&offset).is_some();
-        if heading || line.chars().all(ascii_space) {
-            if chunk < offset {
-                chunks.push(chunk..offset);
+        if let Some(boundary) = boundaries.peek().filter(|boundary| boundary.range.start <= offset) {
+            if boundary.range.start == offset && chunk < offset {
+                chunks.push((chunk..offset, None));
+                chunk = offset;
             }
-            chunks.push(offset..end);
+            if boundary.range.end <= end {
+                chunks.push((chunk..end, Some(boundary.kind)));
+                chunk = end;
+                boundaries.next();
+            }
+        } else if line.chars().all(ascii_space) {
+            if chunk < offset {
+                chunks.push((chunk..offset, None));
+            }
+            chunks.push((offset..end, None));
             chunk = end;
         }
         offset = end;
@@ -592,9 +707,9 @@ fn project(source: &str) -> Vec<SourceRegion> {
         }
     }
     if chunk < view.body.end {
-        chunks.push(chunk..view.body.end);
+        chunks.push((chunk..view.body.end, None));
     }
-    for raw in chunks {
+    for (raw, boundary_kind) in chunks {
         let text = &source[raw.clone()];
         let start = raw.start + text.len() - text.trim_start_matches(ascii_space).len();
         let end = (raw.start + text.trim_end_matches(ascii_space).len()).max(start);
@@ -607,16 +722,12 @@ fn project(source: &str) -> Vec<SourceRegion> {
                 .blocked
                 .get(blocked_index)
                 .is_some_and(|r| r.start < end);
-            append(
-                &mut regions,
-                source,
-                start..end,
-                if blocked {
-                    RegionKind::Opaque(OpaqueReason::UnsupportedSyntax)
-                } else {
-                    RegionKind::PlainParagraph
-                },
-            );
+            let kind = if blocked {
+                RegionKind::Opaque(OpaqueReason::UnsupportedSyntax)
+            } else {
+                boundary_kind.unwrap_or(RegionKind::PlainParagraph)
+            };
+            append(&mut regions, source, start..end, kind);
         }
         append(&mut regions, source, end..raw.end, RegionKind::Trivia);
         if regions.len() > MAX_REGIONS {

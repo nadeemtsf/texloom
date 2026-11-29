@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import vm from 'node:vm';
 import * as transactions from '../web/core/transactions.js';
+import {buildInlineIndex} from '../web/core/inline-text.js';
 import {DocumentClient,editorText,sameSources} from '../web/core/document-client.js';
 import {TypingRecoveryController} from '../web/core/typing-recovery.js';
 import {CloseController} from '../web/core/close-controller.js';
@@ -149,7 +150,7 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
     assert.ok(!elements.has(match[1]),'Duplicate HTML ID: '+match[1]);
     elements.set(match[1],element(match[1]));
   }
-  elements.get('auto').checked=true;
+  if(elements.has('auto'))elements.get('auto').checked=true;
   const source='\\documentclass{article}\n\\begin{document}\nNative shell fixture\n\\end{document}\n';
   const project={id:'fixture',name:'Fixture',main:'main.tex',sources:{'main.tex':source},recoveries:pendingSave?[pendingSave]:[],recovery_error:null,restored:false,draft_warning:null,source_only:false};
   if(withChapter)project.sources['chapter.tex']='Fixture chapter.\n';
@@ -161,7 +162,7 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
     setPosition(position){handlers.lastPosition=position},focus(){}};
   let nativeSource=source;
   const autoTimers=new Map();let nextTimer=0;
-  const context={draftRecoveryEnabled:false,...transactions,bindPDFScrolling,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,DocumentClient,editorText,sameSources,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,PDFSearch,SetupHelp,installPerformanceDiagnostics,performanceOutcome,structuredClone,console,
+  const context={buildInlineIndex,draftRecoveryEnabled:false,...transactions,bindPDFScrolling,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,DocumentClient,editorText,sameSources,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,PDFSearch,SetupHelp,installPerformanceDiagnostics,performanceOutcome,structuredClone,console,
     createCompileInvoke,startPDFWorker,PreliminaryPreview,PreliminaryPDFSurface,renderPreliminaryPDF,acceptUnverifiedPreview,
     capturePDFScrollAnchor:()=>null,
     Channel:class{constructor(callback){this.onmessage=callback}},

@@ -306,6 +306,7 @@ mod tests {
             cancel,
             sequence: 1,
             bytes: 1,
+            inline_probe: Default::default(),
         };
         assert!(
             backend.check_mapping_snapshot(&build).is_err(),

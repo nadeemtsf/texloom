@@ -1,0 +1,291 @@
+{
+  "schema": 1,
+  "baseline": "67573123d5843e915221360b4c64891071a17576",
+  "candidate": "0dc9b3e0cb4604cff602623a077b048de4f7f488",
+  "merged": "b6490de87b98b087ae64b8645e0ebb469b9e1d67",
+  "fixturePages": 47,
+  "targetPage": 2,
+  "scope": "Windows native replay of two edits to one passage, timed through compilation and approval",
+  "controls": [
+    "Incorrect click refused with source and history preserved",
+    "Modified tagged PDF forced both probes to be rebuilt",
+    "Portable verifier replay passed two edits and exact Undo"
+  ],
+  "measurements": {
+    "warmup": 0,
+    "pairs": [
+      {
+        "pair": 0,
+        "baseline": {
+          "timingSeconds": {
+            "canonical build": [
+              6.2212128,
+              5.7846641,
+              5.9445413
+            ],
+            "before inspection": [
+              6.3733679,
+              5.9617117
+            ],
+            "after inspection": [
+              5.4468588,
+              5.6711
+            ],
+            "approval receipt recheck": [
+              0.1461098,
+              0.1377925
+            ],
+            "first edit": [
+              24.5256098
+            ],
+            "second edit": [
+              18.8892644
+            ]
+          },
+          "textSha256": [
+            "7b42b6a4b1fbed25320310eb5345d0fc4f4eecd39caac445ae4ce2ed2c2c37d0",
+            "1e310c1c1c49d2b9fe6ba5b954c1376a5e2deb68416c59257fb48afdb260728e"
+          ]
+        },
+        "candidate": {
+          "timingSeconds": {
+            "canonical build": [
+              6.3922937,
+              6.0304093,
+              5.9388289
+            ],
+            "before inspection": [
+              6.4600559,
+              0.0461647
+            ],
+            "after inspection": [
+              5.6412791,
+              5.7321423
+            ],
+            "approval receipt recheck": [
+              0.1365092,
+              0.1442668
+            ],
+            "first edit": [
+              25.1745586
+            ],
+            "second edit": [
+              17.7215239
+            ]
+          },
+          "textSha256": [
+            "7b42b6a4b1fbed25320310eb5345d0fc4f4eecd39caac445ae4ce2ed2c2c37d0",
+            "1e310c1c1c49d2b9fe6ba5b954c1376a5e2deb68416c59257fb48afdb260728e"
+          ]
+        }
+      },
+      {
+        "pair": 1,
+        "baseline": {
+          "timingSeconds": {
+            "canonical build": [
+              6.0053479,
+              6.0035648,
+              5.9543703
+            ],
+            "before inspection": [
+              6.5642662000000005,
+              6.5767816
+            ],
+            "after inspection": [
+              5.5028611,
+              5.4886246
+            ],
+            "approval receipt recheck": [
+              0.1328157,
+              0.2074093
+            ],
+            "first edit": [
+              24.946695599999998
+            ],
+            "second edit": [
+              19.245076
+            ]
+          },
+          "textSha256": [
+            "7b42b6a4b1fbed25320310eb5345d0fc4f4eecd39caac445ae4ce2ed2c2c37d0",
+            "1e310c1c1c49d2b9fe6ba5b954c1376a5e2deb68416c59257fb48afdb260728e"
+          ]
+        },
+        "candidate": {
+          "timingSeconds": {
+            "canonical build": [
+              6.1593884,
+              5.9113491,
+              6.0269792
+            ],
+            "before inspection": [
+              6.9161241,
+              0.0479098
+            ],
+            "after inspection": [
+              5.4975088,
+              5.5172274
+            ],
+            "approval receipt recheck": [
+              0.1351546,
+              0.133113
+            ],
+            "first edit": [
+              25.5147391
+            ],
+            "second edit": [
+              17.7286707
+            ]
+          },
+          "textSha256": [
+            "7b42b6a4b1fbed25320310eb5345d0fc4f4eecd39caac445ae4ce2ed2c2c37d0",
+            "1e310c1c1c49d2b9fe6ba5b954c1376a5e2deb68416c59257fb48afdb260728e"
+          ]
+        }
+      },
+      {
+        "pair": 2,
+        "baseline": {
+          "timingSeconds": {
+            "canonical build": [
+              6.9292595,
+              5.9435319,
+              6.164456
+            ],
+            "before inspection": [
+              6.5705378,
+              6.4857219
+            ],
+            "after inspection": [
+              5.5389523,
+              5.5523017
+            ],
+            "approval receipt recheck": [
+              0.1319502,
+              0.1400363
+            ],
+            "first edit": [
+              25.0268647
+            ],
+            "second edit": [
+              19.4035641
+            ]
+          },
+          "textSha256": [
+            "7b42b6a4b1fbed25320310eb5345d0fc4f4eecd39caac445ae4ce2ed2c2c37d0",
+            "1e310c1c1c49d2b9fe6ba5b954c1376a5e2deb68416c59257fb48afdb260728e"
+          ]
+        },
+        "candidate": {
+          "timingSeconds": {
+            "canonical build": [
+              6.2438643,
+              5.7713629,
+              6.0179034
+            ],
+            "before inspection": [
+              6.6197344000000005,
+              0.0437853
+            ],
+            "after inspection": [
+              5.6399506,
+              5.5297184999999995
+            ],
+            "approval receipt recheck": [
+              0.1479475,
+              0.1351803
+            ],
+            "first edit": [
+              25.3448837
+            ],
+            "second edit": [
+              17.6029771
+            ]
+          },
+          "textSha256": [
+            "7b42b6a4b1fbed25320310eb5345d0fc4f4eecd39caac445ae4ce2ed2c2c37d0",
+            "1e310c1c1c49d2b9fe6ba5b954c1376a5e2deb68416c59257fb48afdb260728e"
+          ]
+        }
+      },
+      {
+        "pair": 3,
+        "baseline": {
+          "timingSeconds": {
+            "canonical build": [
+              6.3309495,
+              6.0225817,
+              5.9423782
+            ],
+            "before inspection": [
+              6.6420837,
+              6.5684227
+            ],
+            "after inspection": [
+              5.6843964,
+              5.5428166
+            ],
+            "approval receipt recheck": [
+              0.1323392,
+              0.1425025
+            ],
+            "first edit": [
+              25.6633188
+            ],
+            "second edit": [
+              19.1556721
+            ]
+          },
+          "textSha256": [
+            "7b42b6a4b1fbed25320310eb5345d0fc4f4eecd39caac445ae4ce2ed2c2c37d0",
+            "1e310c1c1c49d2b9fe6ba5b954c1376a5e2deb68416c59257fb48afdb260728e"
+          ]
+        },
+        "candidate": {
+          "timingSeconds": {
+            "canonical build": [
+              6.1772208,
+              5.8154597,
+              5.9047682
+            ],
+            "before inspection": [
+              6.5494729,
+              0.0453491
+            ],
+            "after inspection": [
+              5.6522433,
+              6.2348361
+            ],
+            "approval receipt recheck": [
+              0.1329706,
+              0.1489024
+            ],
+            "first edit": [
+              25.0798564
+            ],
+            "second edit": [
+              18.3117543
+            ]
+          },
+          "textSha256": [
+            "7b42b6a4b1fbed25320310eb5345d0fc4f4eecd39caac445ae4ce2ed2c2c37d0",
+            "1e310c1c1c49d2b9fe6ba5b954c1376a5e2deb68416c59257fb48afdb260728e"
+          ]
+        }
+      }
+    ],
+    "medians": {
+      "second edit": {
+        "baseline": 19.245076,
+        "candidate": 17.7286707,
+        "paired_saving": 1.5164053000000024
+      },
+      "before inspection": {
+        "baseline": 6.5684227,
+        "candidate": 0.0453491,
+        "paired_saving": 6.5230736
+      }
+    }
+  }
+}
