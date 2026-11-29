@@ -24,7 +24,7 @@ export class CanvasController {
         if(this.view!==view)return;
         for(const line of page.lines){
           const mapped=view.inlineIndex?.byLine.get(line);
-          if(mapped)mapped.row.stops=measuredCaretStops(line,measure);
+          if(mapped)mapped.row.stops=measuredCaretStops(mapped.row.line,measure);
         }
         this.bindPage(view,page);
       };

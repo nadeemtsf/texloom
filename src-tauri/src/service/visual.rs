@@ -304,8 +304,7 @@ fn mark_text_ranges(
     ranges: &[(std::ops::Range<usize>, &str)],
     anchor_paragraphs: bool,
 ) -> Result<BTreeMap<String, String>> {
-    let mut sources = request.sources.clone();
-    let document = &sources[&request.main];
+    let document = &request.sources[&request.main];
     let mut marked = source.to_owned();
     for (range, id) in ranges {
         marked = texloom_core::wrap_text_object(&marked, range.clone(), id, 0.0, 0.0, document)?;
@@ -314,6 +313,11 @@ fn mark_text_ranges(
             marked.insert_str(range.start, "\\leavevmode ");
         }
     }
+    prepare_text_probe(request, marked)
+}
+
+fn prepare_text_probe(request: &ObjectEditRequest, marked: String) -> Result<BTreeMap<String, String>> {
+    let mut sources = request.sources.clone();
     sources.insert(request.file.clone(), marked);
     let main = texloom_core::ensure_objects_package(&sources[&request.main])?;
     sources.insert(request.main.clone(), main);
@@ -327,6 +331,9 @@ pub struct InlineRangeView {
     pub range: [usize; 2],
     pub expected: String,
     pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature="typegen", ts(optional))]
+    pub numbered_heading: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -351,6 +358,7 @@ fn inline_range(source:&str, editor:&EditorProjection, flow:texloom_core::inline
                 editor.editor_offset(flow.range.end).map_err(fail)?],
         expected: source[flow.range].to_owned(),
         text: flow.text,
+        numbered_heading: flow.heading.map(|heading| heading.numbered),
     })
 }
 
@@ -376,6 +384,20 @@ pub fn inline_flows(source: &str) -> Result<Vec<InlineRangeView>> {
     texloom_core::inline_flow::inline_flows(source).into_iter().map(|flow|inline_range(source,&editor,flow)).collect()
 }
 
+fn mark_inline_flow(
+    request: &ObjectEditRequest,
+    source: &str,
+    range: std::ops::Range<usize>,
+    heading: Option<texloom_core::inline_flow::InlineHeading>,
+) -> Result<BTreeMap<String, String>> {
+    if let Some(heading) = heading {
+        // A marker inside the title can change kerning or stretch the number-to-title gap.
+        let marked = texloom_core::inline_flow::mark_heading_probe(source, heading, range.end, &request.id)?;
+        return prepare_text_probe(request, marked);
+    }
+    mark_text_ranges(request, source, &[(range, &request.id)], true)
+}
+
 pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectTextPlan> {
     relative(&request.main)?;
     relative(&request.file)?;
@@ -390,6 +412,7 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
         return Err("Change text and position in separate operations".into());
     }
     let mut displacement = None;
+    let mut heading = None;
     let (updated, range, before_probe) = match request.action.as_str() {
         "append_paragraph" if request.file == request.main && request.plain
             && request.selection.is_none() && request.expected.is_none()
@@ -418,7 +441,8 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
                     else {texloom_core::inline_flow::inline_paragraph_range(source,&flow,range.clone())}
                 }).ok_or("Select a current inline text flow with a unique project file")?;
             let (updated, new_range) = texloom_core::inline_flow::edit_inline_flow(source, &flow, draft)?;
-            let before = mark_text_ranges(request, source, &[(range, &request.id)], true)?;
+            heading = flow.heading;
+            let before = mark_inline_flow(request, source, range, heading)?;
             (updated, new_range, Some(before))
         }
         "replace_source" | "move_source" => {
@@ -474,10 +498,12 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
         _ => return Err("Unsupported direct text operation".into()),
     };
     let after_probe = if request.action == "edit_plain_flow" {
-        if request.content.as_deref().is_some_and(|draft| draft.trim().is_empty()) {
+        if request.content.as_deref().is_some_and(|draft| draft.trim().is_empty())
+            && !heading.is_some_and(|heading| heading.numbered)
+        {
             None
         } else {
-            Some(mark_text_ranges(request, &updated, &[(range, &request.id)], true)?)
+            Some(mark_inline_flow(request, &updated, range, heading)?)
         }
     } else {
         Some(mark_text_range(request, &updated, range)?)

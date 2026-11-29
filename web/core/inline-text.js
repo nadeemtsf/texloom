@@ -54,12 +54,13 @@ export function inlineRows(lines,text,first=0){
   return matchRows(lines,lines.map(line=>canonicalProjection(line.text||'')),canonicalProjection(text),first);
 }
 
-function matchRows(lines,rendered,source,first){
+function matchRows(lines,rendered,source,first,title=null){
   const {text,toRaw}=source;
   let index = 0;
   const rows = [];
   for (let n = first; n < lines.length; n++) {
-    const line = lines[n], {text:visible,fromRaw}=rendered[n];
+    const line=n===first&&title?title.line:lines[n];
+    const {text:visible,fromRaw}=n===first&&title?title.rendered:rendered[n];
     if (!visible) return null;
     while (whitespace(text[index])) index++;
     const start = index, offsets = [start];
@@ -88,22 +89,45 @@ function matchRows(lines,rendered,source,first){
   return null;
 }
 
+function numberedTitle(line){
+  const counter=line.runs?.[0];
+  if(!counter||line.runs.length<2||!(/^\d+(?:\.\d+)*\.?$/u.test(counter.text.trim())))return null;
+  const runs=line.runs.slice(1);
+  // Reuse the title's rendered runs. The separate counter stays outside the edit surface.
+  const x=runs[0].x;
+  if(x<=counter.x+counter.width)return null;
+  const right=Math.max(...runs.map(run=>run.x+run.width));
+  return {...line,x,width:right-x,text:runs.map(run=>run.text).join(' '),runs,originalLine:line};
+}
+
 export function buildInlineIndex(view, groups, sources, measure=null) {
   const byLine = new Map(), bySource = new Map(), entries=[];
   const lines = (view.pages || []).flatMap(page=>
     ('inlineReason' in page?page.inlineReason:page.selectionReason)?[]:page.lines);
   const rendered=lines.map(line=>canonicalProjection(line.text||''));
-  const byInitial = new Map();
+  const byInitial = new Map(),titlesByInitial=new Map();
   for (const [index,projection] of rendered.entries()) {
     const initial = initialKey(projection.text);
     if (!byInitial.has(initial)) byInitial.set(initial,[]);
     byInitial.get(initial).push(index);
+    const line=numberedTitle(lines[index]);
+    if(line){
+      const title=canonicalProjection(line.text),key=initialKey(title.text);
+      if(!titlesByInitial.has(key))titlesByInitial.set(key,[]);
+      titlesByInitial.get(key).push({n:index,line,rendered:title});
+    }
   }
   const match=flow=>{
     const source=canonicalProjection(flow.text),result=[];
-    for (const n of byInitial.get(initialKey(source.text)) || []) {
-      const rows = matchRows(lines,rendered,source,n);
-      if (rows && rows.every(row=>row.line.page===lines[n].page)) result.push({n,end:n+rows.length,rows});
+    const initial=initialKey(source.text);
+    const add=(n,title=null)=>{
+      const rows=matchRows(lines,rendered,source,n,title);
+      if(rows&&rows.every(row=>row.line.page===lines[n].page))result.push({n,end:n+rows.length,rows});
+    };
+    for(const n of byInitial.get(initial)||[])add(n);
+    if(flow.numbered_heading===true){
+      for(const title of titlesByInitial.get(initial)||[])add(title.n,title);
+      result.sort((a,b)=>a.n-b.n);
     }
     return result;
   };
@@ -158,7 +182,7 @@ export function buildInlineIndex(view, groups, sources, measure=null) {
     bySource.get(file).set(entry.start,entry);
     for(const row of rows) {
       row.stops=measuredCaretStops(row.line,measure);
-      byLine.set(row.line,{entry,row});
+      byLine.set(row.line.originalLine||row.line,{entry,row});
     }
   }
   return {byLine,bySource,entries};

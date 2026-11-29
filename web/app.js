@@ -972,10 +972,14 @@ function closeInlineEdit(context){
 
 function openInlineEdit(line,page,x){
   if(!(fresh()||inlineTransaction&&state.revision===state.compiled)||state.mode!=='inline')return;
-  const index=state.view.inlineIndex,mapped=index?.byLine.get(line);
+  const index=state.view.inlineIndex,mapped=index?.byLine.get(line.originalLine||line);
   if(!mapped)return toast(index?.error||'This text is read-only in the PDF. Ctrl+click to find its source line.');
   const {entry,row}=mapped;
   if(!Number.isFinite(x))return;
+  if(row.line.originalLine){
+    const counter=row.line.originalLine.runs[0];
+    if(x<=counter.x+counter.width)return toast('Ctrl+click to find the heading source.');
+  }
   let context=[...inlineSessions].find(c=>c.entry===entry);
   if(!context){
     const template=$('inline-text'),node=template.hidden?template:template.cloneNode(false);
@@ -1067,7 +1071,8 @@ async function flushInlineEdit(context){
   if(!fresh()||state.sources[entry.file]!==entry.expected_source){
     context.error='The source changed. Your draft is still on the page.';updateControls();return false;
   }
-  const policy={kind:'inline-text',file:entry.file,page:entry.page,line:entry.rows[0].line,start:entry.start,text};
+  const line=entry.rows[0].line;
+  const policy={kind:'inline-text',file:entry.file,page:entry.page,line:line.originalLine||line,start:entry.start,text};
   context.inFlight=true;
   inlineTransaction=(async()=>{
     if(!await textOperation(entry,{content:text,plain:true,inlinePolicy:policy})){
