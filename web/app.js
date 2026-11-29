@@ -113,6 +113,7 @@ const canvas=new CanvasController({
   reorder:(selection,destination)=>reorderText(selection,destination),
   edit:selection=>editText(selection),
   inlineEdit:openInlineEdit,
+  revealSource:revealPDFSource,
   selected:selection=>showObjectInspector(selection),
   notify:text=>toast(text)
 });
@@ -852,6 +853,37 @@ function renderPDF(requestedZoom=state.zoom){
   return finishPDFZoom();
 }
 
+let pdfSourceJump=null;
+async function revealPDFSource(line,page,x){
+  pdfSourceJump?.abort();
+  if(inlineEditContext?.composing||hasInlineDrafts())return toast('Finish the PDF draft before jumping to its source.');
+  if(!fresh())return toast('Compile the current source before jumping from the PDF.');
+  const identity=sessionIdentity(state),client=state.client,view=state.view;
+  const focus=document.activeElement,file=state.file;
+  const attempt=new AbortController(),{signal}=attempt;
+  pdfSourceJump=attempt;
+  const cancel=()=>attempt.abort();
+  // A lookup should never take focus from a later click or keystroke.
+  document.addEventListener('pointerdown',cancel,{capture:true,signal});
+  document.addEventListener('keydown',cancel,{capture:true,signal});
+  window.addEventListener('blur',cancel,{signal});
+  const current=()=>!signal.aborted&&fresh()&&state.mode==='inline'&&
+    identity===sessionIdentity(state)&&state.client===client&&state.view===view&&
+    state.file===file&&document.activeElement===focus&&!inlineEditContext?.composing&&!hasInlineDrafts();
+  try{
+    const target=await client.inverse(state.result.build_id,page.number,x,line.baseline-line.height*0.35);
+    if(!current())return;
+    if(target.file!==state.file)activateSourceFile(target.file);
+    editor.setPosition({lineNumber:target.line,column:1});
+    editor.revealLineInCenter(target.line);
+    editor.focus();
+  }catch(error){if(current())toast(message(error))}
+  finally{
+    attempt.abort();
+    if(pdfSourceJump===attempt)pdfSourceJump=null;
+  }
+}
+
 async function showCurrentSourceInPDF(){
   if(!fresh())return;
   const identity=sessionIdentity(state),client=state.client,view=state.view;
@@ -941,7 +973,7 @@ function closeInlineEdit(context){
 function openInlineEdit(line,page,x){
   if(!(fresh()||inlineTransaction&&state.revision===state.compiled)||state.mode!=='inline')return;
   const index=state.view.inlineIndex,mapped=index?.byLine.get(line);
-  if(!mapped)return toast(index?.error||'This text has no unique editable source in the current PDF.');
+  if(!mapped)return toast(index?.error||'This text is read-only in the PDF. Ctrl+click to find its source line.');
   const {entry,row}=mapped;
   if(!Number.isFinite(x))return;
   let context=[...inlineSessions].find(c=>c.entry===entry);

@@ -4,8 +4,8 @@ import {measuredCaretStops} from './inline-text.js';
 
 /** DOM gestures are isolated from source edits and compilation. */
 export class CanvasController {
-  constructor({getSession,resolve,move,reorder,edit,inlineEdit,selected,notify,eventWindow=globalThis.window,diagnostics=null}) {
-    Object.assign(this,{getSession,resolve,move,reorder,edit,inlineEdit,onSelected:selected,notify,eventWindow,diagnostics});
+  constructor({getSession,resolve,move,reorder,edit,inlineEdit,revealSource,selected,notify,eventWindow=globalThis.window,diagnostics=null}) {
+    Object.assign(this,{getSession,resolve,move,reorder,edit,inlineEdit,revealSource,onSelected:selected,notify,eventWindow,diagnostics});
     this.view=null;this.selection=null;this.pending=0;this.hits=[];
     this.cancelGesture=null;this.pageHandlers=new Map();
     this.onEscape=e=>{if(e.key==='Escape'){this.cancelGesture?.();this.clear()}};
@@ -50,8 +50,10 @@ export class CanvasController {
         hit.onclick=e=>{
           e.stopPropagation();
           if(this.getSession().mode==='inline'){
+            if(this.view!==view)return;
             const x=(e.clientX-shell.getBoundingClientRect().left)/view.scale;
-            if(this.view===view)this.inlineEdit(line,page,x);
+            if(e.ctrlKey||e.metaKey)void this.revealSource(line,page,Math.max(line.x,Math.min(x,line.x+line.width)));
+            else this.inlineEdit(line,page,x);
             return;
           }
           this.lastClick={time:performance.now(),x:e.clientX,y:e.clientY};

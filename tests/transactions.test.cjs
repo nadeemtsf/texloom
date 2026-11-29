@@ -41,7 +41,7 @@ async function setup({tracing=false,presentation=false}={}){
   ...transactions,...selectionProof,...inlineText,bindPDFScrolling,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,validateSelectionProbe:(...args)=>control.prove?control.prove(...args):selectionProof.validateSelectionProbe(...args),DocumentClient,editorText,sameSources,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,PDFSearch,SetupHelp,installPerformanceDiagnostics,performanceOutcome,initialSnapshot:native.snapshot(),inside:()=>true,PDFPageView:class{},EventBus:class{},SimpleLinkService:class{},self:{},EditorWorker:class{},pdfWorkerURL:'test-worker',
   CanvasController:class{clear(){}bind(){}selectObject(){}},
   monaco:{languages:{register(){},setMonarchTokensProvider(){},setLanguageConfiguration(){}},editor:{defineTheme(){},createModel:()=>model,create:()=>editor,EndOfLineSequence:{LF:0}},KeyMod:{CtrlCmd:1,Shift:2},KeyCode:{KeyS:1,Enter:2,KeyZ:3,KeyY:4}},
-  pdfjs:{GlobalWorkerOptions:{}},structuredClone,crypto:require('node:crypto').webcrypto,
+  pdfjs:{GlobalWorkerOptions:{}},structuredClone,AbortController,crypto:require('node:crypto').webcrypto,
   document:{getElementById:element,createElement:()=>element('generated-'+Math.random()),querySelector:()=>null,querySelectorAll:()=>[],addEventListener(){}},window:{addEventListener(){}},
   draftRecoveryEnabled:false,getCurrentWindow:()=>({onCloseRequested(fn){control.onClose=fn}}),open:async()=>null,save:async()=>control.save?.()??null,confirm:async()=>false,
   installPerformanceDiagnostics:()=>installPerformanceDiagnostics({enabled:tracing,document:{visibilityState:'visible'},
@@ -511,7 +511,7 @@ test('a rendered line without matching source starts no mapping or compilation',
  const line={text:'Generated text',runs:[{size:12}]},page={number:1,lines:[line]};
  t.run('state.view').pages=[page];
  t.run('openInlineEdit')(line,page,30);
- assert.match(t.elements.get('toast').textContent,/no unique editable source/);
+ assert.match(t.elements.get('toast').textContent,/read-only.*Ctrl\+click/);
  assert.equal(t.native.pending.size,0);assert.equal(t.native.history.length,0);
 });
 
@@ -649,6 +649,55 @@ test('unchanged numeric spelling is a no-op while empty spacing is submitted for
    assert.deepEqual(t.native.snapshot(), before);
    assert.equal(t.native.history.length, 0);
  });
+ test('a verified PDF hit opens the returned source line without compiling or editing',async()=>{
+  const t=await setup(),before=t.native.snapshot();
+  t.run(`state.mode='inline';
+    editor.setPosition=position=>{self.sourcePosition=position};
+    editor.revealLineInCenter=line=>{self.revealedLine=line};
+    editor.focus=()=>{self.sourceFocused=true};`);
+  const requests=[];
+  t.native.invoke=async(name,args)=>{
+   requests.push({name,args});
+   return {file:'custom.sty',line:1};
+  };
+  await t.run('revealPDFSource({baseline:40,height:10},{number:2},128)');
+  assert.deepEqual(requests,[{name:'source_from_pdf',args:{buildId:'last-good',page:2,x:128,y:36.5}}]);
+  assert.equal(t.run('state.file'),'custom.sty');
+  assert.equal(t.run('self.sourcePosition.lineNumber'),1);
+  assert.equal(t.run('self.revealedLine'),1);
+  assert.equal(t.run('self.sourceFocused'),true);
+  assert.deepEqual(t.native.snapshot(),before);
+  assert.equal(t.native.history.length,0);
+ });
+
+ for(const interruption of ['new keystroke','revision change'])test(`PDF source lookup preserves focus after a ${interruption}`,async()=>{
+  const t=await setup();
+  t.run(`state.mode='inline';
+    document.addEventListener=(event,fn,options)=>{if(event==='keydown'&&options.capture)self.cancelLookup=fn};
+    editor.focus=()=>{self.sourceFocused=true};`);
+  let admit,reply;
+  const requested=new Promise(resolve=>{admit=resolve});
+  t.native.invoke=()=>new Promise(resolve=>{reply=resolve;admit()});
+  const pending=t.run('revealPDFSource({baseline:40,height:10},{number:2},128)');
+  await requested;
+  t.run(interruption==='new keystroke'?'self.cancelLookup()':'state.revision++');
+  reply({file:'custom.sty',line:1});
+  await pending;
+  assert.equal(t.run('state.file'),'main.tex');
+  assert.equal(t.run('self.sourceFocused'),undefined);
+ });
+
+ test('PDF source lookup defers to an active draft or stale compile',async()=>{
+  const t=await setup();
+  t.native.invoke=async()=>assert.fail('Read-only source jump should stay local');
+  t.run("state.mode='inline'; inlineSessions.add({entry:{text:'before'},surface:{value:'after'}})");
+  await t.run('revealPDFSource({baseline:40,height:10},{number:2},128)');
+  assert.match(t.elements.get('toast').textContent,/Finish the PDF draft/);
+  t.run('inlineSessions.clear();state.revision++');
+  await t.run('revealPDFSource({baseline:40,height:10},{number:2},128)');
+  assert.match(t.elements.get('toast').textContent,/Compile the current source/);
+ });
+
  test('a changed cursor line suppresses an earlier mapping response', async () => {
    const t = await setup();
    t.run("self.line=1;editor.getPosition=()=>({lineNumber:self.line});state.view.pages=[{shell:{getBoundingClientRect:()=>({top:280})}}];");
