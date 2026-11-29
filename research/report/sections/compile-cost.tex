@@ -913,6 +913,15 @@ changed the title in its included file, and Undo restored the exact
 source. All other LaTeX source files had identical bytes. Selections
 across physical pages and broader mixed-direction editing remain open.
 
+\paragraph{List item text.}
+PR~155 extends direct typing to ordinary bullet and numbered item bodies.
+The proof marks the item before TeX emits its label and treats that label
+as protected surrounding text. Approval passed with pdf\LaTeX{},
+Xe\LaTeX{} and Lua\LaTeX{}. In the packaged Windows replay, clicking
+opened the caret without a compile. Save changed only the wrapped item in
+its source file, and Undo restored its bytes. Creating and splitting list
+items remain source editor operations.
+
 \paragraph{Preamble reuse with dependency checks.}
 A separate MiKTeX pdf\LaTeX{} experiment included the cost of checking
 and copying a format created with \texttt{mylatexformat}. Three measured
