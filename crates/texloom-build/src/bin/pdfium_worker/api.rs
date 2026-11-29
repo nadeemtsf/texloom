@@ -129,6 +129,8 @@ api! {
     FPDFText_CountChars(Handle)->i32;
     FPDFText_GetUnicode(Handle,i32)->u32;
     FPDFText_GetCharBox(Handle,i32,*mut f64,*mut f64,*mut f64,*mut f64)->i32;
+    FPDFText_GetCharOrigin(Handle,i32,*mut f64,*mut f64)->i32;
+    FPDFText_GetTextObject(Handle,i32)->Handle;
     FPDFPage_CountObjects(Handle)->i32;
     FPDFPage_GetObject(Handle,i32)->Handle;
     FPDFPageObj_GetType(Handle)->i32;
