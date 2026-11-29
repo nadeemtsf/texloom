@@ -85,6 +85,25 @@ test('zoom and free movement preserve PDF-point deltas',async()=>{
 test('stale and reading surfaces do not start a drag',()=>{
  for(const options of [{mode:'read'},{revision:1}]){const t=setup(options);t.c.drag(t.event,t.frame,t.selection);assert.equal(t.frame.events.size,0);assert.equal(t.frame.capture,undefined);assert.equal(t.operations.length,0);}
 });
+
+test('Ctrl-click on a typeset line routes to source navigation without creating an edit',()=>{
+ const t=setup({mode:'inline',scale:2}),shell=new Element();
+ shell.append=()=>{};
+ shell.getBoundingClientRect=()=>({left:30});
+ const line={text:'Typeset text',x:20,y:60,width:100,height:12};
+ const page={shell,lines:[line],number:2};
+ const navigations=[],edits=[];
+ t.c.revealSource=(...args)=>navigations.push(args);
+ t.c.inlineEdit=(...args)=>edits.push(args);
+ t.c.bindPage(t.c.view,page);
+ const hit=t.generated[0];
+ hit.onclick({...t.event,clientX:68,ctrlKey:true});
+ assert.deepEqual(navigations,[[line,page,20]]);
+ assert.equal(edits.length,0);
+ hit.onclick({...t.event,clientX:150});
+ assert.deepEqual(edits,[[line,page,60]]);
+ assert.equal(navigations.length,1);
+});
 test('selecting the verified movable object restores keyboard focus after a PDF publication',()=>{
  const t=setup(),object={id:'text-current',kind:'object',page:1};
  t.c.view.result.objects=[object];t.c.view.objects=new Map([[object.id,{page:1,instances:1,pages:new Set([1])}]]);t.c.view.pages=[{number:1}];
