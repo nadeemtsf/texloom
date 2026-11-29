@@ -34,6 +34,21 @@ fn require(ok: bool, message: &str) -> Result<()> {
 fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
+/// Hash the rows in display order, omitting unused bytes after each row.
+pub fn visible_raster_sha256(pixels: &[u8], stride: usize, row_bytes: usize) -> Result<String> {
+    require(
+        row_bytes > 0 && stride >= row_bytes && pixels.len() % stride == 0,
+        "Invalid raster rows",
+    )?;
+    if stride == row_bytes {
+        return Ok(digest(pixels));
+    }
+    let mut hash = Sha256::new();
+    for row in pixels.chunks_exact(stride) {
+        hash.update(&row[..row_bytes]);
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
 fn hash_string(value: &str) -> bool {
     value.len() == 64
         && value
@@ -187,6 +202,7 @@ struct Request<'a> {
     target_translation: Option<[f64;2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     page_window: Option<[usize; 2]>,
+    raster_digests_only: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -259,13 +275,47 @@ struct GraphicView {
 }
 #[derive(Deserialize)]
 struct RasterView {
-    path: PathBuf,
+    path: Option<PathBuf>,
     width: usize,
     height: usize,
     stride: usize,
     channels: usize,
     scale: f64,
     sha256: String,
+}
+trait RasterPayload: Sized {
+    const DIGESTS_ONLY: bool;
+    fn load(workspace: &Workspace, index: usize, raw: &RasterView, length: usize) -> Result<Self>;
+    fn validate(view: &Inspection<Self>) -> Result<()>;
+}
+impl RasterPayload for Vec<u8> {
+    const DIGESTS_ONLY: bool = false;
+    fn load(workspace: &Workspace, index: usize, raw: &RasterView, length: usize) -> Result<Self> {
+        let path = workspace.file(raw.path.as_ref().ok_or("Missing inspection raster file")?)?;
+        require(
+            path == workspace.root.join(format!("request.inspection.p{}.raster", index + 1)),
+            "Unexpected inspection raster filename",
+        )?;
+        let pixels = read(&path, 64_000_000)?;
+        require(
+            pixels.len() == length && digest(&pixels) == raw.sha256,
+            "Inspection raster checksum or length mismatch",
+        )?;
+        Ok(pixels)
+    }
+    fn validate(view: &Inspection<Self>) -> Result<()> {
+        validate(view).map(|_| ()).map_err(fail)
+    }
+}
+impl RasterPayload for RasterDigest {
+    const DIGESTS_ONLY: bool = true;
+    fn load(_: &Workspace, _: usize, raw: &RasterView, _: usize) -> Result<Self> {
+        require(raw.path.is_none(), "Unexpected raster file in digest-only inspection")?;
+        Ok(Self(raw.sha256.clone()))
+    }
+    fn validate(view: &Inspection<Self>) -> Result<()> {
+        validate_digests(view).map(|_| ()).map_err(fail)
+    }
 }
 #[derive(Deserialize)]
 struct TargetView {
@@ -279,8 +329,8 @@ pub struct Worker {
     library: PathBuf,
     private_root: PathBuf,
 }
-pub struct CheckedInspection {
-    pub view: Inspection,
+pub struct CheckedInspection<P = Vec<u8>> {
+    pub view: Inspection<P>,
     pub pdf_sha256: String,
     pub request_sha256: String,
     pub page_total: usize,
@@ -323,11 +373,19 @@ impl Worker {
         require(start < 5000 && (1..=8).contains(&count), "Invalid inspection page window")?;
         self.inspect_request(pdf,sha,marker,None,Some([start,count]),cancel)
     }
+    /// Inspect page geometry, text, links and exact raster digests for an inline proof.
+    pub fn inspect_digest_window(
+        &self, pdf: &Path, sha: &str, marker: Option<&str>, start: usize, count: usize,
+        cancel: &Cancellation,
+    ) -> Result<CheckedInspection<RasterDigest>> {
+        require(start < 5000 && (1..=8).contains(&count), "Invalid inspection page window")?;
+        self.inspect_request(pdf, sha, marker, None, Some([start, count]), cancel)
+    }
     pub fn predict_displacement(&self,pdf:&Path,pdf_sha256:&str,marker:&str,dx:f64,dy:f64,cancel:&Cancellation)->Result<CheckedInspection>{
         require(dx.is_finite()&&dy.is_finite()&&dx.abs()<=2000.0&&dy.abs()<=2000.0,"Invalid independent displacement")?;
         self.inspect_request(pdf,pdf_sha256,Some(marker),Some([dx,dy]),None,cancel)
     }
-    fn inspect_request(&self,pdf:&Path,pdf_sha256:&str,marker:Option<&str>,translation:Option<[f64;2]>,window:Option<[usize;2]>,cancel:&Cancellation)->Result<CheckedInspection>{
+    fn inspect_request<P: RasterPayload>(&self,pdf:&Path,pdf_sha256:&str,marker:Option<&str>,translation:Option<[f64;2]>,window:Option<[usize;2]>,cancel:&Cancellation)->Result<CheckedInspection<P>>{
         cancel.check()?;
         let _program = pin(&self.program, &self.program_sha256, 50_000_000)?;
         let _library = pin(&self.library, DLL_SHA256, 30_000_000)?;
@@ -349,6 +407,7 @@ impl Worker {
             target_marker: marker,
             target_translation:translation,
             page_window:window,
+            raster_digests_only: P::DIGESTS_ONLY,
         };
         let bytes = serde_json::to_vec(&request).map_err(fail)?;
         let request_sha256 = digest(&bytes);
@@ -440,7 +499,7 @@ fn read_receipt(
 ) -> Result<Inspection> {
     read_receipt_for_request(workspace,reply,id,request_sha,pdf_sha,marker,None,None,cancel).map(|result|result.0)
 }
-fn read_receipt_for_request(workspace:&Workspace,reply:&Reply,id:&str,request_sha:&str,pdf_sha:&str,marker:Option<&str>,translation:Option<[f64;2]>,window:Option<[usize;2]>,cancel:&Cancellation)->Result<(Inspection,usize,usize,Vec<Vec<String>>)>{
+fn read_receipt_for_request<P: RasterPayload>(workspace:&Workspace,reply:&Reply,id:&str,request_sha:&str,pdf_sha:&str,marker:Option<&str>,translation:Option<[f64;2]>,window:Option<[usize;2]>,cancel:&Cancellation)->Result<(Inspection<P>,usize,usize,Vec<Vec<String>>)>{
     cancel.check()?;
     require(
         reply.schema == PROTOCOL
@@ -560,13 +619,6 @@ fn read_receipt_for_request(workspace:&Workspace,reply:&Reply,id:&str,request_sh
     let mut total = 0usize;
     for (index, r) in raw.rasters.into_iter().enumerate() {
         cancel.check()?;
-        let path = workspace.file(&r.path)?;
-        require(
-            path == workspace
-                .root
-                .join(format!("request.inspection.p{}.raster", index + 1)),
-            "Unexpected inspection raster filename",
-        )?;
         let length = r
             .stride
             .checked_mul(r.height)
@@ -576,11 +628,8 @@ fn read_receipt_for_request(workspace:&Workspace,reply:&Reply,id:&str,request_sh
             length <= 64_000_000 && total <= 256_000_000,
             "Inspection raster byte budget exceeded",
         )?;
-        let pixels = read(&path, 64_000_000)?;
-        require(
-            pixels.len() == length && hash_string(&r.sha256) && digest(&pixels) == r.sha256,
-            "Inspection raster checksum or length mismatch",
-        )?;
+        require(hash_string(&r.sha256), "Invalid inspection raster checksum")?;
+        let pixels = P::load(workspace, index, &r, length)?;
         rasters.push(Raster {
             width: r.width,
             height: r.height,
@@ -596,7 +645,7 @@ fn read_receipt_for_request(workspace:&Workspace,reply:&Reply,id:&str,request_sh
         graphics,
         rasters,
     };
-    crate::verification::validate(&view).map_err(fail)?;
+    P::validate(&view)?;
     Ok((view,page_total,target_instances,links))
 }
 
@@ -702,7 +751,7 @@ mod tests {
         f.raw["window"]=json!({"start":24,"total":25});
         f.raw["pages"][0]["links"]=json!([]);
         f.publish();
-        let checked=|f:&Fixture,start|read_receipt_for_request(
+        let checked=|f:&Fixture,start|read_receipt_for_request::<Vec<u8>>(
             &f.workspace,&f.reply,ID,REQUEST,PDF,None,None,Some([start,4]),&Cancellation::default());
         assert_eq!(checked(&f,24).unwrap().1,25);
         assert!(checked(&f,23).is_err());
@@ -710,6 +759,33 @@ mod tests {
         f.raw["pages"][0]["annotations"]=json!(1);
         f.publish();
         assert!(checked(&f,24).is_err());
+    }
+    #[test]
+    fn visible_raster_digests_skip_padding_and_require_complete_rows() {
+        let rows = [1, 2, 3, 0, 4, 5, 6, 255];
+        assert_eq!(visible_raster_sha256(&rows, 4, 3).unwrap(), digest(&[1, 2, 3, 4, 5, 6]));
+        assert!(visible_raster_sha256(&rows[..7], 4, 3).is_err());
+        assert!(visible_raster_sha256(&rows, 0, 3).is_err());
+    }
+    #[test]
+    fn compact_and_raw_raster_receipts_cannot_substitute_for_each_other() {
+        let mut fixture = Fixture::new(false);
+        fixture.raw["window"] = json!({"start":0,"total":1});
+        fixture.raw["pages"][0]["links"] = json!([]);
+        fixture.publish();
+        let compact = |f: &Fixture| read_receipt_for_request::<RasterDigest>(
+            &f.workspace, &f.reply, ID, REQUEST, PDF, None, None, Some([0, 4]), &Cancellation::default(),
+        );
+        assert!(compact(&fixture).is_err());
+        fixture.raw["rasters"][0]["path"] = Value::Null;
+        fixture.publish();
+        assert!(compact(&fixture).is_ok());
+        assert!(read_receipt_for_request::<Vec<u8>>(
+            &fixture.workspace, &fixture.reply, ID, REQUEST, PDF, None, None, Some([0, 4]), &Cancellation::default(),
+        ).is_err());
+        fixture.raw["rasters"][0]["sha256"] = json!("not a digest");
+        fixture.publish();
+        assert!(compact(&fixture).is_err());
     }
     #[test]
     fn replayed_response_or_other_input_identity_is_rejected() {

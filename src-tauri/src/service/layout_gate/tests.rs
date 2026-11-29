@@ -595,17 +595,17 @@ fn inline_origin_rejects_overlapping_unrelated_occurrences() {
     let mut other = first.clone();
     other.target = false;
     other.bounds.y += 15.0;
-    let mut view = Inspection { pages: vec![], glyphs: vec![first, other], graphics: vec![], rasters: vec![] };
+    let mut glyphs = [first, other];
     let origin = visual::InlineOrigin { page: 5, x: 11.5, y: 24.0 };
-    let evidence = InlineOriginEvidence::from_window(&view, 4).unwrap();
+    let evidence = InlineOriginEvidence::from_window(&glyphs, 4).unwrap();
     assert!(evidence.verify(&origin).is_ok());
     let wrong_line = visual::InlineOrigin { y: 39.0, ..origin.clone() };
     assert!(evidence.verify(&wrong_line).is_err());
     let wrong_page = visual::InlineOrigin { page: 6, ..origin.clone() };
     assert!(evidence.verify(&wrong_page).is_err());
-    view.glyphs[1].bounds.y = 21.0;
-    view.glyphs[1].bounds.x = 12.5;
-    assert!(InlineOriginEvidence::from_window(&view, 4).unwrap().verify(&origin).unwrap_err().contains("overlaps"));
+    glyphs[1].bounds.y = 21.0;
+    glyphs[1].bounds.x = 12.5;
+    assert!(InlineOriginEvidence::from_window(&glyphs, 4).unwrap().verify(&origin).unwrap_err().contains("overlaps"));
 }
 
 
@@ -653,7 +653,7 @@ fn inline_caret_real_engine_workflow() {
         let bounds = starts[0].bounds;
         request.inline_origin = Some(visual::InlineOrigin { page: 1, x: bounds.x, y: bounds.y + bounds.height / 2.0 });
         let wrong_row = visual::InlineOrigin { page: 1, x: bounds.x, y: starts[1].bounds.y };
-        assert!(InlineOriginEvidence::from_window(&inspected.view, 0).unwrap().verify(&wrong_row).is_err());
+        assert!(InlineOriginEvidence::from_window(&inspected.view.glyphs, 0).unwrap().verify(&wrong_row).is_err());
         request.id = "inline-caret-edit".into();
         let joined = format!("{line}\t{line}");
         request.content = Some(joined);

@@ -74,21 +74,39 @@ pub struct Graphic {
     pub bounds: Rect,
 }
 #[derive(Clone, Debug)]
-pub struct Raster {
+pub struct Raster<P = Vec<u8>> {
     pub width: usize,
     pub height: usize,
     pub stride: usize,
     pub channels: usize,
     pub scale: f64,
     /// The inspector must render onto opaque white, with identical settings.
-    pub pixels: Vec<u8>,
+    pub pixels: P,
 }
+impl<P> Raster<P> {
+    fn same_format(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && self.stride == other.stride
+            && self.channels == other.channels
+            && self.scale == other.scale
+    }
+}
+/// SHA-256 over the visible bytes of each row, excluding stride padding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RasterDigest(pub(crate) String);
+impl RasterDigest {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Clone, Debug)]
-pub struct Inspection {
+pub struct Inspection<P = Vec<u8>> {
     pub pages: Vec<Page>,
     pub glyphs: Vec<Glyph>,
     pub graphics: Vec<Graphic>,
-    pub rasters: Vec<Raster>,
+    pub rasters: Vec<Raster<P>>,
 }
 #[derive(Clone, Copy, Debug)]
 pub enum Operation {
@@ -117,6 +135,15 @@ fn inside(r: Rect, p: &Page) -> bool {
         && r.y + r.height <= p.height + EPSILON
 }
 pub fn validate(view: &Inspection) -> Result<usize> {
+    validate_with(view, |raster, length| raster.pixels.len() == length)
+}
+pub(crate) fn validate_digests(view: &Inspection<RasterDigest>) -> Result<usize> {
+    validate_with(view, |_, _| true)
+}
+fn validate_with<P>(
+    view: &Inspection<P>,
+    raster_length_matches: impl Fn(&Raster<P>, usize) -> bool,
+) -> Result<usize> {
     require(
         !view.pages.is_empty() && view.pages.len() <= 20 && view.rasters.len() == view.pages.len(),
         "Invalid page/raster count",
@@ -172,7 +199,7 @@ pub fn validate(view: &Inspection) -> Result<usize> {
             r.width
                 .checked_mul(r.channels)
                 .is_some_and(|n| r.stride >= n)
-                && r.stride.checked_mul(r.height) == Some(r.pixels.len()),
+                && r.stride.checked_mul(r.height).is_some_and(|length| raster_length_matches(r, length)),
             "Truncated or invalid raster buffer",
         )?;
     }
@@ -195,7 +222,7 @@ pub fn validate(view: &Inspection) -> Result<usize> {
     Ok(pixels)
 }
 type Key<'a> = (&'a str, usize, bool);
-fn groups(view: &Inspection) -> BTreeMap<Key<'_>, Vec<usize>> {
+fn groups<P>(view: &Inspection<P>) -> BTreeMap<Key<'_>, Vec<usize>> {
     let mut groups = BTreeMap::new();
     for (i, g) in view.glyphs.iter().enumerate() {
         groups
@@ -208,7 +235,7 @@ fn groups(view: &Inspection) -> BTreeMap<Key<'_>, Vec<usize>> {
 fn match_glyphs(a: &Inspection, b: &Inspection, dx: f64, dy: f64, identity: bool) -> Result<f64> {
     match_glyphs_with_budget(a,b,dx,dy,identity,false)
 }
-fn match_glyphs_with_budget(a: &Inspection, b: &Inspection, dx: f64, dy: f64, identity: bool, per_page: bool) -> Result<f64> {
+fn match_glyphs_with_budget<P>(a: &Inspection<P>, b: &Inspection<P>, dx: f64, dy: f64, identity: bool, per_page: bool) -> Result<f64> {
     require(a.glyphs.len() == b.glyphs.len(), "Glyph count changed")?;
     if per_page&&identity&&a.glyphs.iter().zip(&b.glyphs).all(|(old,new)|
         old.text==new.text&&old.page==new.page&&old.target==new.target&&old.bounds.near(new.bounds,0.0)) {
@@ -278,7 +305,7 @@ fn match_glyphs_with_budget(a: &Inspection, b: &Inspection, dx: f64, dy: f64, id
     }
     Ok(max_error)
 }
-fn match_graphics(a: &Inspection, b: &Inspection) -> Result<()> {
+fn match_graphics<P>(a: &Inspection<P>, b: &Inspection<P>) -> Result<()> {
     require(
         a.graphics.len() == b.graphics.len(),
         "Non-text object count changed",
@@ -355,12 +382,26 @@ fn isolated(w: Window, page: usize, raster: &Raster, a: &Inspection, b: &Inspect
 /// raster shifts or bounded-resource exhaustion. No tolerances are supplied by
 /// the frontend. Identity requires complete same-renderer pixel equality.
 pub fn compare(a: &Inspection, b: &Inspection, operation: Operation) -> Result<Verified> {
-    compare_impl(a,b,operation,None,false)
+    compare_impl(a,b,operation,None)
 }
 /// The inline caller compares sealed link evidence before the usual
-/// exact pixel and geometry comparison of the same page window.
-pub fn compare_inline_probe(a: &Inspection, b: &Inspection) -> Result<Verified> {
-    compare_impl(a,b,Operation::Identity,None,true)
+/// geometry and visible-raster digest comparison of the same page window.
+pub fn compare_inline_probe(a: &Inspection<RasterDigest>, b: &Inspection<RasterDigest>) -> Result<Verified> {
+    let pixels = validate_digests(a)?;
+    validate_digests(b)?;
+    match_pages(a, b, true)?;
+    let max_geometry_error_bp = match_glyphs_with_budget(a, b, 0.0, 0.0, true, true)?;
+    match_graphics(a, b)?;
+    for (old, new) in a.rasters.iter().zip(&b.rasters) {
+        require(old.same_format(new), "Raster configuration changed")?;
+        require(old.pixels == new.pixels, "Raster appearance changed beyond the exact operation")?;
+    }
+    Ok(Verified {
+        glyphs: a.glyphs.len(),
+        target_glyphs: a.glyphs.iter().filter(|g| g.target).count(),
+        pixels,
+        max_geometry_error_bp,
+    })
 }
 /// `prediction` is a separately inspected baseline whose selected PDF text
 /// objects were translated by the pinned worker. No candidate pixel is used to
@@ -371,23 +412,12 @@ pub fn compare_prediction(a:&Inspection,b:&Inspection,dx:f64,dy:f64,prediction:&
     require(a.pages.len()==prediction.pages.len(),"Prediction page count changed")?;
     match_glyphs(a,prediction,0.0,0.0,true)?;match_graphics(a,prediction)?;
     for (p,q) in a.pages.iter().zip(&prediction.pages){require(p.width==q.width&&p.height==q.height&&p.crop==q.crop&&p.rotation==q.rotation&&p.annotations==q.annotations,"Prediction page geometry changed")?;}
-    compare_impl(a,b,Operation::Displace{dx,dy},Some(prediction),false)
+    compare_impl(a,b,Operation::Displace{dx,dy},Some(prediction))
 }
-fn compare_impl(a: &Inspection, b: &Inspection, operation: Operation,prediction:Option<&Inspection>,checked_links:bool) -> Result<Verified> {
+fn compare_impl(a: &Inspection, b: &Inspection, operation: Operation,prediction:Option<&Inspection>) -> Result<Verified> {
     let pixels = validate(a)?;
     validate(b)?;
-    require(a.pages.len() == b.pages.len(), "Page count changed")?;
-    for (p, q) in a.pages.iter().zip(&b.pages) {
-        if checked_links {
-            require(p.annotations==q.annotations,"Annotations changed in the inline probe")?;
-        }else{
-            require(p.annotations==0&&q.annotations==0,"Annotations require a separate movement adapter")?;
-        }
-        require(
-            (p.width - q.width).abs() <= EPSILON && (p.height - q.height).abs() <= EPSILON,
-            "Page dimensions changed",
-        )?;
-    }
+    match_pages(a, b, false)?;
     let (dx, dy, identity) = match operation {
         Operation::Identity => (0.0, 0.0, true),
         Operation::Displace { dx, dy } => (dx, dy, false),
@@ -415,7 +445,7 @@ fn compare_impl(a: &Inspection, b: &Inspection, operation: Operation,prediction:
             "Target crosses physical pages",
         )?;
     }
-    let max_geometry_error_bp = match_glyphs_with_budget(a,b,dx,dy,identity,checked_links)?;
+    let max_geometry_error_bp = match_glyphs(a,b,dx,dy,identity)?;
     match_graphics(a, b)?;
     let object_count = a.glyphs.len() + b.glyphs.len() + a.graphics.len() + b.graphics.len();
     require(
@@ -428,22 +458,11 @@ fn compare_impl(a: &Inspection, b: &Inspection, operation: Operation,prediction:
         "Target isolation budget exceeded",
     )?;
     for (page, (old, new)) in a.rasters.iter().zip(&b.rasters).enumerate() {
-        require(
-            old.width == new.width
-                && old.height == new.height
-                && old.stride == new.stride
-                && old.channels == new.channels
-                && old.scale == new.scale,
-            "Raster configuration changed",
-        )?;
+        require(old.same_format(new), "Raster configuration changed")?;
         let pixels = if let Some(prediction) = prediction {
             let raster = &prediction.rasters[page];
             require(
-                raster.width == old.width
-                    && raster.height == old.height
-                    && raster.stride == old.stride
-                    && raster.channels == old.channels
-                    && raster.scale == old.scale,
+                raster.same_format(old),
                 "Prediction raster configuration changed",
             )?;
             &raster.pixels
@@ -529,4 +548,20 @@ fn compare_impl(a: &Inspection, b: &Inspection, operation: Operation,prediction:
         pixels,
         max_geometry_error_bp,
     })
+}
+
+fn match_pages<P>(a: &Inspection<P>, b: &Inspection<P>, checked_links: bool) -> Result<()> {
+    require(a.pages.len() == b.pages.len(), "Page count changed")?;
+    for (p, q) in a.pages.iter().zip(&b.pages) {
+        if checked_links {
+            require(p.annotations == q.annotations, "Annotations changed in the inline probe")?;
+        } else {
+            require(p.annotations == 0 && q.annotations == 0, "Annotations require a separate movement adapter")?;
+        }
+        require(
+            (p.width - q.width).abs() <= EPSILON && (p.height - q.height).abs() <= EPSILON,
+            "Page dimensions changed",
+        )?;
+    }
+    Ok(())
 }

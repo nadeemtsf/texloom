@@ -477,6 +477,57 @@ fn parent_supervisor_checks_receipts_and_cleans_only_derived_evidence() {
 
 #[test]
 #[ignore = "requires explicitly prepared pinned Windows PDFium"]
+fn inline_digests_match_visible_raster_bytes_and_refuse_changed_paint() {
+    use texloom_build::{
+        inspection_worker::{visible_raster_sha256, Worker},
+        verification::compare_inline_probe,
+    };
+    let library = PathBuf::from(std::env::var_os("TEXLOOM_PDFIUM_TEST_DLL").expect("Set pinned DLL"));
+    let program = PathBuf::from(env!("CARGO_BIN_EXE_pdfium_worker"));
+    let dir = Directory::new();
+    let cache = dir.0.join("receipts");
+    let worker = Worker::new(program.clone(), digest(&fs::read(program).unwrap()), library, cache.clone()).unwrap();
+    let cancel = Cancellation::default();
+    let text = "BT /F1 12 Tf 20 150 Td (Same glyph geometry) Tj ET";
+    let mut views = Vec::new();
+    for (index, (content, marker)) in [
+        (text.to_owned(), None),
+        (format!("/Texloom_sig BMC {text} EMC"), Some("Texloom_sig")),
+        (format!("/Texloom_sig BMC 1 0 0 rg {text} EMC"), Some("Texloom_sig")),
+    ].into_iter().enumerate() {
+        // A 601-pixel row at 2x scale exercises the BGR stride padding.
+        let pdf = dir.0.join(format!("case-{index}.pdf"));
+        let bytes = simple_pdf_boxes(&content, "/MediaBox [0 0 300.5 200]", "");
+        fs::write(&pdf, &bytes).unwrap();
+        let sha = digest(&bytes);
+        let raw = worker.inspect_window(&pdf, &sha, marker, 0, 4, &cancel).unwrap();
+        let mut compact = worker.inspect_digest_window(&pdf, &sha, marker, 0, 4, &cancel).unwrap();
+        assert_eq!(raw.links, compact.links);
+        assert_eq!(raw.target_instances, usize::from(marker.is_some()));
+        assert_eq!(raw.target_instances, compact.target_instances);
+        assert_eq!(raw.page_total, compact.page_total);
+        let raster = &raw.view.rasters[0];
+        assert!(raster.stride > raster.width * raster.channels);
+        let expected = visible_raster_sha256(&raster.pixels, raster.stride, raster.width * raster.channels).unwrap();
+        assert_eq!(compact.view.rasters[0].pixels.as_str(), expected);
+        drop(raw);
+        let paths: Vec<_> = fs::read_dir(&cache).unwrap().collect::<Result<_, _>>().unwrap();
+        assert_eq!(paths.len(), 1);
+        assert_eq!(fs::read_dir(paths[0].path()).unwrap().count(), 2);
+        for glyph in &mut compact.view.glyphs {
+            glyph.target = false;
+        }
+        views.push(compact.view.clone());
+    }
+    assert!(compare_inline_probe(&views[0], &views[1]).is_ok());
+    assert_eq!(
+        compare_inline_probe(&views[0], &views[2]).unwrap_err(),
+        "Raster appearance changed beyond the exact operation",
+    );
+}
+
+#[test]
+#[ignore = "requires explicitly prepared pinned Windows PDFium"]
 fn inherited_page_boxes_match_direct_boxes_and_keep_crop_rotation_refusals() {
     let library=PathBuf::from(std::env::var_os("TEXLOOM_PDFIUM_TEST_DLL").expect("Set pinned DLL"));
     let stream="BT /F1 12 Tf 20 150 Td (Inherited page box) Tj ET";

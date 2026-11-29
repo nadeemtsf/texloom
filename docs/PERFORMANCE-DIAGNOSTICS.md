@@ -105,6 +105,32 @@ three measured runs produced 47 pages and identical extracted text. Each
 build receipt passed verification and the report source files matched their
 original bytes. This endpoint ends before WebView preparation or edit approval.
 
+## Inline proof raster transport
+
+The pinned PDFium worker sends SHA-256 digests of visible raster rows for
+inline text proofs. The host compares the digests, raster formats, links,
+glyphs, graphics and page geometry between each tagged PDF and its unmarked
+version. The digest covers the same visible bytes as the previous comparison,
+excluding stride padding. Displacement proofs still transfer the pixel buffers
+they use to reconstruct the expected image.
+
+A paired check used both transport modes in the same release worker on one
+48-page report, with four pages per request. After a warm-up pair, the modes
+alternated order across four pairs on Windows 11 Pro build 26300 and an Intel
+i7-11370H. All page geometry, links, glyphs, graphics and visible-raster digests
+matched. The measured interval covers the worker call and host receipt checks.
+
+| Transport | Median (s) | Raster bytes received per 48-page scan |
+| --- | ---: | ---: |
+| Temporary raster files | 2.581 | 289,055,232 |
+| Visible-raster digests | 2.126 | 0 |
+
+All four digest runs were faster, with a median paired saving of 0.494 seconds.
+The test used PDF SHA-256 `1eb944822b35c085e85735426cb5dcb71d8c60a33ccd765faf864e6cf3c7cc19`
+and worker SHA-256 `75d111c8f20e361d285b3fbaf312718dab25efefc563b10b77efa81e956c8720`.
+Compilation, proof comparison and WebView presentation were outside this
+measurement.
+
 ## Independent PDF inspection by window size
 
 The `inspection_profile` example measures the packaged PDFium worker and host receipt checks against a fixed PDF. It alternates four- and eight-page requests and compares page geometry, links, text, graphics and raster bytes in physical page order. It rejects changes in page coverage or evidence. The separately recorded total includes the benchmark's comparison digest.

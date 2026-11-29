@@ -240,10 +240,10 @@ struct InlineOriginEvidence {
 }
 
 impl InlineOriginEvidence {
-    fn from_window(view: &Inspection, window_start: usize) -> Option<Self> {
-        let first = view.glyphs.iter().find(|glyph| glyph.target)?;
+    fn from_window(glyphs: &[verification::Glyph], window_start: usize) -> Option<Self> {
+        let first = glyphs.iter().find(|glyph| glyph.target)?;
         let a = first.bounds;
-        let overlapping = view.glyphs.iter().filter(|glyph| !glyph.target && glyph.page == first.page)
+        let overlapping = glyphs.iter().filter(|glyph| !glyph.target && glyph.page == first.page)
             .map(|glyph| glyph.bounds)
             .filter(|b| {
                 let overlap_x = (a.x + a.width).min(b.x + b.width) - a.x.max(b.x);
@@ -472,9 +472,9 @@ impl Backend {
         verification::compare(&original.view, &marked.view, Operation::Identity).map_err(fail)?;
         Ok(probe)
     }
-    /// Fold contiguous windows into document-wide reflow evidence. Only the
-    /// current two windows retain rasters. Compare every tagged page with its
-    /// own unmarked build before granting source authority.
+    /// Fold contiguous windows into document-wide reflow evidence. Compare the
+    /// visible raster digest and geometry of every tagged page with its own
+    /// unmarked build before granting source authority.
     fn inline_evidence(&self,base:&Build,probe:Option<(&Build,&str)>,
                        origin:Option<&visual::InlineOrigin>,cancel:&Cancellation) -> Result<InlineEvidence> {
         const BATCH:usize=4;
@@ -491,21 +491,21 @@ impl Backend {
         let (mut start,mut total)=(0,None);
         loop {
             cancel.check()?;
-            let ordinary=verifier.inspect_window(&pdf,&sha,None,start,BATCH,cancel)?;
+            let ordinary=verifier.inspect_digest_window(&pdf,&sha,None,start,BATCH,cancel)?;
             if total.is_some_and(|count|count!=ordinary.page_total) {
                 return Err("PDF page count changed during inline verification".into());
             }
             total=Some(ordinary.page_total);
             let count=ordinary.view.pages.len();
             if let Some((pdf,sha,marker))=&tagged {
-                let mut marked=verifier.inspect_window(pdf,sha,Some(marker),start,BATCH,cancel)?;
+                let mut marked=verifier.inspect_digest_window(pdf,sha,Some(marker),start,BATCH,cancel)?;
                 if marked.page_total!=ordinary.page_total || marked.links!=ordinary.links {
                     return Err("The inline probe changed the PDF page count or links".into());
                 }
                 evidence.targets+=marked.target_instances;
                 if evidence.targets>1 {return Err("The selected source has more than one rendered occurrence".into())}
                 if marked.target_instances == 1 {
-                    evidence.origin = InlineOriginEvidence::from_window(&marked.view, start);
+                    evidence.origin = InlineOriginEvidence::from_window(&marked.view.glyphs, start);
                     if let Some(origin) = origin { evidence.verify_origin(origin)?; }
                 }
                 evidence.graphics+=marked.view.graphics.len();
