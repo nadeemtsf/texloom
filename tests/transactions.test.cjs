@@ -763,3 +763,52 @@ test('a stale source-to-PDF failure stays silent after the cursor moves',async()
  await current;
  assert.equal(t.run("$('toast').textContent"),'The current mapping failed');
 });
+
+test('compiler profile and history stay with the project while another project is opening',async()=>{
+ const t=await setup();
+ const before=JSON.stringify(t.native.snapshot());
+ let admit, rejectOpen;
+ const requested=new Promise(resolve=>{admit=resolve});
+ const invocations=[];
+ t.native.invoke=async(name,args)=>{
+   invocations.push({name,args});
+   if(name!=='open_project')throw new Error(`Unexpected command ${name}`);
+   return new Promise((_resolve,reject)=>{rejectOpen=reject;admit()});
+ };
+ t.run('state.canUndo=true;state.canRedo=true');
+ const opening=t.run("openProject('other/main.tex')");
+ await requested;
+ const engine=t.elements.get('engine'), main=t.elements.get('main-file');
+ assert.equal(engine.disabled,true);
+ assert.equal(main.disabled,true);
+ for(const id of ['undo','redo','compile','save'])assert.equal(t.elements.get(id).disabled,true,id);
+ engine.value='xelatex';
+ engine.onchange();
+ main.value='other.tex';
+ main.onchange();
+ await t.run('undo()');
+ await t.run('undo(true)');
+ await t.run('state.client.flush()');
+ assert.equal(t.run('state.engine'),'auto');
+ assert.equal(t.run('state.project.main'),'main.tex');
+ assert.equal(t.run('state.revision'),0);
+ assert.equal(engine.value,'auto');
+ assert.equal(main.value,'main.tex');
+ assert.equal(JSON.stringify(t.native.snapshot()),before);
+ assert.deepEqual(invocations.map(item=>item.name),['open_project']);
+ rejectOpen(new Error('File disappeared'));
+ await opening;
+ for(const id of ['engine','main-file','undo','redo','compile','save'])assert.equal(t.elements.get(id).disabled,false,id);
+
+ t.native.invoke=async(name,args)=>{
+   assert.equal(name,'document_profile');
+   assert.equal(args.projectId,'test');
+   assert.equal(args.main,'main.tex');
+   assert.equal(args.engine,'xelatex');
+   return {...t.native.snapshot(),engine:args.engine,revision:args.revision+1};
+ };
+ engine.value='xelatex';
+ engine.onchange();
+ await t.run('state.client.flush()');
+ assert.equal(t.run('state.client.snapshot.engine'),'xelatex');
+});

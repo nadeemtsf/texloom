@@ -173,6 +173,12 @@ function activateSourceFile(file){
 }
 function fresh(){return !!state.result&&state.result.verification_eligible!==false&&state.revision===state.compiled&&!state.previewZooming&&!state.busy&&!state.client?.pending&&!state.client?.error&&!state.mutating&&!state.saving&&!state.composing&&!state.opening}
 function canExport(){return !!state.project&&!!state.client&&!state.busy&&!state.opening&&!state.mutating&&!state.composing&&!state.saving&&!state.client.error}
+function canChangeBuildProfile(inlinePending=hasInlineDrafts()){
+  return !!state.project&&!!state.client&&!state.opening&&!state.saving&&!state.mutating&&!state.client.error&&!inlinePending;
+}
+function canUseHistory(){
+  return !!state.client&&!state.opening&&!state.mutating&&!state.saving&&!state.composing&&!state.client.error;
+}
 function updateControls(){
   typingRecovery?.renderProtection();
   const inlinePending=hasInlineDrafts();
@@ -184,16 +190,16 @@ function updateControls(){
   $('object-after').disabled=!destinations.some(item=>!item.before);
   $('object-detach').disabled=!object||state.objectSelection?.kind!=='object';
   $('object-reset').disabled=!object||state.objectSelection?.kind!=='object'||(!state.objectSelection.dx&&!state.objectSelection.dy);
-  $('compile').disabled=state.busy||!!state.saving||!!state.client?.error;
-  $('save').disabled=!!state.saving||state.busy&&!inlineTransaction||state.composing||!!state.client?.error;
+  $('compile').disabled=state.opening||state.busy||!!state.saving||!!state.client?.error;
+  $('save').disabled=state.opening||!!state.saving||state.busy&&!inlineTransaction||state.composing||!!state.client?.error;
   $('export').disabled=!canExport()||inlinePending;
   $('open').disabled=!!state.saving||state.mutating||state.opening;
   for(const id of ['projects','layout-controls','import-image'])$(id).disabled=inlinePending||state.busy||state.composing||state.mutating||state.opening||!!state.saving;
-  $('engine').disabled=inlinePending||!!state.saving||state.mutating||!!state.client?.error;
-  $('main-file').disabled=inlinePending||!!state.saving||state.mutating||!!state.client?.error;
+  $('engine').disabled=$('main-file').disabled=!canChangeBuildProfile(inlinePending);
   $('cancel-compile').disabled=!state.busy||state.mutating;
-  $('undo').disabled=!state.canUndo||state.mutating||state.saving||state.composing||!!state.client?.error;
-  $('redo').disabled=!state.canRedo||state.mutating||state.saving||state.composing||!!state.client?.error;
+  const canUseCurrentHistory=canUseHistory();
+  $('undo').disabled=!state.canUndo||!canUseCurrentHistory;
+  $('redo').disabled=!state.canRedo||!canUseCurrentHistory;
   undoContext.set(!$('undo').disabled);redoContext.set(!$('redo').disabled);
   $('compile-state').textContent=state.busy?'Compiling candidate…':'';
   const timing=$('last-compile-time'),seconds=state.result?.seconds;
@@ -896,8 +902,8 @@ function showEditor(title,value,plain,locked=false){
 }
 async function undo(redo=false){
   if(inlineEditContext&&!await finishInlineEdit())return;
+  if(!canUseHistory())return;
   preliminary?.clear();
-  if(!state.client||state.mutating||state.saving||state.composing||state.client.error)return;
   state.mutating=true;editorReadOnly();updateControls();
   try{
     await state.client.flush();if(!(redo?state.canRedo:state.canUndo))return;
@@ -1194,8 +1200,19 @@ $('export').onclick=async()=>{
     }finally{if(ownsJob){state.mutating=false;try{editorReadOnly()}finally{finishJob()}}}
   }
 };
-$('engine').onchange=()=>{if(!state.project)return;state.engine=$('engine').value;state.client.profile(state.project.main,state.engine).catch(()=>{});sourceChanged()};
-$('main-file').onchange=()=>{if(!state.project)return;state.project.main=$('main-file').value;state.client.profile(state.project.main,state.engine).catch(()=>{});sourceChanged()};
+function changeBuildProfile(main,engine){
+  if(!canChangeBuildProfile()){
+    $('main-file').value=state.project?.main??'';
+    $('engine').value=state.engine;
+    return;
+  }
+  state.project.main=main;
+  state.engine=engine;
+  state.client.profile(main,engine).catch(()=>{});
+  sourceChanged();
+}
+$('engine').onchange=()=>changeBuildProfile(state.project?.main,$('engine').value);
+$('main-file').onchange=()=>changeBuildProfile($('main-file').value,state.engine);
 $('auto').onchange=()=>{if($('auto').checked&&state.compiled!==state.revision)compile('auto')};
 $('add-text').onclick=()=>{
   if(!fresh())return;
