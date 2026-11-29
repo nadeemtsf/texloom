@@ -288,6 +288,7 @@ pub(super) struct DirectTextPlan {
     pub(super) before_probe: Option<BTreeMap<String, String>>,
     pub(super) after_probe: Option<BTreeMap<String, String>>,
     pub(super) displacement: Option<(f64, f64)>,
+    pub(super) list_item: bool,
 }
 
 fn mark_text_range(
@@ -334,6 +335,9 @@ pub struct InlineRangeView {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature="typegen", ts(optional))]
     pub numbered_heading: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature="typegen", ts(optional))]
+    pub list_item: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -359,6 +363,7 @@ fn inline_range(source:&str, editor:&EditorProjection, flow:texloom_core::inline
         expected: source[flow.range].to_owned(),
         text: flow.text,
         numbered_heading: flow.heading.map(|heading| heading.numbered),
+        list_item: flow.list_item.then_some(true),
     })
 }
 
@@ -389,11 +394,15 @@ fn mark_inline_flow(
     source: &str,
     range: std::ops::Range<usize>,
     heading: Option<texloom_core::inline_flow::InlineHeading>,
+    list_item: bool,
 ) -> Result<BTreeMap<String, String>> {
     if let Some(heading) = heading {
         // A marker inside the title can change kerning or stretch the number-to-title gap.
         let marked = texloom_core::inline_flow::mark_heading_probe(source, heading, range.end, &request.id)?;
         return prepare_text_probe(request, marked);
+    }
+    if list_item {
+        return prepare_text_probe(request, texloom_core::inline_flow::mark_list_item_probe(source, range, &request.id)?);
     }
     mark_text_ranges(request, source, &[(range, &request.id)], true)
 }
@@ -413,6 +422,7 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
     }
     let mut displacement = None;
     let mut heading = None;
+    let mut list_item = false;
     let (updated, range, before_probe) = match request.action.as_str() {
         "append_paragraph" if request.file == request.main && request.plain
             && request.selection.is_none() && request.expected.is_none()
@@ -442,7 +452,8 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
                 }).ok_or("Select a current inline text flow with a unique project file")?;
             let (updated, new_range) = texloom_core::inline_flow::edit_inline_flow(source, &flow, draft)?;
             heading = flow.heading;
-            let before = mark_inline_flow(request, source, range, heading)?;
+            list_item = flow.list_item;
+            let before = mark_inline_flow(request, source, range, heading, list_item)?;
             (updated, new_range, Some(before))
         }
         "replace_source" | "move_source" => {
@@ -503,14 +514,14 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
         {
             None
         } else {
-            Some(mark_inline_flow(request, &updated, range, heading)?)
+            Some(mark_inline_flow(request, &updated, range, heading, list_item)?)
         }
     } else {
         Some(mark_text_range(request, &updated, range)?)
     };
     let mut sources = request.sources.clone();
     sources.insert(request.file.clone(), updated);
-    Ok(DirectTextPlan { sources, before_probe, after_probe, displacement })
+    Ok(DirectTextPlan { sources, before_probe, after_probe, displacement, list_item })
 }
 
 pub(super) struct ReorderPlan {

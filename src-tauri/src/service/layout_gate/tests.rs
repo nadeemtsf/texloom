@@ -1221,3 +1221,58 @@ fn inline_heading_real_engine_workflow() {
         println!("{engine}: heading offset, bookmark-safe proof, exact source and Undo passed");
     }
 }
+
+#[test]
+#[ignore = "requires installed pdfLaTeX, XeLaTeX, LuaLaTeX and the pinned Windows verifier"]
+fn inline_list_item_real_engine_workflow() {
+    for (engine, list) in [("pdflatex", "enumerate"), ("xelatex", "itemize"), ("lualatex", "enumerate")] {
+        let label = if list == "enumerate" { "\\label{it:target}" } else { "" };
+        let reference = if list == "enumerate" { " See item~\\ref{it:target}." } else { "" };
+        let source = format!(
+            "\\documentclass{{article}}\n\\usepackage{{lmodern,microtype,hyperref}}\n\\pagestyle{{empty}}\n\
+             \\begin{{document}}\n\\begin{{{list}}}\n\\item{label} Quiet draft text.\n\
+             \\item Neighbour content.\n\\end{{{list}}}\nBody after the list.{reference}\n\\end{{document}}\n"
+        );
+        let expected = source.replace("Quiet draft text.", "Quiet revised item.");
+        let mut fixture = Fixture::new(&source);
+        prepare_test_verifier(&mut fixture);
+        let path = fixture.root.join("project/main.tex").to_string_lossy().into_owned();
+        let backend = &fixture.backend;
+        let project = backend.open_project_with_profile(Some(path.clone()), Some(ProjectProfile {
+            schema: 1, main: "main.tex".into(), engine: engine.into(),
+        })).unwrap();
+        let id = &project.id;
+        let baseline = backend.compile_document(id, 0, None, None, 1).unwrap();
+        assert!(baseline.ok && baseline.verification_eligible, "{engine}: {}", baseline.log);
+        let artifact = backend.layout_build(&baseline.build_id).unwrap();
+        let inspected = backend.inspect_layout(&artifact, None, &Cancellation::default()).unwrap();
+        let first = inspected.view.glyphs.iter().find(|glyph| glyph.text == "Q").unwrap();
+        let label_glyph = inspected.view.glyphs.iter().find(|glyph| {
+            (glyph.text == "1" || glyph.text == "•")
+                && glyph.bounds.x < first.bounds.x
+                && (glyph.bounds.y - first.bounds.y).abs() < 7.0
+        }).unwrap();
+        let anchor = if engine == "lualatex" { first } else { label_glyph };
+        let item = visual::inline_flows(&source).unwrap().into_iter()
+            .find(|flow| flow.list_item == Some(true) && flow.text.starts_with("Quiet")).unwrap();
+        let request: ObjectEditRequest = serde_json::from_value(json!({
+            "sources":project.sources, "main":"main.tex", "file":"main.tex",
+            "action":"edit_plain_flow", "id":"list-item", "selection":item.range,
+            "expected":item.expected, "content":"Quiet revised item.", "plain":true,
+            "inline_origin":{"page":anchor.page+1,"x":anchor.bounds.x,
+                "y":anchor.bounds.y+anchor.bounds.height/2.0},
+        })).unwrap();
+        let plan = visual::plan_object_edit(request.clone()).unwrap();
+        assert_eq!(plan.sources, sources(&expected));
+        let prepared = backend.document_prepare_visual(
+            id, 0, plan.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
+        ).unwrap();
+        let result = backend.compile_document(id, 0, Some(&prepared.token), None, 2)
+            .unwrap_or_else(|error| panic!("{engine} list proof: {error}"));
+        assert!(result.ok && result.verification_eligible, "{engine}: {}", result.log);
+        let accepted = backend.document_commit(id, &prepared.token, &result.build_id).unwrap();
+        assert_eq!(accepted.sources, sources(&expected));
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+        assert_eq!(backend.document_history(id, accepted.revision, false).unwrap().sources, sources(&source));
+    }
+}

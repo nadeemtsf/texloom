@@ -53,6 +53,7 @@ enum Policy {
         after_probe: Option<Sources>,
         displacement: Option<(f64, f64)>,
         origin: Option<visual::InlineOrigin>,
+        list_item: bool,
     },
 }
 /// Retained only inside the pending native transaction. Artifacts are pinned
@@ -162,6 +163,7 @@ impl Plan {
                         after_probe: plan.after_probe,
                         displacement: plan.displacement,
                         origin,
+                        list_item: plan.list_item,
                     })
                 } else {
                     let planned = visual::plan_object_edit(request.clone())?;
@@ -236,6 +238,7 @@ fn same_recipe(a: &Build, b: &Build) -> Result<()> {
 struct InlineOriginEvidence {
     page: usize,
     first: Rect,
+    list_label: Option<Rect>,
     overlapping: Vec<Rect>,
 }
 
@@ -250,21 +253,55 @@ impl InlineOriginEvidence {
                 let overlap_y = (a.y + a.height).min(b.y + b.height) - a.y.max(b.y);
                 overlap_x > a.width.min(b.width) * 0.5 && overlap_y > a.height.min(b.height) * 0.5
             }).collect();
-        Some(Self { page: window_start.checked_add(first.page)?.checked_add(1)?, first: a, overlapping })
+        Some(Self { page: window_start.checked_add(first.page)?.checked_add(1)?, first: a, list_label: None, overlapping })
     }
 
     fn verify(&self, origin: &visual::InlineOrigin) -> Result<()> {
         // PDF.js and PDFium report slightly different text bounds.
         let matches = |bounds: Rect| (bounds.x - origin.x).abs() <= 4.0
             && origin.y >= bounds.y - 4.0 && origin.y <= bounds.y + bounds.height + 4.0;
-        if self.page != origin.page || !matches(self.first) {
+        let at_label = self.list_label.is_some_and(matches);
+        if self.page != origin.page || (!matches(self.first) && !at_label) {
             return Err("The edit did not match the clicked text in the compiled PDF".into());
         }
-        if self.overlapping.iter().copied().any(matches) {
+        if self.overlapping.iter().copied().any(|bounds| at_label || matches(bounds)) {
             return Err("More than one passage overlaps the clicked text in the compiled PDF".into());
         }
         Ok(())
     }
+}
+
+fn exclude_list_label(glyphs: &mut [verification::Glyph]) -> Result<Rect> {
+    // The proof starts before TeX's generated label to preserve paragraph
+    // layout. Keep that label in the protected, unedited evidence.
+    let mut targets = glyphs.iter_mut().filter(|glyph| glyph.target);
+    let first = targets.next().ok_or("The list proof has no visible label")?;
+    let page = first.page;
+    let label = first.bounds;
+    let digit = |text: &str| text.len() == 1 && text.as_bytes()[0].is_ascii_digit();
+    if digit(&first.text) {
+        let mut period = false;
+        for glyph in targets.by_ref().take(8) {
+            if glyph.page != page || (!digit(&glyph.text) && glyph.text != ".") {
+                break;
+            }
+            glyph.target = false;
+            if glyph.text == "." {
+                period = true;
+                break;
+            }
+        }
+        if !period {
+            return Err("The numbered item has an unsupported label".into());
+        }
+    } else if !matches!(first.text.as_str(), "•" | "·" | "∙" | "‧" | "▪" | "◦" | "–" | "−" | "∗") {
+        return Err("The bullet item has an unsupported label".into());
+    }
+    first.target = false;
+    if !targets.next().is_some_and(|glyph| glyph.page == page && glyph.bounds.x > label.x) {
+        return Err("The list label and editable text could not be separated".into());
+    }
+    Ok(label)
 }
 
 
@@ -476,7 +513,7 @@ impl Backend {
     /// visible raster digest and geometry of every tagged page with its own
     /// unmarked build before granting source authority.
     fn inline_evidence(&self,base:&Build,probe:Option<(&Build,&str)>,
-                       origin:Option<&visual::InlineOrigin>,cancel:&Cancellation) -> Result<InlineEvidence> {
+                       origin:Option<&visual::InlineOrigin>,list_item:bool,cancel:&Cancellation) -> Result<InlineEvidence> {
         const BATCH:usize=4;
         let verifier=self.verifier.as_ref().ok_or("Layout verification is unavailable in this build")?
             .as_ref().map_err(Clone::clone)?;
@@ -505,7 +542,11 @@ impl Backend {
                 evidence.targets+=marked.target_instances;
                 if evidence.targets>1 {return Err("The selected source has more than one rendered occurrence".into())}
                 if marked.target_instances == 1 {
+                    let label = list_item.then(|| exclude_list_label(&mut marked.view.glyphs)).transpose()?;
                     evidence.origin = InlineOriginEvidence::from_window(&marked.view.glyphs, start);
+                    if let Some(origin_evidence) = &mut evidence.origin {
+                        origin_evidence.list_label = label;
+                    }
                     if let Some(origin) = origin { evidence.verify_origin(origin)?; }
                 }
                 evidence.graphics+=marked.view.graphics.len();
@@ -582,7 +623,7 @@ impl Backend {
                 verify_reorder_order(new_order.iter().map(|index| bounds[*index].1))?;
                 private_builds.extend([before, after]);
             }
-            Policy::DirectText { marker, before_probe, after_probe, origin: Some(origin), .. } => {
+            Policy::DirectText { marker, before_probe, after_probe, origin: Some(origin), list_item, .. } => {
                 let sources = before_probe.as_ref().ok_or("The inline edit is missing its source proof")?;
                 let retained = plan.baseline.inline_probe.get().filter(|probe| {
                     probe.marker == *marker
@@ -603,7 +644,7 @@ impl Backend {
                         evidence.verify_origin(origin)?;
                         return Ok(Arc::clone(evidence));
                     }
-                    self.inline_evidence(&plan.baseline, Some((&probe, marker)), Some(origin), &lease.cancel).map(Arc::new)
+                    self.inline_evidence(&plan.baseline, Some((&probe, marker)), Some(origin), *list_item, &lease.cancel).map(Arc::new)
                 };
                 let (before, next) = if let Some(sources) = after_probe {
                     // Share the job's cancellation and keep the before PDFs
@@ -634,7 +675,7 @@ impl Backend {
                     same_recipe(&build, probe)?;
                 }
                 let after = self.inline_evidence(
-                    &build, next.as_ref().map(|probe| (probe.as_ref(), marker.as_str())), None, &lease.cancel,
+                    &build, next.as_ref().map(|probe| (probe.as_ref(), marker.as_str())), None, *list_item, &lease.cancel,
                 )?;
                 if before.outside != after.outside || before.graphics != after.graphics {
                     return Err("Text or graphics outside the edited passage changed".into());
@@ -645,7 +686,7 @@ impl Backend {
                     evidence: after.can_retain().then(|| Arc::new(after)),
                 });
             }
-            Policy::DirectText { marker, before_probe, after_probe, displacement, origin:None } => {
+            Policy::DirectText { marker, before_probe, after_probe, displacement, origin:None, .. } => {
                 let baseline = if let Some(sources) = before_probe {
                     let probe = self.equivalent_text_probe(request, sources, &plan.baseline, lease)?;
                     private_builds.push(probe.clone());

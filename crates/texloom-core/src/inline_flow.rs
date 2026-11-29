@@ -25,6 +25,7 @@ pub struct InlineFlow {
     pub range: Range<usize>,
     pub text: String,
     pub heading: Option<InlineHeading>,
+    pub list_item: bool,
     pieces: Vec<Piece>,
     hard_lines: bool,
 }
@@ -248,7 +249,7 @@ fn heading_flow(
         return None;
     }
     let heading = InlineHeading { command_start: span.start, numbered: !starred };
-    Some(InlineFlow { range, text, heading: Some(heading), pieces, hard_lines: false })
+    Some(InlineFlow { range, text, heading: Some(heading), list_item: false, pieces, hard_lines: false })
 }
 
 /// Mark the heading command in a private proof without changing the title tokens.
@@ -267,6 +268,17 @@ pub fn mark_heading_probe(
     let mut marked = source.to_owned();
     marked.insert_str(title_end + 1, "\\TexloomLiteral{EMC}");
     marked.insert_str(heading.command_start, &format!("\\TexloomLiteral{{/Texloom_{id} BMC}}"));
+    Ok(marked)
+}
+
+/// Mark list body text without grouping it or moving the generated label.
+pub fn mark_list_item_probe(source: &str, range: Range<usize>, id: &str) -> Result<String> {
+    if !crate::objects::valid_id(id) || source.get(range.clone()).is_none_or(|text| text.trim().is_empty()) {
+        return Err("Invalid list item proof range or marker".into());
+    }
+    let mut marked = source.to_owned();
+    marked.insert_str(range.end, "\\TexloomLiteral{EMC}");
+    marked.insert_str(range.start, &format!("\\TexloomLiteral{{/Texloom_{id} BMC}}"));
     Ok(marked)
 }
 
@@ -354,6 +366,7 @@ fn append_scope(
             range: start..end,
             text,
             heading: None,
+            list_item: false,
             pieces,
             hard_lines,
         });
@@ -402,6 +415,99 @@ fn environment_end(source: &str, mut cursor: usize, name: &str) -> Option<(usize
     None
 }
 
+fn list_item_flow(
+    source: &str,
+    span: Range<usize>,
+    definitions: &[(String, String)],
+) -> Option<InlineFlow> {
+    let source = &source[..span.end];
+    let mut start = skip_space(source, span.start);
+    // A leading reference label belongs to the item, outside its editable text.
+    while source.as_bytes().get(start) == Some(&b'\\') {
+        let (name, after) = command(source, start);
+        if name != "\\label" {
+            break;
+        }
+        start = skip_space(source, argument(source, after).ok()?.1);
+    }
+    let end = source.trim_end().len();
+    if start >= end || source.as_bytes()[start] == b'[' {
+        return None;
+    }
+    let range = start..end;
+    let mut pieces = Vec::new();
+    parse(source, range.clone(), definitions, &mut pieces, 0)?;
+    let text: String = pieces.iter().map(|piece| piece.text.as_str()).collect();
+    if text.trim().is_empty() || text.contains('\n') {
+        return None;
+    }
+    Some(InlineFlow { range, text, heading: None, list_item: true, pieces, hard_lines: false })
+}
+
+fn append_list(
+    source: &str,
+    range: Range<usize>,
+    definitions: &[(String, String)],
+    flows: &mut Vec<InlineFlow>,
+) -> Option<()> {
+    let source = &source[..range.end];
+    let mut cursor = skip_space(source, range.start);
+    if source.as_bytes().get(cursor) != Some(&b'\\') || command(source, cursor).0 != "\\item" {
+        return None;
+    }
+    let mut item = None;
+    let mut group_depth = 0usize;
+    let mut spans = Vec::new();
+    while cursor < source.len() {
+        match source.as_bytes()[cursor] {
+            b'%' => cursor = crate::comment_end(source, cursor),
+            b'\\' => {
+                let (name, after) = command(source, cursor);
+                if let Some(end) = skip_literal(source, name, after) {
+                    cursor = end;
+                    continue;
+                }
+                if group_depth == 0 {
+                    match name {
+                        "\\item" => {
+                            if let Some(start) = item.replace(after) {
+                                spans.push(start..cursor);
+                            }
+                            if let Some((_, label_end)) = crate::adapters::optional(source, after).ok()? {
+                                cursor = label_end;
+                                continue;
+                            }
+                        }
+                        "\\begin" => {
+                            let (env, body) = argument(source, after).ok()?;
+                            cursor = environment_end(source, body, &source[env])?.1;
+                            continue;
+                        }
+                        "\\end" => return None,
+                        _ => {}
+                    }
+                }
+                cursor = after;
+            }
+            b'{' => {
+                group_depth += 1;
+                cursor += 1;
+            }
+            b'}' => {
+                group_depth = group_depth.checked_sub(1)?;
+                cursor += 1;
+            }
+            _ => cursor += source[cursor..].chars().next()?.len_utf8(),
+        }
+    }
+    if group_depth != 0 {
+        return None;
+    }
+    spans.push(item?..source.len());
+    flows.extend(spans.into_iter().filter_map(|span| list_item_flow(source, span, definitions)));
+    Some(())
+}
+
 pub fn inline_flows(source: &str) -> Vec<InlineFlow> {
     let Ok((_, start, end)) = document_bounds(source) else {
         return Vec::new();
@@ -414,6 +520,7 @@ fn flows_in(source: &str, range: Range<usize>, definitions: &[(String,String)]) 
     let mut flows = Vec::new();
     let mut scope = start;
     let mut cursor = start;
+    let mut group_depth = 0usize;
     // Skip unsupported environments as a unit, including text on internal lines.
     while cursor < end {
         let rest = &source[cursor..end];
@@ -423,12 +530,17 @@ fn flows_in(source: &str, range: Range<usize>, definitions: &[(String,String)]) 
             continue;
         }
         if ch != '\\' {
+            if ch == '{' {
+                group_depth += 1;
+            } else if ch == '}' {
+                group_depth = group_depth.saturating_sub(1);
+            }
             cursor += ch.len_utf8();
             continue;
         }
         let (name, next) = command(source, cursor);
         if name != "\\begin" {
-            cursor = next;
+            cursor = skip_literal(&source[..end], name, next).unwrap_or(next);
             continue;
         }
         let Ok((env, body)) = argument(source, next) else {
@@ -446,7 +558,9 @@ fn flows_in(source: &str, range: Range<usize>, definitions: &[(String,String)]) 
             .strip_suffix(r"\noindent")
             .map_or(cursor, |prefix| scope + prefix.len());
         append_scope(source, scope..before, definitions, false, &mut flows);
-        if env == "minipage" {
+        if group_depth == 0 && matches!(env, "itemize" | "enumerate") {
+            let _ = append_list(source, body..close, definitions, &mut flows);
+        } else if env == "minipage" {
             let args = source[body..close].trim_start();
             let mut width = close - args.len();
             let mut valid = true;
@@ -497,7 +611,7 @@ pub fn inline_paragraphs(source: &str, flow: &InlineFlow) -> Vec<InlineFlow> {
         first=last+1;
         let text: String=pieces.iter().map(|piece|piece.text.as_str()).collect();
         (!text.trim().is_empty() && text.len()<=4096 && !text.contains('\n'))
-            .then(||InlineFlow{range,text,heading:None,pieces:pieces.to_vec(),hard_lines:false})
+            .then(||InlineFlow{range,text,heading:None,list_item:false,pieces:pieces.to_vec(),hard_lines:false})
     }).collect()
 }
 
@@ -515,7 +629,7 @@ pub fn inline_paragraph_range(source: &str, flow: &InlineFlow, range: Range<usiz
     // A skipped or oversized paragraph must not disappear inside a selection.
     let joined = parts.iter().map(|part| part.text.as_str()).collect::<Vec<_>>().join("\n");
     (text == joined && text.len() <= 4096 && parts.len() <= 24)
-        .then_some(InlineFlow { range, text, heading: None, pieces, hard_lines: false })
+        .then_some(InlineFlow { range, text, heading: None, list_item: false, pieces, hard_lines: false })
 }
 
 fn literal_inputs<'a>(source: &str, range: Range<usize>, sources: &'a crate::document::Sources) -> Vec<(usize,&'a str)> {
@@ -886,6 +1000,9 @@ pub fn edit_inline_flow(
     if flow.heading.is_some() && draft.contains(['\n', '\t']) {
         return Err("A PDF heading edit must stay on one source text line".into());
     }
+    if flow.list_item && draft.contains('\n') {
+        return Err("Edit the list structure in the source editor.".into());
+    }
     let edits = differences(&flow.text, draft);
     if ambiguous_protected_edit(source, flow, draft, &edits) {
         return Err("The edit matches more than one formatted passage. Select more text or edit the source.".into());
@@ -979,6 +1096,37 @@ mod tests {
             .find(|flow| flow.text.starts_with(prefix))
             .unwrap();
         edit_inline_flow(source, &flow, text).unwrap().0
+    }
+
+    #[test]
+    fn list_items_edit_the_body_without_changing_counters_or_labels() {
+        let source = concat!(
+            "\\begin{document}\r\n\\begin{enumerate}\r\n",
+            "\\item\\label{it:first} First \\textbf{line}\r\n  continues.\r\n",
+            "\\item Neighbour text.\r\n\\end{enumerate}\r\n\\end{document}"
+        );
+        let items: Vec<_> = inline_flows(source).into_iter().filter(|flow| flow.list_item).collect();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].text, "First line continues.");
+        assert_eq!(items[1].text, "Neighbour text.");
+        let (edited, range) = edit_inline_flow(source, &items[0], "First line extends.").unwrap();
+        assert_eq!(edited, source.replace("continues", "extends"));
+        assert_eq!(&edited[range], "First \\textbf{line}\r\n  extends.");
+        assert!(edit_inline_flow(source, &items[0], "First line\nSecond item").is_err());
+    }
+
+    #[test]
+    fn list_item_projection_skips_opaque_items_and_never_claims_nested_text() {
+        let source = concat!(
+            "\\begin{document}\n\\newcommand{\\stored}{\\begin{itemize}\\item Stored text.\\end{itemize}}\n\\begin{itemize}\n",
+            "\\item[Custom] Labelled text.\n",
+            "\\item Nested parent.\n\\begin{itemize}\n\\item Inner item.\n\\end{itemize}\n",
+            "\\item A math value $x$.\n",
+            "\\item Last supported item.\n\\end{itemize}\n\\end{document}"
+        );
+        let items: Vec<_> = inline_flows(source).into_iter().filter(|flow| flow.list_item).collect();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].text, "Last supported item.");
     }
 
     #[test]
