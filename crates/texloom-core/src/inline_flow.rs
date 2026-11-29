@@ -464,7 +464,8 @@ fn literal_inputs<'a>(source: &str, range: Range<usize>, sources: &'a crate::doc
                     cursor=end;
                 } else if matches!(name,"\\input"|"\\include") {
                     let Ok((path,end))=argument(body,after) else { continue };
-                    let path=&body[path];
+                    // TeX resolves a leading ./ from the project's working directory.
+                    let path=body[path].trim_start_matches("./");
                     cursor=end;
                     let line_start=body[..start].rfind('\n').map_or(0,|offset|offset+1);
                     let remainder=body[end..].split('\n').next().unwrap_or("").trim();
@@ -514,6 +515,28 @@ pub fn project_inline_flows<'a>(sources: &'a crate::document::Sources, main: &st
     }
     out.retain(|(file,_)|!reused.contains(file));
     out
+}
+
+#[test]
+fn project_flows_identify_literal_dot_prefixed_inputs_and_reused_aliases() {
+    let source = String::from("\\begin{document}\nBefore.\n\\input{./sections/chapter}\nAfter.\n\\end{document}\n");
+    let mut sources = crate::document::Sources::from([
+        ("main.tex".into(), source.clone()),
+        ("sections/chapter.tex".into(), "Input text.\n".into()),
+    ]);
+    let order = |sources: &crate::document::Sources| project_inline_flows(sources, "main.tex")
+        .into_iter().map(|(file, flow)| (file.to_owned(), flow.text)).collect::<Vec<_>>();
+    assert_eq!(order(&sources), vec![
+        ("main.tex".to_owned(), "Before.".to_owned()),
+        ("sections/chapter.tex".to_owned(), "Input text.".to_owned()),
+        ("main.tex".to_owned(), "After.".to_owned()),
+    ]);
+
+    sources.insert("main.tex".into(), source.replace("After.", "\\input{sections/chapter.tex}\nAfter."));
+    assert!(!order(&sources).iter().any(|(file, _)| file == "sections/chapter.tex"));
+
+    sources.insert("main.tex".into(), source.replace("./sections", "./../sections"));
+    assert!(!order(&sources).iter().any(|(file, _)| file == "sections/chapter.tex"));
 }
 
 #[test]
