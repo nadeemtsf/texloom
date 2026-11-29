@@ -991,8 +991,8 @@ function revealInlineRow(page,line){
   const scroller=surfaceElements.scroller, viewport=scroller.getBoundingClientRect();
   const top=page.shell.getBoundingClientRect().top+line.y*state.view.scale;
   const bottom=top+line.height*state.view.scale;
-  if(top<viewport.top)scroller.scrollTop+=top-viewport.top;
-  else if(bottom>viewport.bottom)scroller.scrollTop+=bottom-viewport.bottom;
+  if(top<viewport.top)scroller.scrollTop+=Math.floor(top-viewport.top);
+  else if(bottom>viewport.bottom)scroller.scrollTop+=Math.ceil(bottom-viewport.bottom);
 }
 
 function selectedInlineText(context){
@@ -1068,7 +1068,11 @@ function inlineKeydown(event,context){
   if(event.shiftKey||event.ctrlKey||event.metaKey||event.altKey)return;
   const key=event.key,vertical=key==='ArrowUp'||key==='ArrowDown';
   const transition=vertical||key==='Home'||key==='End'?context.surface.navigate(key):false;
-  if(transition===true){event.preventDefault();return}
+  if(transition===true){
+    event.preventDefault();
+    if(vertical)revealInlineRow(context.surface.page,context.surface.preferredRow.line);
+    return;
+  }
   if(vertical){
     if(!Number.isFinite(transition?.edgeX))return;
   }else{

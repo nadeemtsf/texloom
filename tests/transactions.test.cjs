@@ -1024,3 +1024,16 @@ test('ArrowDown follows the mapped column from the middle of a passage onto the 
  t.run('inlineKeydown')(stale,context);
  assert.equal(stale.prevented,undefined);
 });
+
+test('ArrowDown keeps the next row inside the PDF viewport within one edit surface',async()=>{
+ const t=await setup(),view=t.run('state.view'),viewport=t.elements.get('preview-scroll');
+ Object.assign(viewport,{scrollTop:20,getBoundingClientRect:()=>({top:0,bottom:400})});
+ const page={number:2,shell:{getBoundingClientRect:()=>({top:365})}};
+ view.scale=1;
+ const preferredRow={line:{y:30.5,height:12}};
+ const surface={page,preferredRow,navigate:()=>true};
+ const event={key:'ArrowDown',preventDefault(){this.prevented=true}};
+ t.run('inlineKeydown')(event,{surface});
+ assert.equal(event.prevented,true);
+ assert.equal(viewport.scrollTop,28);
+});
