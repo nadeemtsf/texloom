@@ -869,6 +869,42 @@ modified proof forced fresh inspection. These timings end at native
 approval. Physical input and display measurements are part of the
 evaluation plan.
 
+\paragraph{PDF typing and heading verification.}
+The Windows typing path maps displayed text to the source before the
+first click. A selection-offset cache in \code{775ef2d} reuses offsets
+while the DOM text stays current. Four alternating scripted Windows
+sessions covered 2,400 inputs on 1-, 20-, and 100-page projects. For the
+20-page draft, the median times in the two baseline sessions were 2.0
+and 2.3~ms. The candidate medians were 1.4 and 1.5~ms. The caret medians
+differed by at most 0.2~ms. These are software timings from a painted,
+prepared view.
+
+In \code{9b93ff3}, Ctrl-click uses inverse SyncTeX to reveal the source
+line. A Windows replay used identical rendered headings on two pages
+and confirmed that each jump reached its own included file and line.
+Ordinary pointer clicks still placed the typing caret.
+
+The caret mapping in \code{375e6fa} compares canonically equivalent text
+and retains the original source offsets. The independent inspector joins
+a supplementary Unicode character's two units when they share a text
+object, character origin and bounds. Windows replays under Xe\LaTeX{}
+and Lua\LaTeX{} sampled 97 click positions per engine around one
+supplementary symbol. Both replays checked caret placement, insertion,
+source bytes after Save, and exact Undo for the symbol and a decomposed
+accent.
+
+Heading edits in \code{2a44cb7} target the mandatory title argument.
+A private marker inside the title shifted glyph positions on the report.
+The revised marker surrounds the heading command and preserved every
+page raster, glyph, graphic and link in each 48-page proof pair. The
+native approval test passed in pdf\LaTeX{}, Xe\LaTeX{} and Lua\LaTeX{}.
+The packaged Windows replay edited numbered and unnumbered titles and
+kept the counter and neighboring text in place during typing. It also
+edited the page-two heading in a disposable copy of this report. Save
+changed the title in its included file, and Undo restored the exact
+source. All other LaTeX source files had identical bytes. Selections
+across physical pages and broader mixed-direction editing remain open.
+
 \paragraph{Preamble reuse with dependency checks.}
 A separate MiKTeX pdf\LaTeX{} experiment included the cost of checking
 and copying a format created with \texttt{mylatexformat}. Three measured
