@@ -869,6 +869,14 @@ modified proof forced fresh inspection. These timings end at native
 approval. Physical input and display measurements are part of the
 evaluation plan.
 
+\paragraph{Inline raster transport.}
+PR~153 replaces the bitmap transfer for inline proofs with SHA-256
+digests of visible raster rows. The host retains the page geometry, link,
+glyph and graphics checks. In four alternating pairs on one 48-page PDF,
+all compared evidence matched. The paired median saving was 0.494~s per
+scan, and each scan avoided transferring 289{,}055{,}232 raster bytes.
+The measured interval covers the worker and host receipt checks.
+
 \paragraph{PDF typing and heading verification.}
 The Windows typing path maps displayed text to the source before the
 first click. A selection-offset cache in \code{775ef2d} reuses offsets
