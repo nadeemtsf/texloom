@@ -6,7 +6,7 @@ use texloom_build::{
     inspection_worker::{CheckedInspection, Worker},
     scheduler::{Cancellation, Lease},
     snapshot::Fingerprint,
-    verification::{self, Inspection, Operation},
+    verification::{self, Inspection, Operation, Rect},
 };
 type Sources = BTreeMap<String, String>;
 
@@ -62,7 +62,7 @@ pub(super) struct Approval {
     build: Arc<Build>,
     baseline: Arc<Build>,
     private_builds: Vec<Arc<Build>>,
-    inline_probe: Option<Arc<Build>>,
+    inline_probe: Option<RetainedInlineProbe>,
     cancel: Cancellation,
 }
 impl Approval {
@@ -86,7 +86,7 @@ impl Approval {
         self.build.cancel.check()?;
         for build in std::iter::once(&self.baseline)
             .chain(&self.private_builds)
-            .chain(&self.inline_probe)
+            .chain(self.inline_probe.iter().map(|probe| &probe.build))
             .chain(std::iter::once(&self.build))
         {
             build.receipt.verify()?;
@@ -231,28 +231,40 @@ fn same_recipe(a: &Build, b: &Build) -> Result<()> {
     }
     Ok(())
 }
-fn verify_inline_origin(view: &Inspection, origin: &visual::InlineOrigin) -> Result<()> {
-    let matches_origin = |glyph: &verification::Glyph| {
-        glyph.page.checked_add(1) == Some(origin.page)
-            && (glyph.bounds.x - origin.x).abs() <= 4.0
-            && origin.y >= glyph.bounds.y - 4.0
-            && origin.y <= glyph.bounds.y + glyph.bounds.height + 4.0
-    };
-    let first = view.glyphs.iter().find(|glyph| glyph.target)
-        .filter(|glyph| matches_origin(glyph))
-        .ok_or("The edit did not match the clicked text in the compiled PDF")?;
-    let a = first.bounds;
-    // The tolerance accounts for differences in PDF.js and PDFium text bounds.
-    // A second painted occurrence overlapping the same anchor is ambiguous.
-    if view.glyphs.iter().filter(|glyph| !glyph.target && matches_origin(glyph)).any(|glyph| {
-        let b = glyph.bounds;
-        let overlap_x = (a.x + a.width).min(b.x + b.width) - a.x.max(b.x);
-        let overlap_y = (a.y + a.height).min(b.y + b.height) - a.y.max(b.y);
-        overlap_x > a.width.min(b.width) * 0.5 && overlap_y > a.height.min(b.height) * 0.5
-    }) {
-        return Err("More than one passage overlaps the clicked text in the compiled PDF".into());
+/// The checked first target glyph and the nearby glyphs that could make the
+/// same click ambiguous. Coordinates are on the absolute physical PDF page.
+struct InlineOriginEvidence {
+    page: usize,
+    first: Rect,
+    overlapping: Vec<Rect>,
+}
+
+impl InlineOriginEvidence {
+    fn from_window(view: &Inspection, window_start: usize) -> Option<Self> {
+        let first = view.glyphs.iter().find(|glyph| glyph.target)?;
+        let a = first.bounds;
+        let overlapping = view.glyphs.iter().filter(|glyph| !glyph.target && glyph.page == first.page)
+            .map(|glyph| glyph.bounds)
+            .filter(|b| {
+                let overlap_x = (a.x + a.width).min(b.x + b.width) - a.x.max(b.x);
+                let overlap_y = (a.y + a.height).min(b.y + b.height) - a.y.max(b.y);
+                overlap_x > a.width.min(b.width) * 0.5 && overlap_y > a.height.min(b.height) * 0.5
+            }).collect();
+        Some(Self { page: window_start.checked_add(first.page)?.checked_add(1)?, first: a, overlapping })
     }
-    Ok(())
+
+    fn verify(&self, origin: &visual::InlineOrigin) -> Result<()> {
+        // PDF.js and PDFium report slightly different text bounds.
+        let matches = |bounds: Rect| (bounds.x - origin.x).abs() <= 4.0
+            && origin.y >= bounds.y - 4.0 && origin.y <= bounds.y + bounds.height + 4.0;
+        if self.page != origin.page || !matches(self.first) {
+            return Err("The edit did not match the clicked text in the compiled PDF".into());
+        }
+        if self.overlapping.iter().copied().any(matches) {
+            return Err("More than one passage overlaps the clicked text in the compiled PDF".into());
+        }
+        Ok(())
+    }
 }
 
 
@@ -287,6 +299,27 @@ struct InlineEvidence {
     outside: BTreeMap<String,usize>,
     graphics: usize,
     targets: usize,
+    origin: Option<InlineOriginEvidence>,
+}
+impl InlineEvidence {
+    fn verify_origin(&self, origin: &visual::InlineOrigin) -> Result<()> {
+        self.origin.as_ref().ok_or("The edit did not match the clicked text in the compiled PDF")?.verify(origin)
+    }
+
+    fn can_retain(&self) -> bool {
+        // Preserve the reusable TeX artifact for large documents even when
+        // their inspection summary is too large to keep between edits.
+        self.origin.as_ref().is_some_and(|origin| origin.overlapping.len() <= 128)
+            && self.outside.len() <= 2048
+            && self.outside.keys().map(String::len).sum::<usize>() <= 16 * 1024
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct RetainedInlineProbe {
+    build: Arc<Build>,
+    marker: String,
+    evidence: Option<Arc<InlineEvidence>>,
 }
 
 // Compare the two independently marked occurrences. Counts retain repeated
@@ -471,10 +504,9 @@ impl Backend {
                 }
                 evidence.targets+=marked.target_instances;
                 if evidence.targets>1 {return Err("The selected source has more than one rendered occurrence".into())}
-                if let Some(origin)=origin.filter(|_|marked.target_instances==1) {
-                    let mut local=origin.clone();
-                    local.page=origin.page.checked_sub(start).ok_or("The inline edit mapped to a different page")?;
-                    verify_inline_origin(&marked.view,&local)?;
+                if marked.target_instances == 1 {
+                    evidence.origin = InlineOriginEvidence::from_window(&marked.view, start);
+                    if let Some(origin) = origin { evidence.verify_origin(origin)?; }
                 }
                 evidence.graphics+=marked.view.graphics.len();
                 for glyph in &mut marked.view.glyphs {
@@ -553,19 +585,26 @@ impl Backend {
             Policy::DirectText { marker, before_probe, after_probe, origin: Some(origin), .. } => {
                 let sources = before_probe.as_ref().ok_or("The inline edit is missing its source proof")?;
                 let retained = plan.baseline.inline_probe.get().filter(|probe| {
-                    probe.revision == plan.baseline.revision
-                        && same_recipe(&plan.baseline, probe).is_ok()
-                        && source_receipt(probe, sources, &request.main).is_ok()
-                        && probe.receipt.verify().is_ok()
+                    probe.marker == *marker
+                        && probe.build.revision == plan.baseline.revision
+                        && same_recipe(&plan.baseline, &probe.build).is_ok()
+                        && source_receipt(&probe.build, sources, &request.main).is_ok()
+                        && probe.build.receipt.verify().is_ok()
                 });
                 let probe = match retained {
-                    Some(probe) => Arc::clone(probe),
+                    Some(probe) => Arc::clone(&probe.build),
                     None => self.private_layout_build(request, sources.clone(), lease)?,
                 };
                 same_recipe(&plan.baseline, &probe)?;
-                let verify_before = || self.inline_evidence(
-                    &plan.baseline, Some((&probe, marker)), Some(origin), &lease.cancel,
-                );
+                let verify_before = || -> Result<Arc<InlineEvidence>> {
+                    if let Some(evidence) = retained.and_then(|probe| probe.evidence.as_ref()) {
+                        lease.cancel.check()?;
+                        plan.baseline.receipt.verify()?;
+                        evidence.verify_origin(origin)?;
+                        return Ok(Arc::clone(evidence));
+                    }
+                    self.inline_evidence(&plan.baseline, Some((&probe, marker)), Some(origin), &lease.cancel).map(Arc::new)
+                };
                 let (before, next) = if let Some(sources) = after_probe {
                     // Share the job's cancellation and keep the before PDFs
                     // pinned while the single compiler builds the after probe.
@@ -600,7 +639,11 @@ impl Backend {
                 if before.outside != after.outside || before.graphics != after.graphics {
                     return Err("Text or graphics outside the edited passage changed".into());
                 }
-                inline_probe = next;
+                inline_probe = next.map(|build| RetainedInlineProbe {
+                    build,
+                    marker: marker.clone(),
+                    evidence: after.can_retain().then(|| Arc::new(after)),
+                });
             }
             Policy::DirectText { marker, before_probe, after_probe, displacement, origin:None } => {
                 let baseline = if let Some(sources) = before_probe {

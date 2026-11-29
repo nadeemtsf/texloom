@@ -198,7 +198,7 @@ struct Build {
     cancel: texloom_build::scheduler::Cancellation,
     sequence: u64,
     bytes: u64,
-    inline_probe: std::sync::OnceLock<Arc<Build>>,
+    inline_probe: std::sync::OnceLock<layout_gate::RetainedInlineProbe>,
 }
 
 pub struct Backend {
