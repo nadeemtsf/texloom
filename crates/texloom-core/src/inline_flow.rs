@@ -1,6 +1,6 @@
 use crate::{
     argument, command, document_bounds, escape_text, objects::simple_definitions, skip_literal,
-    Result,
+    skip_space, Result,
 };
 use std::{collections::BTreeSet, ops::Range};
 
@@ -14,10 +14,17 @@ struct Piece {
     style: Option<usize>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InlineHeading {
+    Starred,
+    Unstarred { short_argument_at: Option<usize> },
+}
+
 #[derive(Debug)]
 pub struct InlineFlow {
     pub range: Range<usize>,
     pub text: String,
+    pub heading: Option<InlineHeading>,
     pieces: Vec<Piece>,
     hard_lines: bool,
 }
@@ -200,6 +207,57 @@ fn brace_delta(line: &str) -> isize {
     depth
 }
 
+fn heading_flow(
+    source: &str,
+    span: Range<usize>,
+    defs: &[(String, String)],
+) -> Option<InlineFlow> {
+    let source = &source[..span.end];
+    if source.as_bytes().get(span.start) != Some(&b'\\') {
+        return None;
+    }
+    let (name, mut cursor) = command(source, span.start);
+    if !matches!(name, "\\section" | "\\subsection" | "\\subsubsection") {
+        return None;
+    }
+    cursor = skip_space(source, cursor);
+    let starred = source.as_bytes().get(cursor) == Some(&b'*');
+    if starred {
+        cursor += 1;
+    }
+    let short = crate::adapters::optional(source, cursor).ok()?;
+    if starred && short.is_some() {
+        return None;
+    }
+    let has_short_argument = short.is_some();
+    let (range, after) = argument(source, short.map_or(cursor, |(_, after)| after)).ok()?;
+    let mut tail = skip_space(source, after);
+    while tail < source.len() {
+        if source.as_bytes()[tail] != b'\\' {
+            return None;
+        }
+        let (suffix, at) = command(source, tail);
+        if suffix != "\\label" {
+            return None;
+        }
+        tail = skip_space(source, argument(source, at).ok()?.1);
+    }
+    let mut pieces = Vec::new();
+    parse(source, range.clone(), defs, &mut pieces, 0)?;
+    let text: String = pieces.iter().map(|part| part.text.as_str()).collect();
+    if text.trim().is_empty() || text.contains(['\n', '\t']) {
+        return None;
+    }
+    let heading = if starred {
+        InlineHeading::Starred
+    } else {
+        InlineHeading::Unstarred {
+            short_argument_at: (!has_short_argument).then_some(range.start - 1),
+        }
+    };
+    Some(InlineFlow { range, text, heading: Some(heading), pieces, hard_lines: false })
+}
+
 fn append_scope(
     source: &str,
     range: Range<usize>,
@@ -238,6 +296,13 @@ fn append_scope(
                 == 1;
         let end = start + trimmed.len() + usize::from(escaped_space);
         let start = start + leading;
+        if !hard_lines {
+            if let Some(heading) = heading_flow(source, start..end, defs) {
+                flows.extend(run.take());
+                flows.push(heading);
+                continue;
+            }
+        }
         let mut pieces = Vec::new();
         if parse(source, start..end, defs, &mut pieces, 0).is_none() || pieces.is_empty() {
             flows.extend(run.take());
@@ -276,6 +341,7 @@ fn append_scope(
         run = Some(InlineFlow {
             range: start..end,
             text,
+            heading: None,
             pieces,
             hard_lines,
         });
@@ -419,7 +485,7 @@ pub fn inline_paragraphs(source: &str, flow: &InlineFlow) -> Vec<InlineFlow> {
         first=last+1;
         let text: String=pieces.iter().map(|piece|piece.text.as_str()).collect();
         (!text.trim().is_empty() && text.len()<=4096 && !text.contains('\n'))
-            .then(||InlineFlow{range,text,pieces:pieces.to_vec(),hard_lines:false})
+            .then(||InlineFlow{range,text,heading:None,pieces:pieces.to_vec(),hard_lines:false})
     }).collect()
 }
 
@@ -437,7 +503,7 @@ pub fn inline_paragraph_range(source: &str, flow: &InlineFlow, range: Range<usiz
     // A skipped or oversized paragraph must not disappear inside a selection.
     let joined = parts.iter().map(|part| part.text.as_str()).collect::<Vec<_>>().join("\n");
     (text == joined && text.len() <= 4096 && parts.len() <= 24)
-        .then_some(InlineFlow { range, text, pieces, hard_lines: false })
+        .then_some(InlineFlow { range, text, heading: None, pieces, hard_lines: false })
 }
 
 fn literal_inputs<'a>(source: &str, range: Range<usize>, sources: &'a crate::document::Sources) -> Vec<(usize,&'a str)> {
@@ -549,10 +615,11 @@ fn project_flows_preserve_source_order_and_refuse_reused_subtrees() {
     ]);
     let flows=project_inline_flows(&sources,"main.tex");
     assert_eq!(flows.iter().map(|(file,flow)|(*file,flow.text.as_str())).collect::<Vec<_>>(),vec![
-        ("main.tex","Before."),("sections/chapter.tex","First paragraph.\nSecond paragraph."),
+        ("main.tex","Before."),("sections/chapter.tex","Chapter"),
+        ("sections/chapter.tex","First paragraph.\nSecond paragraph."),
         ("sections/detail.tex","A separate source."),("main.tex","After."),
     ]);
-    let parts=inline_paragraphs(&sources["sections/chapter.tex"],&flows[1].1);
+    let parts=inline_paragraphs(&sources["sections/chapter.tex"],&flows[2].1);
     assert_eq!(&sources["sections/chapter.tex"][parts[1].range.clone()],"Second paragraph.");
     let main=sources.get_mut("main.tex").unwrap();
     *main=main.replace("After.","\\input{sections/chapter}\nAfter.");
@@ -804,6 +871,9 @@ pub fn edit_inline_flow(
     {
         return Err("Enter supported inline text".into());
     }
+    if flow.heading.is_some() && draft.contains(['\n', '\t']) {
+        return Err("A PDF heading edit must stay on one source text line".into());
+    }
     let edits = differences(&flow.text, draft);
     if ambiguous_protected_edit(source, flow, draft, &edits) {
         return Err("The edit matches more than one formatted passage. Select more text or edit the source.".into());
@@ -879,7 +949,7 @@ pub fn edit_inline_flow(
     for (range, replacement) in patches.into_iter().rev() {
         updated.replace_range(range, &replacement);
     }
-    if draft.is_empty() {
+    if draft.is_empty() && flow.heading.is_none() {
         updated.insert_str(flow.range.start, EMPTY_LINE);
     }
     let end = flow.range.end + updated.len() - source.len();
@@ -1016,6 +1086,54 @@ After
             .into_iter()
             .map(|flow| flow.text)
             .collect();
-        assert_eq!(texts, ["Before", "A bold term.", "After"]);
+        assert_eq!(texts, ["Before", "A bold term.", "A heading", "After"]);
+    }
+}
+
+#[cfg(test)]
+mod heading_flow_tests {
+    use super::*;
+
+    #[test]
+    fn headings_edit_only_their_mandatory_arguments() {
+        let source = "\\documentclass{article}\n\\begin{document}\n\
+                      \\section{First numbered title}\\label{sec:first}\n\
+                      A body paragraph.\n\n\
+                      \\subsection[Short]{Colored \\textit{long} title}\n\
+                      \\section*{An unnumbered title}\n\\end{document}\n";
+        let flows = inline_flows(source);
+        let headings: Vec<_> = flows.iter().filter(|flow| flow.heading.is_some()).collect();
+        assert_eq!(headings.len(), 3);
+        assert_eq!(&source[headings[0].range.clone()], "First numbered title");
+        assert_eq!(headings[0].heading, Some(InlineHeading::Unstarred {
+            short_argument_at: Some(headings[0].range.start - 1)
+        }));
+        assert_eq!(headings[1].heading, Some(InlineHeading::Unstarred { short_argument_at: None }));
+        assert_eq!(headings[2].heading, Some(InlineHeading::Starred));
+        let (edited, _) = edit_inline_flow(source, headings[1], "Colored longer title").unwrap();
+        assert_eq!(edited, source.replace("\\textit{long}", "\\textit{longer}"));
+        assert_eq!(
+            edit_inline_flow(source, headings[0], "").unwrap().0,
+            source.replace("{First numbered title}", "{}")
+        );
+        assert!(edit_inline_flow(source, headings[0], "Split\nheader").is_err());
+        assert!(edit_inline_flow(source, headings[0], "Insert\ttab").is_err());
+    }
+
+    #[test]
+    fn included_headings_keep_their_source_identity_and_opaque_titles_are_excluded() {
+        let main = "\\begin{document}\n\\input{./parts/chapter}\n\\end{document}\n";
+        let chapter = "\\subsection{Chapter detail}\n\
+                       \\section{Math $x$ remains outside this scope}\n\
+                       \\paragraph{Run-in title} body begins here.\n";
+        let sources = crate::document::Sources::from([
+            ("main.tex".into(), main.into()),
+            ("parts/chapter.tex".into(), chapter.into()),
+        ]);
+        let flows = project_inline_flows(&sources, "main.tex");
+        assert_eq!(flows.len(), 1);
+        assert_eq!(flows[0].0, "parts/chapter.tex");
+        assert_eq!(flows[0].1.text, "Chapter detail");
+        assert!(flows[0].1.heading.is_some());
     }
 }

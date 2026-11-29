@@ -37,7 +37,7 @@ struct Parsed {
     slots: Vec<Slot>,
 }
 
-fn optional(s: &str, at: usize) -> Result<Option<(Range<usize>, usize)>> {
+pub(super) fn optional(s: &str, at: usize) -> Result<Option<(Range<usize>, usize)>> {
     let start = skip_space(s, at);
     if s.as_bytes().get(start) != Some(&b'[') {
         return Ok(None);

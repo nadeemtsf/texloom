@@ -51,7 +51,7 @@ export function paintInlineDraft(canvas,page,entry,value,scale,preferredRow) {
   const left=Math.max(0,line.x-0.5), top=Math.max(0,line.y-0.5);
   const bottom=line.y+line.height+0.5, edge=Number(page.shell.dataset.pdfWidth);
   const width=right+0.5-left, height=bottom-top;
-  const overlaps=other=>other!==line&&other.x<right+0.5&&other.x+other.width>left&&
+  const overlaps=other=>other!==line&&other!==line.originalLine&&other.x<right+0.5&&other.x+other.width>left&&
     other.y<bottom&&other.y+other.height>top;
   if(!Number.isFinite(edge)||right+0.5>edge||page.lines.some(overlaps))return null;
 

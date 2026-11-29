@@ -157,7 +157,10 @@ export function acceptWorkspaceReply(name, args, value) {
             require(text(buffer));
             const source = editorText(buffer);
             const checkRange = (flow, previousEnd, limit) => {
-                record(flow, ['range', 'expected', 'text']);
+                record(flow);
+                const heading = Object.hasOwn(flow, 'numbered_heading');
+                record(flow, heading ? ['range', 'expected', 'text', 'numbered_heading'] : ['range', 'expected', 'text']);
+                require(!heading || typeof flow.numbered_heading === 'boolean');
                 require(Array.isArray(flow.range) && flow.range.length === 2 && text(flow.expected) && text(flow.text));
                 const [start, end] = flow.range;
                 require(integer(start, previousEnd) && integer(end, start + 1) && end <= limit &&

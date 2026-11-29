@@ -327,6 +327,9 @@ pub struct InlineRangeView {
     pub range: [usize; 2],
     pub expected: String,
     pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature="typegen", ts(optional))]
+    pub numbered_heading: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -351,6 +354,8 @@ fn inline_range(source:&str, editor:&EditorProjection, flow:texloom_core::inline
                 editor.editor_offset(flow.range.end).map_err(fail)?],
         expected: source[flow.range].to_owned(),
         text: flow.text,
+        numbered_heading: flow.heading.map(|heading|
+            matches!(heading, texloom_core::inline_flow::InlineHeading::Unstarred { .. })),
     })
 }
 
@@ -376,6 +381,24 @@ pub fn inline_flows(source: &str) -> Result<Vec<InlineRangeView>> {
     texloom_core::inline_flow::inline_flows(source).into_iter().map(|flow|inline_range(source,&editor,flow)).collect()
 }
 
+fn mark_inline_flow(
+    request: &ObjectEditRequest,
+    source: &str,
+    range: std::ops::Range<usize>,
+    heading: Option<texloom_core::inline_flow::InlineHeading>,
+) -> Result<BTreeMap<String, String>> {
+    use texloom_core::inline_flow::InlineHeading;
+    if let Some(InlineHeading::Unstarred { short_argument_at: Some(at) }) = heading {
+        // Keep the private marker out of bookmarks, contents and running headers.
+        let short = format!("[{{{}}}]", &source[range.clone()]);
+        let mut proof_source = source.to_owned();
+        proof_source.insert_str(at, &short);
+        let shifted = range.start + short.len()..range.end + short.len();
+        return mark_text_ranges(request, &proof_source, &[(shifted, &request.id)], true);
+    }
+    mark_text_ranges(request, source, &[(range, &request.id)], true)
+}
+
 pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectTextPlan> {
     relative(&request.main)?;
     relative(&request.file)?;
@@ -390,6 +413,7 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
         return Err("Change text and position in separate operations".into());
     }
     let mut displacement = None;
+    let mut heading = None;
     let (updated, range, before_probe) = match request.action.as_str() {
         "append_paragraph" if request.file == request.main && request.plain
             && request.selection.is_none() && request.expected.is_none()
@@ -418,7 +442,8 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
                     else {texloom_core::inline_flow::inline_paragraph_range(source,&flow,range.clone())}
                 }).ok_or("Select a current inline text flow with a unique project file")?;
             let (updated, new_range) = texloom_core::inline_flow::edit_inline_flow(source, &flow, draft)?;
-            let before = mark_text_ranges(request, source, &[(range, &request.id)], true)?;
+            heading = flow.heading;
+            let before = mark_inline_flow(request, source, range, heading)?;
             (updated, new_range, Some(before))
         }
         "replace_source" | "move_source" => {
@@ -477,7 +502,7 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
         if request.content.as_deref().is_some_and(|draft| draft.trim().is_empty()) {
             None
         } else {
-            Some(mark_text_ranges(request, &updated, &[(range, &request.id)], true)?)
+            Some(mark_inline_flow(request, &updated, range, heading)?)
         }
     } else {
         Some(mark_text_range(request, &updated, range)?)

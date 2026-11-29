@@ -1168,3 +1168,48 @@ fn structured_inline_caret_shipped_real_engine_workflow() {
         println!("{engine}: shipped signature macro, hard-break join, literal punctuation, blank lines, and deletion");
     }
 }
+
+#[test]
+#[ignore = "requires installed pdfLaTeX, XeLaTeX, LuaLaTeX and the pinned Windows verifier"]
+fn inline_heading_real_engine_workflow() {
+    let source = "\\documentclass{article}\n\\usepackage{hyperref}\n\\pagestyle{empty}\n\
+                  \\begin{document}\n\\section{Heading test title}\\label{sec:title}\n\
+                  See section \\ref{sec:title} for details.\n\\end{document}\n";
+    let expected = source.replace("Heading test title", "Heading test revision");
+    for engine in ["pdflatex", "xelatex", "lualatex"] {
+        let mut fixture = Fixture::new(source);
+        prepare_test_verifier(&mut fixture);
+        let path = fixture.root.join("project/main.tex").to_string_lossy().into_owned();
+        let project = fixture.backend.open_project_with_profile(Some(path.clone()), Some(ProjectProfile {
+            schema: 1, main: "main.tex".into(), engine: engine.into(),
+        })).unwrap();
+        let backend = &fixture.backend;
+        let id = &project.id;
+        let baseline = backend.compile_document(id, 0, None, None, 1).unwrap();
+        assert!(baseline.ok && baseline.verification_eligible,"{engine}: {}",baseline.log);
+        let artifact = backend.layout_build(&baseline.build_id).unwrap();
+        let inspected = backend.inspect_layout(&artifact, None, &Cancellation::default()).unwrap();
+        let initial = inspected.view.glyphs.iter().find(|glyph| glyph.text == "H").unwrap();
+        let title = visual::inline_flows(source).unwrap().into_iter().find(|flow| flow.numbered_heading == Some(true)).unwrap();
+        let request: ObjectEditRequest = serde_json::from_value(json!({
+            "sources":project.sources, "main":"main.tex", "file":"main.tex",
+            "action":"edit_plain_flow", "id":"numbered-title", "selection":title.range,
+            "expected":title.expected, "content":"Heading test revision", "plain":true,
+            "inline_origin":{"page":initial.page+1,"x":initial.bounds.x,
+                "y":initial.bounds.y+initial.bounds.height/2.0},
+        })).unwrap();
+        let plan = visual::plan_object_edit(request.clone()).unwrap();
+        assert_eq!(plan.sources, sources(&expected));
+        let prepared = backend.document_prepare_visual(
+            id, 0, plan.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
+        ).unwrap();
+        let after = backend.compile_document(id, 0, Some(&prepared.token), None, 2)
+            .unwrap_or_else(|error| panic!("{engine} heading proof: {error}"));
+        assert!(after.ok && after.verification_eligible, "{engine}: {}", after.log);
+        let accepted = backend.document_commit(id, &prepared.token, &after.build_id).unwrap();
+        assert_eq!(accepted.sources, sources(&expected));
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+        assert_eq!(backend.document_history(id, accepted.revision, false).unwrap().sources, sources(source));
+        println!("{engine}: heading offset, bookmark-safe proof, exact source and Undo passed");
+    }
+}
