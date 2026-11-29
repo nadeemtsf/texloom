@@ -1,6 +1,29 @@
 import {paintInlineDraft} from './inline-draft.js';
 import {caretOffset} from './inline-text.js';
 
+// Refresh already reads the browser's text. Check that this simple DOM
+// structure accounts for all of that text before caching any offsets.
+function simpleTextOffsets(element,value) {
+  const offsets=new WeakMap();
+  let offset=0;
+  const add=text=>{
+    if(text.nodeType!==Node.TEXT_NODE||!value.startsWith(text.data,offset))return false;
+    offsets.set(text,offset);
+    offset+=text.length;
+    return true;
+  };
+  for(const [index,block] of Array.from(element.childNodes).entries()){
+    if(block.nodeName!=='DIV'||(index&&value[offset++]!=='\n'))return null;
+    for(const child of block.childNodes){
+      if(child.nodeName==='BR'&&block.childNodes.length===1)continue;
+      if(child.nodeName==='SPAN'){
+        if(!Array.from(child.childNodes).every(add))return null;
+      }else if(!add(child))return null;
+    }
+  }
+  return offset===value.length?offsets:null;
+}
+
 // The browser owns the caret, IME, selection and keyboard editing. Keep each
 // logical break as an actual newline so Backspace can traverse styled spans.
 export class InlineSurface {
@@ -13,12 +36,17 @@ export class InlineSurface {
     this.draft.className='pdf-typing-line-draft';
     this.draft.setAttribute('aria-hidden','true');
     this.draft.hidden=true;
+    this.invalidateTextOffsets=()=>{this.textOffsets=null};
+    element.addEventListener('input',this.invalidateTextOffsets,true);
+    element.addEventListener('compositionstart',this.invalidateTextOffsets,true);
   }
   get value() { return this.element.innerText.replace(/\r\n?/gu,'\n'); }
   get selection() {
     const node=this.element,selection=node.ownerDocument.getSelection();
     if(!selection?.rangeCount||!node.contains(selection.focusNode)||!node.contains(selection.anchorNode))return null;
     const offset=(child,end)=>{
+      const start=this.textOffsets?.get(child);
+      if(start!==undefined)return start+end;
       // A prefix ending at the beginning of a block omits its leading newline
       // in innerText. Measure with a sentinel at the exact DOM position.
       const doc=node.ownerDocument,path=[];
@@ -91,15 +119,19 @@ export class InlineSurface {
     }
     literal(entry.text.length);
     if(!block.hasChildNodes())block.append(document.createElement('br'));
+    this.textOffsets=null;
     node.replaceChildren(fragment);
   }
   dispose() {
+    this.element.removeEventListener('input',this.invalidateTextOffsets,true);
+    this.element.removeEventListener('compositionstart',this.invalidateTextOffsets,true);
     this.draft.remove();
     this.markers.remove();
     this.element.classList.remove('pdf-typing-draft');
   }
   refresh() {
     const value=this.value, changed=value!==this.entry.text;
+    this.textOffsets=simpleTextOffsets(this.element,value);
     this.draftRows=changed?paintInlineDraft(this.draft,this.page,this.entry,value,this.scale,this.preferredRow):null;
     this.draft.hidden=!this.draftRows;
     this.element.classList.toggle('pdf-typing-draft',changed&&!this.draftRows);
