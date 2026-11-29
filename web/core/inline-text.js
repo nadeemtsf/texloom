@@ -3,6 +3,12 @@
 const space = character => character === ' ' || character === '\t';
 const whitespace = character => space(character) || character === '\n';
 const ligatures = {'ﬀ':'ff','ﬁ':'fi','ﬂ':'fl','ﬃ':'ffi','ﬄ':'ffl'};
+const quotes = {'’':"'", '‘':'`'};
+
+function initialKey(text) {
+  const first = (text ?? '').trimStart()[0];
+  return (ligatures[first] || quotes[first] || first)?.[0];
+}
 
 // Native ranges use the editor's normalized offsets. The expected bytes must
 // still match the original source, including a BOM and CRLF line endings.
@@ -31,7 +37,7 @@ export function inlineRows(lines, text, first = 0) {
         // PDF.js sometimes splits a word at a font change. The geometry
         // groups the runs with a synthetic space; it has no source offset.
         while (space(text[index])) index++;
-      } else if ((char==='’'&&text[index]==="'")||(char==='‘'&&text[index]==='\u0060')) {
+      } else if (quotes[char] && text[index] === quotes[char]) {
         index++;
       } else if (text.startsWith(literal,index)) {
         index += literal.length;
@@ -54,13 +60,13 @@ export function buildInlineIndex(view, groups, sources, measure=null) {
     ('inlineReason' in page?page.inlineReason:page.selectionReason)?[]:page.lines);
   const byInitial = new Map();
   for (const [index,line] of lines.entries()) {
-    const initial = (ligatures[line.text?.[0]] || line.text || '').trimStart()[0];
+    const initial = initialKey(line.text);
     if (!byInitial.has(initial)) byInitial.set(initial,[]);
     byInitial.get(initial).push(index);
   }
   const match=flow=>{
     const result = [];
-    for (const n of byInitial.get(flow.text.trimStart()[0]) || []) {
+    for (const n of byInitial.get(initialKey(flow.text)) || []) {
       const rows = inlineRows(lines,flow.text,n);
       if (rows && rows.every(row=>row.line.page===lines[n].page)) result.push({n,end:n+rows.length,rows});
     }
