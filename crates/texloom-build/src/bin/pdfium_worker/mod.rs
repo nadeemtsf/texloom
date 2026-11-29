@@ -1,7 +1,7 @@
 mod api;
 mod links;
 mod target;
-use api::{Pdfium, Result};
+use api::{Handle, Pdfium, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -84,6 +84,58 @@ fn rectangle(values: [f64; 4]) -> Result<()> {
         "Invalid PDF object bounds",
     )
 }
+fn character_box(api: &Pdfium, text: Handle, index: i32) -> Result<[f64; 4]> {
+    let [mut left, mut bottom, mut right, mut top] = [0.0; 4];
+    check(
+        unsafe { (api.FPDFText_GetCharBox)(text, index, &mut left, &mut right, &mut bottom, &mut top) }
+            != 0,
+        "Missing PDF character geometry",
+    )?;
+    let bounds = [left, bottom, right, top];
+    rectangle(bounds)?;
+    Ok(bounds)
+}
+
+fn character_origin(api: &Pdfium, text: Handle, index: i32) -> Result<[f64; 2]> {
+    let [mut x, mut y] = [0.0; 2];
+    check(
+        unsafe { (api.FPDFText_GetCharOrigin)(text, index, &mut x, &mut y) } != 0
+            && x.is_finite()
+            && y.is_finite(),
+        "Missing PDF character origin",
+    )?;
+    Ok([x, y])
+}
+
+fn supplementary_character(
+    api: &Pdfium,
+    text: Handle,
+    index: i32,
+    count: i32,
+    high: u32,
+) -> Result<char> {
+    let next = index + 1;
+    check(
+        (0xd800..=0xdbff).contains(&high) && next < count,
+        "Invalid Unicode character in PDF",
+    )?;
+    let low = unsafe { (api.FPDFText_GetUnicode)(text, next) };
+    check((0xdc00..=0xdfff).contains(&low), "Invalid Unicode character in PDF")?;
+
+    // The pinned PDFium exposes a supplementary glyph as two UTF-16 units.
+    // Require both units to identify the same painted glyph before joining them.
+    let object = unsafe { (api.FPDFText_GetTextObject)(text, index) };
+    check(
+        !object.is_null()
+            && object == unsafe { (api.FPDFText_GetTextObject)(text, next) }
+            && character_origin(api, text, index)? == character_origin(api, text, next)?
+            && character_box(api, text, index)? == character_box(api, text, next)?,
+        "PDF surrogate pair has inconsistent glyph geometry",
+    )?;
+    let scalar = 0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00);
+    char::from_u32(scalar).ok_or_else(|| "Invalid Unicode character in PDF".into())
+}
+
 fn inspect(request: &Request, prefix: &Path) -> Result<Value> {
     let bytes = read(&request.pdf, 40_000_000)?;
     check(
@@ -156,28 +208,24 @@ fn inspect(request: &Request, prefix: &Path) -> Result<Value> {
         let mut text_objects = Vec::new();
         let mut selected_objects = Vec::new();
         let chars = bounded(unsafe { (api.FPDFText_CountChars)(text.raw) }, 50_000)?;
-        for i in 0..chars {
+        let mut index = 0;
+        while index < chars {
+            let i = index;
+            index += 1;
             let code = unsafe { (api.FPDFText_GetUnicode)(text.raw, i) };
-            let value = char::from_u32(code).ok_or("Invalid Unicode character in PDF")?;
+            let value = match char::from_u32(code) {
+                Some(value) => value,
+                None => {
+                    let value = supplementary_character(&api, text.raw, i, chars, code)?;
+                    index += 1;
+                    value
+                }
+            };
             if value.is_whitespace() {
                 continue;
             }
             check(code != 0, "PDF text has no Unicode mapping")?;
-            let (mut left, mut right, mut bottom, mut top) = (0.0, 0.0, 0.0, 0.0);
-            check(
-                unsafe {
-                    (api.FPDFText_GetCharBox)(
-                        text.raw,
-                        i,
-                        &mut left,
-                        &mut right,
-                        &mut bottom,
-                        &mut top,
-                    )
-                } != 0,
-                "Missing PDF character geometry",
-            )?;
-            rectangle([left, bottom, right, top])?;
+            let [left, bottom, right, top] = character_box(&api, text.raw, i)?;
             check(records.len() < 50_000, "Document exceeds glyph budget")?;
             records.push(json!({"text":value.to_string(),"page":local_page,"x":left,"y":height-top,"width":right-left,"height":top-bottom}));
         }

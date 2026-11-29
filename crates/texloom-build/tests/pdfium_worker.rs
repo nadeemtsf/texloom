@@ -180,11 +180,18 @@ fn simple_pdf(stream: &str) -> Vec<u8> {
     simple_pdf_boxes(stream, "/MediaBox [0 0 300 200]", "")
 }
 fn simple_pdf_boxes(stream: &str, page_box: &str, parent_box: &str) -> Vec<u8> {
-    let objects=vec!["<< /Type /Catalog /Pages 2 0 R >>".into(),
+    simple_text_pdf(stream, page_box, parent_box, None)
+}
+fn simple_text_pdf(stream: &str, page_box: &str, parent_box: &str, cmap: Option<&str>) -> Vec<u8> {
+    let unicode = if cmap.is_some() { " /ToUnicode 6 0 R" } else { "" };
+    let mut objects=vec!["<< /Type /Catalog /Pages 2 0 R >>".into(),
         format!("<< /Type /Pages /Kids [3 0 R] /Count 1 {parent_box} >>"),
         format!("<< /Type /Page /Parent 2 0 R {page_box} /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>"),
-        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+        format!("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica{unicode} >>"),
         format!("<< /Length {} >>\nstream\n{stream}\nendstream",stream.len())];
+    if let Some(cmap) = cmap {
+        objects.push(format!("<< /Length {} >>\nstream\n{cmap}\nendstream", cmap.len()));
+    }
     let mut pdf = b"%PDF-1.4\n".to_vec();
     let mut offsets = vec![0];
     for (i, body) in objects.iter().enumerate() {
@@ -205,6 +212,59 @@ fn simple_pdf_boxes(stream: &str, page_box: &str, parent_box: &str) -> Vec<u8> {
     );
     pdf
 }
+#[test]
+#[ignore = "requires explicitly prepared pinned Windows PDFium"]
+fn supplementary_text_is_one_glyph_and_separate_surrogates_are_refused() {
+    let library = PathBuf::from(
+        std::env::var_os("TEXLOOM_PDFIUM_TEST_DLL").expect("Set the pinned DLL path"),
+    );
+    for (mapping, text, error) in [
+        ("1 beginbfchar\n<41> <D834DD1E>", "AB", None),
+        ("1 beginbfchar\n<41> <D834>", "A", Some("Invalid Unicode character")),
+        (
+            "2 beginbfchar\n<41> <D834>\n<42> <DD1E>",
+            "AB",
+            Some("inconsistent glyph geometry"),
+        ),
+    ] {
+        let cmap = format!(
+            "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n\
+             /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n\
+             /CMapName /TestUnicode def\n/CMapType 2 def\n\
+             1 begincodespacerange\n<00> <FF>\nendcodespacerange\n{mapping}\n\
+             endbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend"
+        );
+        let bytes = simple_text_pdf(
+            &format!("BT /F1 12 Tf 20 150 Td ({text}) Tj ET"),
+            "/MediaBox [0 0 300 200]",
+            "",
+            Some(&cmap),
+        );
+        let dir = Directory::new();
+        let pdf = dir.0.join("unicode.pdf");
+        fs::write(&pdf, &bytes).unwrap();
+        let mut value = request(&library);
+        value["pdf"] = json!(pdf);
+        value["pdf_sha256"] = json!(digest(&bytes));
+        let request_path = dir.request(value);
+        let output = run(&request_path);
+        if let Some(error) = error {
+            assert!(!output.success && output.text.contains(error), "{}", output.text);
+            assert!(!request_path.with_extension("inspection.json").exists());
+        } else {
+            assert!(output.success, "{}", output.text);
+            let evidence: Value = serde_json::from_slice(
+                &fs::read(request_path.with_extension("inspection.json")).unwrap(),
+            )
+            .unwrap();
+            let records = evidence["records"].as_array().unwrap();
+            assert_eq!(records.len(), 2);
+            assert_eq!(records[0]["text"], "\u{1d11e}");
+            assert_eq!(records[1]["text"], "B");
+        }
+    }
+}
+
 #[test]
 #[ignore = "requires explicitly prepared pinned Windows PDFium"]
 fn marker_identity_spans_text_objects_and_refuses_duplicates_nested_paint_and_overlap() {

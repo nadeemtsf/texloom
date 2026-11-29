@@ -5,6 +5,33 @@ const whitespace = character => space(character) || character === '\n';
 const ligatures = {'ﬀ':'ff','ﬁ':'fi','ﬂ':'fl','ﬃ':'ffi','ﬄ':'ffl'};
 const quotes = {'’':"'", '‘':'`'};
 
+const graphemeSegmenter=new Intl.Segmenter(undefined,{granularity:'grapheme'});
+
+export function graphemeBoundaries(text){
+  if(!/[^\x00-\x7f]|\r\n/u.test(text))return null;
+  const boundaries=new Set([text.length]);
+  for(const {index} of graphemeSegmenter.segment(text))boundaries.add(index);
+  return boundaries.size===text.length+1?null:boundaries;
+}
+
+// Compare canonical spelling at grapheme boundaries and carry the authored
+// UTF-16 positions through normalization in both directions.
+function canonicalProjection(raw){
+  const text=raw.normalize('NFC');
+  if(text===raw)return {text};
+  const toRaw=[0],fromRaw=[0];
+  let normalizedOffset=0;
+  for(const {segment,index} of graphemeSegmenter.segment(raw)){
+    const normalized=segment.normalize('NFC'),same=normalized===segment;
+    for(let n=0;n<normalized.length;n++)toRaw[normalizedOffset+n]=index+(same?n:0);
+    for(let n=0;n<segment.length;n++)fromRaw[index+n]=normalizedOffset+(same?n:0);
+    normalizedOffset+=normalized.length;
+  }
+  toRaw[normalizedOffset]=raw.length;
+  fromRaw[raw.length]=normalizedOffset;
+  return {text,toRaw,fromRaw};
+}
+
 function initialKey(text) {
   const first = (text ?? '').trimStart()[0];
   return (ligatures[first] || quotes[first] || first)?.[0];
@@ -23,16 +50,21 @@ function sourceReader(source) {
   return (start,end)=>source.slice(raw(start),raw(end));
 }
 
-export function inlineRows(lines, text, first = 0) {
+export function inlineRows(lines,text,first=0){
+  return matchRows(lines,lines.map(line=>canonicalProjection(line.text||'')),canonicalProjection(text),first);
+}
+
+function matchRows(lines,rendered,source,first){
+  const {text,toRaw}=source;
   let index = 0;
   const rows = [];
   for (let n = first; n < lines.length; n++) {
-    const line = lines[n];
-    if (!line.text) return null;
+    const line = lines[n], {text:visible,fromRaw}=rendered[n];
+    if (!visible) return null;
     while (whitespace(text[index])) index++;
     const start = index, offsets = [start];
-    for (let col = 0; col < line.text.length; col++) {
-      const char = line.text[col], literal = ligatures[char] || char;
+    for (let col = 0; col < visible.length; col++) {
+      const char = visible[col], literal = ligatures[char] || char;
       if (space(char)) {
         // PDF.js sometimes splits a word at a font change. The geometry
         // groups the runs with a synthetic space; it has no source offset.
@@ -41,11 +73,13 @@ export function inlineRows(lines, text, first = 0) {
         index++;
       } else if (text.startsWith(literal,index)) {
         index += literal.length;
-      } else if (!(char === '-' && col === line.text.length-1 && n+1 < lines.length
+      } else if (!(char === '-' && col === visible.length-1 && n+1 < lines.length
         && /\p{L}/u.test(text[index] || ' '))) return null;
       offsets.push(index);
     }
-    rows.push({line,start,end:index,offsets});
+    const columns=fromRaw?fromRaw.map(offset=>offsets[offset]):offsets;
+    rows.push({line,start:toRaw?.[start]??start,end:toRaw?.[index]??index,
+      offsets:toRaw?columns.map(offset=>toRaw[offset]):columns});
     let next = index;
     while (whitespace(text[next])) next++;
     if (next === text.length) return rows;
@@ -58,16 +92,17 @@ export function buildInlineIndex(view, groups, sources, measure=null) {
   const byLine = new Map(), bySource = new Map(), entries=[];
   const lines = (view.pages || []).flatMap(page=>
     ('inlineReason' in page?page.inlineReason:page.selectionReason)?[]:page.lines);
+  const rendered=lines.map(line=>canonicalProjection(line.text||''));
   const byInitial = new Map();
-  for (const [index,line] of lines.entries()) {
-    const initial = initialKey(line.text);
+  for (const [index,projection] of rendered.entries()) {
+    const initial = initialKey(projection.text);
     if (!byInitial.has(initial)) byInitial.set(initial,[]);
     byInitial.get(initial).push(index);
   }
   const match=flow=>{
-    const result = [];
-    for (const n of byInitial.get(initialKey(flow.text)) || []) {
-      const rows = inlineRows(lines,flow.text,n);
+    const source=canonicalProjection(flow.text),result=[];
+    for (const n of byInitial.get(initialKey(source.text)) || []) {
+      const rows = matchRows(lines,rendered,source,n);
       if (rows && rows.every(row=>row.line.page===lines[n].page)) result.push({n,end:n+rows.length,rows});
     }
     return result;
@@ -149,10 +184,16 @@ export function measuredCaretStops(line,measure) {
   return stops;
 }
 
-export function caretOffset(stops,x) {
+export function caretOffset(stops,x,allowed=null) {
   if(!Number.isFinite(x)||!stops.length)return null;
-  const right=stops.findIndex(stop=>stop>x);
-  if(right<0)return stops.length-1;
-  if(right===0)return 0;
-  return x-stops[right-1]<=stops[right]-x?right-1:right;
+  let right=stops.findIndex(stop=>stop>x);
+  if(right<0)right=stops.length;
+  let left=right-1;
+  if(allowed){
+    while(left>=0&&!allowed(left))left--;
+    while(right<stops.length&&!allowed(right))right++;
+  }
+  if(left<0)return right<stops.length?right:null;
+  if(right===stops.length)return left;
+  return x-stops[left]<=stops[right]-x?left:right;
 }

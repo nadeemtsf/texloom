@@ -79,7 +79,7 @@ export function paintInlineDraft(canvas,page,entry,value,scale,preferredRow) {
     }
   }
   return entry.rows.map(item=>{
-    if(item===row)return {...item,end:item.end+delta,offsets,stops};
+    if(item===row)return {...item,end:item.end+delta,offsets,stops,caretColumns:null};
     if(item.start<row.end)return item;
     return {...item,start:item.start+delta,end:item.end+delta,offsets:item.offsets.map(offset=>offset+delta)};
   });
