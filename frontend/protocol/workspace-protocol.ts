@@ -116,8 +116,10 @@ export function acceptWorkspaceReply<C extends keyof WorkspaceRequests>(name: C,
       const checkRange=(flow: unknown, previousEnd: number, limit: number)=>{
         record(flow);
         const heading=Object.hasOwn(flow, 'numbered_heading');
-        record(flow, heading ? ['range', 'expected', 'text', 'numbered_heading'] : ['range', 'expected', 'text']);
+        const item=Object.hasOwn(flow, 'list_item');
+        record(flow, ['range', 'expected', 'text', ...(heading ? ['numbered_heading'] : []), ...(item ? ['list_item'] : [])]);
         require(!heading || typeof flow.numbered_heading === 'boolean');
+        require(!item || (!heading && flow.list_item === true));
         require(Array.isArray(flow.range) && flow.range.length === 2 && text(flow.expected) && text(flow.text));
         const [start, end] = flow.range;
         require(integer(start,previousEnd) && integer(end,start+1) && end<=limit &&

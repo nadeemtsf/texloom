@@ -160,7 +160,7 @@ export type InlineFlowView = { file: string, primary: InlineRangeView, paragraph
 
 export type InlineProjectRequest = { main: string, sources: { [key in string]?: string }, };
 
-export type InlineRangeView = { range: [number, number], expected: string, text: string, numbered_heading?: boolean, };
+export type InlineRangeView = { range: [number, number], expected: string, text: string, numbered_heading?: boolean, list_item?: boolean, };
 
 export type EmptyRequest = Record<string, never>;
 

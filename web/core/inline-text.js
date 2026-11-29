@@ -89,15 +89,44 @@ function matchRows(lines,rendered,source,first,title=null){
   return null;
 }
 
-function numberedTitle(line){
+const listLabel=/^(?:\d+\.|[•·∙‧▪◦–−∗])$/u;
+const joinedListLabel=/^(\s*(?:\d+\.|[•·∙‧▪◦–−∗])\s+)(\S[\s\S]*)$/u;
+
+function withoutLeadingLabel(line,measure){
   const counter=line.runs?.[0];
-  if(!counter||line.runs.length<2||!(/^\d+(?:\.\d+)*\.?$/u.test(counter.text.trim())))return null;
-  const runs=line.runs.slice(1);
-  // Reuse the title's rendered runs. The separate counter stays outside the edit surface.
+  if(typeof counter?.text!=='string')return null;
+  const label=counter.text.trim();
+  const heading=/^\d+(?:\.\d+)*\.?$/u.test(label);
+  let list=listLabel.test(label);
+  let runs=line.runs.slice(1);
+  let joined=false;
+  if((heading||list)&&runs.length){
+    if(runs[0].x<=counter.x+counter.width)return null;
+  }else{
+    // PDF.js can combine a list label and the item text into one font run.
+    const match=joinedListLabel.exec(counter.text);
+    if(!match)return null;
+    const x=measuredCaretStops({runs:[counter]},measure)[match[1].length];
+    const width=counter.x+counter.width-x;
+    if(!(width>0))return null;
+    runs.unshift({...counter,text:match[2],x,width});
+    list=true;
+    joined=true;
+  }
   const x=runs[0].x;
-  if(x<=counter.x+counter.width)return null;
   const right=Math.max(...runs.map(run=>run.x+run.width));
-  return {...line,x,width:right-x,text:runs.map(run=>run.text).join(' '),runs,originalLine:line};
+  return {heading,list,joined,line:{...line,x,width:right-x,text:runs.map(run=>run.text).join(' '),runs,originalLine:line}};
+}
+
+function alignWrappedListLabel(rows){
+  const [first,second]=rows;
+  if(!second)return;
+  const line=first.line,x=second.line.x,run=line.runs[0],right=run.x+run.width;
+  // For a merged PDF run the first body position is estimated. An aligned
+  // continuation supplies the measured text column of the same item.
+  if(x<=line.originalLine.x||x>=right||Math.abs(x-line.x)>line.height||
+      rows.slice(2).some(row=>Math.abs(row.line.x-x)>0.5))return;
+  first.line={...line,x,width:line.x+line.width-x,runs:[{...run,x,width:right-x},...line.runs.slice(1)]};
 }
 
 export function buildInlineIndex(view, groups, sources, measure=null) {
@@ -105,16 +134,16 @@ export function buildInlineIndex(view, groups, sources, measure=null) {
   const lines = (view.pages || []).flatMap(page=>
     ('inlineReason' in page?page.inlineReason:page.selectionReason)?[]:page.lines);
   const rendered=lines.map(line=>canonicalProjection(line.text||''));
-  const byInitial = new Map(),titlesByInitial=new Map();
+  const byInitial = new Map(),labelledByInitial=new Map();
   for (const [index,projection] of rendered.entries()) {
     const initial = initialKey(projection.text);
     if (!byInitial.has(initial)) byInitial.set(initial,[]);
     byInitial.get(initial).push(index);
-    const line=numberedTitle(lines[index]);
-    if(line){
-      const title=canonicalProjection(line.text),key=initialKey(title.text);
-      if(!titlesByInitial.has(key))titlesByInitial.set(key,[]);
-      titlesByInitial.get(key).push({n:index,line,rendered:title});
+    const labelled=withoutLeadingLabel(lines[index],measure);
+    if(labelled){
+      const body=canonicalProjection(labelled.line.text),key=initialKey(body.text);
+      if(!labelledByInitial.has(key))labelledByInitial.set(key,[]);
+      labelledByInitial.get(key).push({n:index,...labelled,rendered:body});
     }
   }
   const match=flow=>{
@@ -122,11 +151,15 @@ export function buildInlineIndex(view, groups, sources, measure=null) {
     const initial=initialKey(source.text);
     const add=(n,title=null)=>{
       const rows=matchRows(lines,rendered,source,n,title);
-      if(rows&&rows.every(row=>row.line.page===lines[n].page))result.push({n,end:n+rows.length,rows});
+      if(!rows||rows.some(row=>row.line.page!==lines[n].page))return;
+      if(flow.list_item&&title?.joined)alignWrappedListLabel(rows);
+      result.push({n,end:n+rows.length,rows});
     };
-    for(const n of byInitial.get(initial)||[])add(n);
-    if(flow.numbered_heading===true){
-      for(const title of titlesByInitial.get(initial)||[])add(title.n,title);
+    if(!flow.list_item)for(const n of byInitial.get(initial)||[])add(n);
+    if(flow.numbered_heading===true||flow.list_item===true){
+      for(const labelled of labelledByInitial.get(initial)||[]){
+        if((flow.numbered_heading&&labelled.heading)||(flow.list_item&&labelled.list))add(labelled.n,labelled);
+      }
       result.sort((a,b)=>a.n-b.n);
     }
     return result;
@@ -156,7 +189,8 @@ export function buildInlineIndex(view, groups, sources, measure=null) {
     if (!earliest[i] || earliest[i]!==latest[i]) continue;
     const {rows}=earliest[i];
     const entry={file,kind:'source',start:flow.range[0],end:flow.range[1],content:flow.expected,
-      expected_source:sources[file],text:flow.text,rows,page:rows[0].line.page};
+      expected_source:sources[file],text:flow.text,rows,page:rows[0].line.page,
+      ...(flow.list_item ? {listItem:true} : {})};
     // A page break can split a source flow, but adjacent paragraphs on either
     // page still share an editable passage when both mappings are unique.
     const previous=entries.at(-1);

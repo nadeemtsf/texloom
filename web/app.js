@@ -976,9 +976,10 @@ function openInlineEdit(line,page,x){
   if(!mapped)return toast(index?.error||'This text is read-only in the PDF. Ctrl+click to find its source line.');
   const {entry,row}=mapped;
   if(!Number.isFinite(x))return;
-  if(row.line.originalLine){
-    const counter=row.line.originalLine.runs[0];
-    if(x<=counter.x+counter.width)return toast('Ctrl+click to find the heading source.');
+  if(row.line.originalLine&&x<row.line.x){
+    return toast(entry.listItem
+      ? 'Ctrl+click to find the list item in the source.'
+      : 'Ctrl+click to find the heading source.');
   }
   let context=[...inlineSessions].find(c=>c.entry===entry);
   if(!context){
@@ -1018,6 +1019,10 @@ function openInlineEdit(line,page,x){
 
 function inlineKeydown(event,context){
   if(event.isComposing||context.composing)return;
+  if(event.key==='Enter'&&context.entry.listItem&&!event.ctrlKey&&!event.metaKey&&!event.altKey){
+    event.preventDefault();
+    return toast('Use the source editor to add or split list items.');
+  }
   if(event.key==='Tab'&&!event.ctrlKey&&!event.metaKey&&!event.altKey){
     event.preventDefault();
     if(!event.shiftKey)context.surface.insert('\t');
