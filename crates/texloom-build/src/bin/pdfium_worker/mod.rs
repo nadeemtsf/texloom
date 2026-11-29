@@ -27,6 +27,8 @@ struct Request {
     target_translation: Option<[f64;2]>,
     #[serde(default)]
     page_window: Option<[i32; 2]>,
+    #[serde(default)]
+    raster_digests_only: bool,
 }
 fn read(path: &Path, max: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -320,9 +322,15 @@ fn inspect(request: &Request, prefix: &Path) -> Result<Value> {
         check(!buffer.is_null(), "PDFium returned no raster buffer")?;
         // PDFium owns this exact stride*height allocation until bitmap drops.
         let pixels = unsafe { std::slice::from_raw_parts(buffer.cast::<u8>(), length) };
-        let path = prefix.with_extension(format!("p{local_page}.raster"));
-        write_temporary_raster(&path, pixels)?;
-        rasters.push(json!({"path":path,"width":w,"height":h,"stride":stride,"channels":3,"scale":2,"sha256":digest(pixels)}));
+        let (path, sha256) = if request.raster_digests_only {
+            let sha256 = texloom_build::inspection_worker::visible_raster_sha256(pixels, stride, w * 3)?;
+            (None, sha256)
+        } else {
+            let path = prefix.with_extension(format!("p{local_page}.raster"));
+            write_temporary_raster(&path, pixels)?;
+            (Some(path), digest(pixels))
+        };
+        rasters.push(json!({"path":path,"width":w,"height":h,"stride":stride,"channels":3,"scale":2,"sha256":sha256}));
     }
     if request.target_marker.is_some() {
         check(
@@ -373,6 +381,10 @@ pub fn run() -> Result<()> {
         )?;
     }
     if let Some([dx,dy])=request.target_translation {check(request.target_marker.is_some()&&dx.is_finite()&&dy.is_finite()&&dx.abs()<=2000.0&&dy.abs()<=2000.0,"Invalid target raster prediction")?;}
+    check(
+        !request.raster_digests_only || (request.page_window.is_some() && request.target_translation.is_none()),
+        "Raster digests require an untranslated page window",
+    )?;
     let prefix = path.with_extension("inspection.json");
     // All output names derive from the request file in its private directory.
     check(
