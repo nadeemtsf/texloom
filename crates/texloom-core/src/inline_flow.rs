@@ -15,9 +15,9 @@ struct Piece {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InlineHeading {
-    Starred,
-    Unstarred { short_argument_at: Option<usize> },
+pub struct InlineHeading {
+    command_start: usize,
+    pub numbered: bool,
 }
 
 #[derive(Debug)]
@@ -229,7 +229,6 @@ fn heading_flow(
     if starred && short.is_some() {
         return None;
     }
-    let has_short_argument = short.is_some();
     let (range, after) = argument(source, short.map_or(cursor, |(_, after)| after)).ok()?;
     let mut tail = skip_space(source, after);
     while tail < source.len() {
@@ -248,14 +247,27 @@ fn heading_flow(
     if text.trim().is_empty() || text.contains(['\n', '\t']) {
         return None;
     }
-    let heading = if starred {
-        InlineHeading::Starred
-    } else {
-        InlineHeading::Unstarred {
-            short_argument_at: (!has_short_argument).then_some(range.start - 1),
-        }
-    };
+    let heading = InlineHeading { command_start: span.start, numbered: !starred };
     Some(InlineFlow { range, text, heading: Some(heading), pieces, hard_lines: false })
+}
+
+/// Mark the heading command in a private proof without changing the title tokens.
+pub fn mark_heading_probe(
+    source: &str,
+    heading: InlineHeading,
+    title_end: usize,
+    id: &str,
+) -> Result<String> {
+    if !crate::objects::valid_id(id)
+        || source.as_bytes().get(title_end) != Some(&b'}')
+        || source.get(heading.command_start..title_end).is_none()
+    {
+        return Err("Invalid heading proof range or marker".into());
+    }
+    let mut marked = source.to_owned();
+    marked.insert_str(title_end + 1, "\\TexloomLiteral{EMC}");
+    marked.insert_str(heading.command_start, &format!("\\TexloomLiteral{{/Texloom_{id} BMC}}"));
+    Ok(marked)
 }
 
 fn append_scope(
@@ -1105,11 +1117,18 @@ mod heading_flow_tests {
         let headings: Vec<_> = flows.iter().filter(|flow| flow.heading.is_some()).collect();
         assert_eq!(headings.len(), 3);
         assert_eq!(&source[headings[0].range.clone()], "First numbered title");
-        assert_eq!(headings[0].heading, Some(InlineHeading::Unstarred {
-            short_argument_at: Some(headings[0].range.start - 1)
+        assert_eq!(headings[0].heading, Some(InlineHeading {
+            command_start: source.find("\\section{First").unwrap(),
+            numbered: true,
         }));
-        assert_eq!(headings[1].heading, Some(InlineHeading::Unstarred { short_argument_at: None }));
-        assert_eq!(headings[2].heading, Some(InlineHeading::Starred));
+        assert!(headings[1].heading.unwrap().numbered);
+        assert!(!headings[2].heading.unwrap().numbered);
+        let probe = mark_heading_probe(source, headings[0].heading.unwrap(), headings[0].range.end, "title").unwrap();
+        assert_eq!(probe, source.replace(
+            "\\section{First numbered title}",
+            "\\TexloomLiteral{/Texloom_title BMC}\\section{First numbered title}\\TexloomLiteral{EMC}",
+        ));
+        assert!(mark_heading_probe(source, headings[0].heading.unwrap(), headings[0].range.end, "bad id").is_err());
         let (edited, _) = edit_inline_flow(source, headings[1], "Colored longer title").unwrap();
         assert_eq!(edited, source.replace("\\textit{long}", "\\textit{longer}"));
         assert_eq!(

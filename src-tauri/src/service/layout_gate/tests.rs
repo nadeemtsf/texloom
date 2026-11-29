@@ -1172,10 +1172,13 @@ fn structured_inline_caret_shipped_real_engine_workflow() {
 #[test]
 #[ignore = "requires installed pdfLaTeX, XeLaTeX, LuaLaTeX and the pinned Windows verifier"]
 fn inline_heading_real_engine_workflow() {
-    let source = "\\documentclass{article}\n\\usepackage{hyperref}\n\\pagestyle{empty}\n\
-                  \\begin{document}\n\\section{Heading test title}\\label{sec:title}\n\
+    let source = "\\documentclass[10pt,a4paper]{article}\n\\usepackage[T1]{fontenc}\n\
+                  \\usepackage{lmodern,microtype,hyperref}\n\\setlength{\\parindent}{0pt}\n\\pagestyle{empty}\n\
+                  \\begin{document}\n\\section{A section}\nA paragraph precedes the heading.\n\
+                  \\subsection{Supported operations and explicit boundaries}\\label{sec:title}\n\
                   See section \\ref{sec:title} for details.\n\\end{document}\n";
-    let expected = source.replace("Heading test title", "Heading test revision");
+    let draft = "Supported operations and explicit scope";
+    let expected = source.replace("Supported operations and explicit boundaries", draft);
     for engine in ["pdflatex", "xelatex", "lualatex"] {
         let mut fixture = Fixture::new(source);
         prepare_test_verifier(&mut fixture);
@@ -1189,12 +1192,17 @@ fn inline_heading_real_engine_workflow() {
         assert!(baseline.ok && baseline.verification_eligible,"{engine}: {}",baseline.log);
         let artifact = backend.layout_build(&baseline.build_id).unwrap();
         let inspected = backend.inspect_layout(&artifact, None, &Cancellation::default()).unwrap();
-        let initial = inspected.view.glyphs.iter().find(|glyph| glyph.text == "H").unwrap();
-        let title = visual::inline_flows(source).unwrap().into_iter().find(|flow| flow.numbered_heading == Some(true)).unwrap();
+        let first_title = inspected.view.glyphs.iter().find(|glyph| glyph.text == "S").unwrap();
+        let initial = inspected.view.glyphs.iter().find(|glyph|
+            glyph.text == "1" && glyph.page == first_title.page && glyph.bounds.x < first_title.bounds.x
+                && (glyph.bounds.y - first_title.bounds.y).abs() < 2.0
+        ).unwrap();
+        let title = visual::inline_flows(source).unwrap().into_iter()
+            .find(|flow| flow.numbered_heading == Some(true) && flow.text.starts_with("Supported")).unwrap();
         let request: ObjectEditRequest = serde_json::from_value(json!({
             "sources":project.sources, "main":"main.tex", "file":"main.tex",
             "action":"edit_plain_flow", "id":"numbered-title", "selection":title.range,
-            "expected":title.expected, "content":"Heading test revision", "plain":true,
+            "expected":title.expected, "content":draft, "plain":true,
             "inline_origin":{"page":initial.page+1,"x":initial.bounds.x,
                 "y":initial.bounds.y+initial.bounds.height/2.0},
         })).unwrap();

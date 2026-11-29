@@ -1071,7 +1071,8 @@ async function flushInlineEdit(context){
   if(!fresh()||state.sources[entry.file]!==entry.expected_source){
     context.error='The source changed. Your draft is still on the page.';updateControls();return false;
   }
-  const policy={kind:'inline-text',file:entry.file,page:entry.page,line:entry.rows[0].line,start:entry.start,text};
+  const line=entry.rows[0].line;
+  const policy={kind:'inline-text',file:entry.file,page:entry.page,line:line.originalLine||line,start:entry.start,text};
   context.inFlight=true;
   inlineTransaction=(async()=>{
     if(!await textOperation(entry,{content:text,plain:true,inlinePolicy:policy})){
