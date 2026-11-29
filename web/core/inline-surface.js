@@ -40,7 +40,8 @@ export class InlineSurface {
     const anchor=selection.isCollapsed?head:offset(selection.anchorNode,selection.anchorOffset);
     return head>=0&&anchor>=0?{anchor,head}:null;
   }
-  select(offset,row) {
+  select(offset,row,verticalX=null) {
+    this.verticalX=verticalX;
     const node=this.element,selection=node.ownerDocument.getSelection();
     this.preferredRow=row;
     node.focus({preventScroll:true});
@@ -125,9 +126,13 @@ export class InlineSurface {
       this.select(key==='Home'?row.start:row.end,row);
     }else{
       const target=rows[rows.indexOf(row)+(key==='ArrowUp'?-1:1)];
-      if(!target)return false;
       const col=row.offsets.findIndex(offset=>offset>=selection.head);
-      this.select(this.offsetAt(target,col<0?row.stops.at(-1):row.stops[col]),target);
+      const x=this.verticalX??(col<0?row.stops.at(-1):row.stops[col]);
+      if(!Number.isFinite(x))return false;
+      if(!target)return {edgeX:x};
+      const offset=this.offsetAt(target,x);
+      if(offset===null)return false;
+      this.select(offset,target,x);
     }
     this.drawSelection();
     return true;
@@ -168,7 +173,10 @@ export class InlineSurface {
   insert(text) {
     // Chromium dispatches a real input event and keeps this operation in the
     // browser's typing history (and replaces any active selection).
-    document.execCommand('insertText',false,text);
+    return this.element.ownerDocument.execCommand('insertText',false,text);
+  }
+  deleteSelection() {
+    return this.element.ownerDocument.execCommand('delete');
   }
   position(page,entry,scale,scroller) {
     const node=this.element,rows=entry.rows,lines=rows.map(r=>r.line);

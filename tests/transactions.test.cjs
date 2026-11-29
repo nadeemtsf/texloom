@@ -812,3 +812,215 @@ test('compiler profile and history stay with the project while another project i
  await t.run('state.client.flush()');
  assert.equal(t.run('state.client.snapshot.engine'),'xelatex');
 });
+
+async function pdfDraftFixture(){
+ const t=await probeSetup();
+ const original=t.native.sources['main.tex'];
+ const line={text:original,page:1,x:20,y:32,width:150,height:12,baseline:42,runs:[{size:12}]};
+ const shell={getBoundingClientRect:()=>({left:0,top:0,width:550,height:700})};
+ const page={number:1,shell,lines:[line]};
+ t.run('state.view').pages=[page];
+ const {buildInlineIndex}=await import('../web/core/inline-text.js');
+ t.control.flows=source=>[{range:[0,source.length],text:source,expected:source}];
+ t.run('state.view').inlineIndex=buildInlineIndex(t.run('state.view'),[inlineGroup(t.control.flows(original)[0])],{'main.tex':original});
+ const input=t.run("$('inline-text')");
+ input.hidden=true;
+ t.run('openInlineEdit')(line,page,50);
+ t.run("document.activeElement=$('inline-text');publishPrepared=(prepared,result)=>{state.pdf=prepared.pdf;state.result=result;state.view=prepared;state.compiled=state.revision}");
+ let candidateText,builds=0;
+ t.control.plan=async request=>{
+   candidateText=request.content;
+   return {sources:{...request.sources,'main.tex':candidateText},file:'main.tex'};
+ };
+ t.control.compile=async()=>{
+   builds++;
+   return {ok:true,build_id:'draft-'+builds};
+ };
+ t.control.prepare=async result=>({result,pdf:{destroy:async()=>{}},scale:1,pageCount:1,
+   pages:[{number:1,shell,lines:[{...line,text:candidateText}]}]});
+ t.run(`self.timers=[];
+   setTimeout=(fn,delay)=>{const timer={fn,delay,canceled:false};self.timers.push(timer);return timer};
+   clearTimeout=timer=>{if(timer)timer.canceled=true};`);
+ const edit=text=>{input.value=text;input.oninput({})};
+ return {t,input,edit,builds:()=>builds,original};
+}
+
+async function clipboardPDFDraft(){
+ const f=await pdfDraftFixture();
+ const surface=f.t.run('inlineEditContext.surface');
+ Object.defineProperty(surface,'selection',{get(){
+   const [anchor,head]=f.input.range;
+   return {anchor,head};
+ }});
+ surface.deleteSelection=()=>{
+   const {anchor,head}=surface.selection;
+   const start=Math.min(anchor,head),end=Math.max(anchor,head);
+   f.input.range=[start,start];
+   f.edit(f.input.value.slice(0,start)+f.input.value.slice(end));
+   return true;
+ };
+ f.t.run('self.clipboard={};navigator={clipboard:self.clipboard}');
+ const clipboard=f.t.run('self.clipboard');
+ const select=(anchor,head)=>{f.input.range=[anchor,head]};
+ const event=(data={})=>({isTrusted:true,preventDefault(){this.prevented=true},...data});
+ return {...f,surface,clipboard,select,event};
+}
+
+test('PDF clipboard Copy emits logical plain text from a backward selection',async()=>{
+ const f=await clipboardPDFDraft();
+ f.select(15,8);
+ const copied=[];
+ const event=f.event({clipboardData:{setData:(type,text)=>copied.push({type,text})}});
+ f.input.oncopy(event);
+ assert.equal(event.prevented,true);
+ assert.deepEqual(copied,[{type:'text/plain',text:' source'}]);
+ assert.equal(f.input.value,f.original);
+ assert.equal(f.t.native.history.length,0);
+});
+
+test('PDF clipboard Cut keeps the source if clipboard access fails',async()=>{
+ const f=await clipboardPDFDraft();
+ f.select(8,15);
+ f.clipboard.writeText=async()=>{throw Error('permission denied')};
+ const event=f.event();
+ await f.input.oncut(event);
+ assert.equal(event.prevented,true);
+ assert.match(f.t.elements.get('toast').textContent,/Clipboard write failed/);
+ assert.equal(f.input.value,f.original);
+ assert.equal(f.builds(),0);
+ assert.equal(f.t.native.history.length,0);
+});
+
+test('PDF clipboard Cut rechecks selection after the clipboard acknowledges the write',async()=>{
+ const f=await clipboardPDFDraft();
+ f.select(8,15);
+ let complete;
+ f.clipboard.writeText=text=>{assert.equal(text,' source');return new Promise(resolve=>{complete=resolve})};
+ const cutting=f.input.oncut(f.event());
+ assert.equal(f.input.value,f.original);
+ f.select(0,8);
+ complete();
+ await cutting;
+ assert.equal(f.input.value,f.original);
+ assert.match(f.t.elements.get('toast').textContent,/selection changed/i);
+ assert.equal(f.t.native.history.length,0);
+});
+
+test('PDF clipboard Cut keeps draft text when its native revision advances during copying',async()=>{
+ const f=await clipboardPDFDraft();
+ f.select(8,15);
+ let finish;
+ f.clipboard.writeText=()=>new Promise(resolve=>{finish=resolve});
+ const cutting=f.input.oncut(f.event());
+ f.t.run('state.revision++');
+ finish();
+ await cutting;
+ assert.equal(f.input.value,f.original);
+ assert.equal(f.t.native.history.length,0);
+ assert.equal(f.builds(),0);
+});
+
+test('PDF clipboard Cut uses one verified source commit and Undo after a successful write',async()=>{
+ const f=await clipboardPDFDraft();
+ f.select(8,15);
+ f.clipboard.writeText=async text=>assert.equal(text,' source');
+ await f.input.oncut(f.event());
+ assert.equal(f.input.value,'Original');
+ assert.equal(f.t.native.sources['main.tex'],f.original);
+ assert.equal(await f.t.run('flushInlineEdit(inlineEditContext)'),true);
+ assert.equal(f.t.native.sources['main.tex'],'Original');
+ assert.equal(f.t.native.history.length,1);
+ await f.t.run('undo()');
+ assert.equal(f.t.native.sources['main.tex'],f.original);
+});
+
+test('PDF clipboard Cut reports copy-only completion if source verification refuses deletion',async()=>{
+ const f=await clipboardPDFDraft();
+ f.select(8,15);
+ f.clipboard.writeText=async()=>{};
+ f.t.control.plan=async()=>{throw Error('Cannot verify the source operation')};
+ await f.input.oncut(f.event());
+ assert.equal(await f.t.run('flushInlineEdit(inlineEditContext)'),false);
+ assert.equal(f.t.native.sources['main.tex'],f.original);
+ assert.equal(f.t.native.history.length,0);
+ assert.match(f.t.elements.get('selection-hint').textContent,/Text copied\. The cut could not be verified/);
+});
+
+test('PDF clipboard Paste reads plain text, normalizes line endings, and uses the source planner',async()=>{
+ const f=await clipboardPDFDraft();
+ f.select(8,15);
+ let pasted;
+ f.t.control.plan=async request=>{
+   pasted=request;
+   throw Error('Test stops before the real planner escapes its input');
+ };
+ const literal='<b>\\input{chapter}</b> &\r\nשלום';
+ const event=f.event({clipboardData:{getData(type){assert.equal(type,'text/plain');return literal}}});
+ f.input.onpaste(event);
+ assert.equal(event.prevented,true);
+ assert.equal(f.input.value,'Original'+literal.replace('\r\n','\n'));
+ assert.equal(await f.t.run('flushInlineEdit(inlineEditContext)'),false);
+ assert.equal(pasted.plain,true);
+ assert.equal(pasted.content,f.input.value);
+ assert.equal(f.t.native.sources['main.tex'],f.original);
+});
+
+test('PDF clipboard Paste preserves selection text when there is no plain-text payload',async()=>{
+ const f=await clipboardPDFDraft();
+ f.select(8,15);
+ const event=f.event({clipboardData:{getData(type){assert.equal(type,'text/plain');return ''}}});
+ f.input.onpaste(event);
+ assert.equal(event.prevented,true);
+ assert.equal(f.input.value,f.original);
+ assert.equal(f.builds(),0);
+ assert.equal(f.t.native.history.length,0);
+});
+
+
+test('PDF clipboard Cut waits for an existing clipboard write before another cut',async()=>{
+ const f=await clipboardPDFDraft();
+ f.select(8,15);
+ let finish,writes=0;
+ f.clipboard.writeText=()=>new Promise(resolve=>{writes++;finish=resolve});
+ const cutting=f.input.oncut(f.event());
+ await f.input.oncut(f.event());
+ assert.equal(writes,1);
+ assert.equal(f.input.value,f.original);
+ assert.match(f.t.elements.get('toast').textContent,/clipboard write is still running/);
+ finish();
+ await cutting;
+ assert.equal(f.input.value,'Original');
+});
+
+test('ArrowDown follows the mapped column from the middle of a passage onto the next loaded page',async()=>{
+ const t=await setup(),view=t.run('state.view'),viewport=t.elements.get('preview-scroll');
+ Object.assign(viewport,{scrollTop:10,getBoundingClientRect:()=>({top:0,bottom:400})});
+ const first={page:1,rows:[{line:{x:22,y:120,width:155,height:12}}]};
+ const row={line:{x:24,y:30,width:110,height:10}};
+ const second={page:2,rows:[row]};
+ view.pages=[{number:2,shell:{getBoundingClientRect:()=>({top:430})}}];
+ view.inlineIndex={entries:[first,second]};
+ view.scale=1;
+ const context={entry:first,composing:false,surface:{value:'First sentence',selection:{anchor:4,head:4},navigate:()=>({edgeX:55})}};
+ t.run('self.destination=null;openInlineEdit=(line,page,x,verticalX)=>{self.destination={line,page,x,verticalX};return true}');
+ const event={key:'ArrowDown',preventDefault(){this.prevented=true}};
+ t.run('inlineKeydown')(event,context);
+ assert.equal(event.prevented,true);
+ const destination=t.run('self.destination');
+ assert.equal(destination.line,row.line);
+ assert.equal(destination.page,view.pages[0]);
+ assert.equal(destination.x,55);
+ assert.equal(destination.verticalX,55);
+ assert.equal(viewport.scrollTop,80);
+
+ view.pages=[];
+ const withoutPage={key:'ArrowDown',preventDefault(){this.prevented=true}};
+ t.run('inlineKeydown')(withoutPage,context);
+ assert.equal(withoutPage.prevented,undefined);
+ assert.equal(viewport.scrollTop,80);
+
+ view.inlineIndex=null;
+ const stale={key:'ArrowDown',preventDefault(){this.prevented=true}};
+ t.run('inlineKeydown')(stale,context);
+ assert.equal(stale.prevented,undefined);
+});

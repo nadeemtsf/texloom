@@ -80,6 +80,7 @@ const state={
 };
 let inlineEditContext=null,inlineTransaction=null;
 const inlineSessions=new Set();
+let inlineCutPending=false;
 // Dedicated keys follow native history even when setValue clears Monaco's stack.
 const undoContext=editor.createContextKey('texloomCanUndo',false);
 const redoContext=editor.createContextKey('texloomCanRedo',false);
@@ -932,13 +933,14 @@ function closeInlineEdit(context){
   clearTimeout(context.timer);
   const node=context.surface.element;
   node.onblur=node.onfocus=node.oninput=node.onkeydown=node.oncompositionstart=node.oncompositionend=null;
+  node.oncopy=node.oncut=node.onpaste=null;
   context.surface.dispose();
   if(node.id==='inline-text'){node.hidden=true;node.replaceChildren()}else node.remove();
   if(inlineEditContext===context)inlineEditContext=[...inlineSessions].at(-1)||null;
   editorReadOnly();updateControls();
 }
 
-function openInlineEdit(line,page,x){
+function openInlineEdit(line,page,x,verticalX=null){
   if(!(fresh()||inlineTransaction&&state.revision===state.compiled)||state.mode!=='inline')return;
   const index=state.view.inlineIndex,mapped=index?.byLine.get(line);
   if(!mapped)return toast(index?.error||'This text has no unique editable source in the current PDF.');
@@ -955,6 +957,7 @@ function openInlineEdit(line,page,x){
     surface.initialize(entry,state.view.scale);
     surface.position(page,entry,state.view.scale,surfaceElements.scroller);
     node.oninput=event=>{
+      surface.verticalX=null;
       surface.refresh();
       if(!event.isComposing&&!context.composing)queueInlineEdit(context);
     };
@@ -971,16 +974,82 @@ function openInlineEdit(line,page,x){
       },0);
     };
     node.onkeydown=event=>inlineKeydown(event,context);
+    node.oncopy=event=>copyInlineText(event,context);
+    node.oncut=event=>cutInlineText(event,context);
+    node.onpaste=event=>pasteInlineText(event,context);
   }
   inlineEditContext=context;
   const offset=context.surface.offsetAt(row,x);
   if(offset===null)return;
-  context.surface.select(Math.min(offset,context.surface.value.length),row);
+  context.surface.select(Math.min(offset,context.surface.value.length),row,verticalX);
   context.surface.drawSelection();
   editorReadOnly();updateControls();
+  return true;
+}
+
+function revealInlineRow(page,line){
+  const scroller=surfaceElements.scroller, viewport=scroller.getBoundingClientRect();
+  const top=page.shell.getBoundingClientRect().top+line.y*state.view.scale;
+  const bottom=top+line.height*state.view.scale;
+  if(top<viewport.top)scroller.scrollTop+=top-viewport.top;
+  else if(bottom>viewport.bottom)scroller.scrollTop+=bottom-viewport.bottom;
+}
+
+function selectedInlineText(context){
+  const selection=context.surface.selection;
+  if(!selection||selection.anchor===selection.head)return null;
+  const value=context.surface.value;
+  const start=Math.min(selection.anchor,selection.head),end=Math.max(selection.anchor,selection.head);
+  if(start<0||end>value.length)return null;
+  return {...selection,value,text:value.slice(start,end)};
+}
+
+function copyInlineText(event,context){
+  const selected=selectedInlineText(context);
+  if(!selected||!event.clipboardData)return;
+  event.clipboardData.setData('text/plain',selected.text);
+  event.preventDefault();
+}
+
+async function cutInlineText(event,context){
+  event.preventDefault();
+  if(!event.isTrusted||context.composing)return;
+  const selected=selectedInlineText(context);
+  if(!selected)return;
+  if(inlineCutPending){toast('A clipboard write is still running. Try Cut again.');return}
+  const {entry,surface}=context,identity=sessionIdentity(state);
+  inlineCutPending=true;
+  try{
+    await navigator.clipboard.writeText(selected.text);
+  }catch{
+    toast('Clipboard write failed. Use Copy and Delete separately.');
+    return;
+  }finally{inlineCutPending=false}
+  const current=surface.selection;
+  if(!inlineSessions.has(context)||context.composing||context.entry!==entry||sessionIdentity(state)!==identity||
+    document.activeElement!==surface.element||surface.value!==selected.value||
+    current?.anchor!==selected.anchor||current?.head!==selected.head){
+    toast('Text copied. The selection changed before it could be cut.');
+    return;
+  }
+  if(!surface.deleteSelection()||surface.value===selected.value){
+    toast('Text copied. The draft text could not be cut.');
+    return;
+  }
+  context.cutDraft=surface.value;
+}
+
+function pasteInlineText(event,context){
+  event.preventDefault();
+  if(!event.isTrusted||context.composing)return;
+  const text=event.clipboardData?.getData('text/plain');
+  if(text&&context.surface.insert(text.replace(/\r\n?/gu,'\n'))===false)
+    toast('Texloom could not paste into this PDF passage.');
 }
 
 function inlineKeydown(event,context){
+  const verticalKey=event.key==='ArrowUp'||event.key==='ArrowDown';
+  if(!verticalKey||event.shiftKey||event.altKey||event.ctrlKey||event.metaKey)context.surface.verticalX=null;
   if(event.isComposing||context.composing)return;
   if(event.key==='Tab'&&!event.ctrlKey&&!event.metaKey&&!event.altKey){
     event.preventDefault();
@@ -996,22 +1065,32 @@ function inlineKeydown(event,context){
   if(event.key==='Escape'&&!context.inFlight){
     event.preventDefault();closeInlineEdit(context);return;
   }
-  const plainNavigation=!event.shiftKey&&!event.ctrlKey&&!event.metaKey&&!event.altKey;
-  if(plainNavigation&&['Home','End','ArrowUp','ArrowDown'].includes(event.key)&&context.surface.navigate(event.key)){
-    event.preventDefault();return;
-  }
-  // Native arrows and deletion handle all rows in the same logical passage.
-  // At its edge arrow navigation can enter the next structural passage.
-  const backwards=event.key==='ArrowLeft'||event.key==='ArrowUp',forwards=event.key==='ArrowRight'||event.key==='ArrowDown';
-  if((backwards||forwards)&&plainNavigation){
+  if(event.shiftKey||event.ctrlKey||event.metaKey||event.altKey)return;
+  const key=event.key,vertical=key==='ArrowUp'||key==='ArrowDown';
+  const transition=vertical||key==='Home'||key==='End'?context.surface.navigate(key):false;
+  if(transition===true){event.preventDefault();return}
+  if(vertical){
+    if(!Number.isFinite(transition?.edgeX))return;
+  }else{
+    if(key!=='ArrowLeft'&&key!=='ArrowRight')return;
     const selection=context.surface.selection;
-    if(!selection||selection.anchor!==selection.head||selection.head!==(backwards?0:context.surface.value.length))return;
-    const entries=state.view.inlineIndex.entries,i=entries.indexOf(context.entry);
-    const neighbor=entries[i+(backwards?-1:1)];
-    if(!neighbor)return;
-    const row=backwards?neighbor.rows.at(-1):neighbor.rows[0];
+    if(!selection||selection.anchor!==selection.head||selection.head!==(key==='ArrowLeft'?0:context.surface.value.length))return;
+  }
+  // Follow mapped passages in visible document order. A vertical arrow keeps
+  // its position on the page even when it leaves the current editable passage.
+  const backwards=key==='ArrowLeft'||key==='ArrowUp';
+  const entries=state.view?.inlineIndex?.entries;
+  const i=entries?.indexOf(context.entry)??-1;
+  if(i===-1)return;
+  const neighbor=entries[i+(backwards?-1:1)];
+  if(!neighbor||(vertical&&Math.abs(neighbor.page-context.entry.page)>1))return;
+  const page=state.view.pages.find(p=>p.number===neighbor.page);
+  if(!page)return;
+  const row=backwards?neighbor.rows.at(-1):neighbor.rows[0];
+  const x=vertical?transition.edgeX:row.line.x+(backwards?row.line.width:0);
+  if(openInlineEdit(row.line,page,x,vertical?x:null)){
     event.preventDefault();
-    openInlineEdit(row.line,state.view.pages.find(p=>p.number===neighbor.page),row.line.x+(backwards?row.line.width:0));
+    if(vertical)revealInlineRow(page,row.line);
   }
 }
 
@@ -1035,12 +1114,16 @@ async function flushInlineEdit(context){
   if(!fresh()||state.sources[entry.file]!==entry.expected_source){
     context.error='The source changed. Your draft is still on the page.';updateControls();return false;
   }
+  const cut=context.cutDraft===text;
   const policy={kind:'inline-text',file:entry.file,page:entry.page,line:entry.rows[0].line,start:entry.start,text};
   context.inFlight=true;
   inlineTransaction=(async()=>{
     if(!await textOperation(entry,{content:text,plain:true,inlinePolicy:policy})){
-      context.error='Texloom could not verify this edit. Your draft is still on the page.';return false;
+      context.error=cut?'Text copied. The cut could not be verified. Your draft is still on the page.':
+        'Texloom could not verify this edit. Your draft is still on the page.';
+      return false;
     }
+    if(context.cutDraft===text)context.cutDraft=null;
     const source=state.sources[entry.file],delta=editorText(source).length-editorText(entry.expected_source).length;
     for(const other of inlineSessions){
       const old=other.entry;
