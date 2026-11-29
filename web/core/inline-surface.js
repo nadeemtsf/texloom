@@ -1,5 +1,5 @@
 import {paintInlineDraft} from './inline-draft.js';
-import {caretOffset} from './inline-text.js';
+import {caretOffset,graphemeBoundaries} from './inline-text.js';
 
 // Refresh already reads the browser's text. Check that this simple DOM
 // structure accounts for all of that text before caching any offsets.
@@ -131,6 +131,10 @@ export class InlineSurface {
   }
   refresh() {
     const value=this.value, changed=value!==this.entry.text;
+    if(this.boundaryText!==value){
+      this.boundaryText=value;
+      this.caretBoundaries=graphemeBoundaries(value);
+    }
     this.textOffsets=simpleTextOffsets(this.element,value);
     this.draftRows=changed?paintInlineDraft(this.draft,this.page,this.entry,value,this.scale,this.preferredRow):null;
     this.draft.hidden=!this.draftRows;
@@ -139,7 +143,10 @@ export class InlineSurface {
   }
   offsetAt(row,x) {
     const mapped=this.draftRows?.find(item=>item.line===row.line)||row;
-    const column=caretOffset(mapped.stops,x);
+    if(mapped.caretColumns===undefined)mapped.caretColumns=graphemeBoundaries(mapped.line.text);
+    const boundaries=this.caretBoundaries,columns=mapped.caretColumns;
+    const allowed=boundaries||columns?index=>(!columns||columns.has(index))&&(!boundaries||boundaries.has(mapped.offsets[index])):null;
+    const column=caretOffset(mapped.stops,x,allowed);
     return column===null?null:mapped.offsets[column];
   }
   clearSelection() { this.markers.replaceChildren(); }
@@ -154,12 +161,19 @@ export class InlineSurface {
     if(!selection||selection.anchor!==selection.head)return false;
     const rows=this.draftRows||this.entry.rows,row=this.rowAt(selection.head,rows);
     if(key==='Home'||key==='End'){
-      this.select(key==='Home'?row.start:row.end,row);
+      const home=key==='Home';
+      let offset=home?row.start:row.end;
+      if(this.caretBoundaries&&!this.caretBoundaries.has(offset))
+        offset=this.offsetAt(row,home?row.stops[0]:row.stops.at(-1));
+      if(offset===null)return false;
+      this.select(offset,row);
     }else{
       const target=rows[rows.indexOf(row)+(key==='ArrowUp'?-1:1)];
       if(!target)return false;
       const col=row.offsets.findIndex(offset=>offset>=selection.head);
-      this.select(this.offsetAt(target,col<0?row.stops.at(-1):row.stops[col]),target);
+      const offset=this.offsetAt(target,col<0?row.stops.at(-1):row.stops[col]);
+      if(offset===null)return false;
+      this.select(offset,target);
     }
     this.drawSelection();
     return true;
