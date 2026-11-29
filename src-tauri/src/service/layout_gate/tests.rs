@@ -596,13 +596,16 @@ fn inline_origin_rejects_overlapping_unrelated_occurrences() {
     other.target = false;
     other.bounds.y += 15.0;
     let mut view = Inspection { pages: vec![], glyphs: vec![first, other], graphics: vec![], rasters: vec![] };
-    let origin = visual::InlineOrigin { page: 1, x: 11.5, y: 24.0 };
-    assert!(verify_inline_origin(&view, &origin).is_ok());
+    let origin = visual::InlineOrigin { page: 5, x: 11.5, y: 24.0 };
+    let evidence = InlineOriginEvidence::from_window(&view, 4).unwrap();
+    assert!(evidence.verify(&origin).is_ok());
     let wrong_line = visual::InlineOrigin { y: 39.0, ..origin.clone() };
-    assert!(verify_inline_origin(&view, &wrong_line).is_err());
+    assert!(evidence.verify(&wrong_line).is_err());
+    let wrong_page = visual::InlineOrigin { page: 6, ..origin.clone() };
+    assert!(evidence.verify(&wrong_page).is_err());
     view.glyphs[1].bounds.y = 21.0;
     view.glyphs[1].bounds.x = 12.5;
-    assert!(verify_inline_origin(&view, &origin).unwrap_err().contains("overlaps"));
+    assert!(InlineOriginEvidence::from_window(&view, 4).unwrap().verify(&origin).unwrap_err().contains("overlaps"));
 }
 
 
@@ -650,7 +653,7 @@ fn inline_caret_real_engine_workflow() {
         let bounds = starts[0].bounds;
         request.inline_origin = Some(visual::InlineOrigin { page: 1, x: bounds.x, y: bounds.y + bounds.height / 2.0 });
         let wrong_row = visual::InlineOrigin { page: 1, x: bounds.x, y: starts[1].bounds.y };
-        assert!(verify_inline_origin(&inspected.view, &wrong_row).is_err());
+        assert!(InlineOriginEvidence::from_window(&inspected.view, 0).unwrap().verify(&wrong_row).is_err());
         request.id = "inline-caret-edit".into();
         let joined = format!("{line}\t{line}");
         request.content = Some(joined);
@@ -1099,13 +1102,13 @@ fn structured_inline_caret_shipped_real_engine_workflow() {
             };
             let baseline = match previous_build.take() {
                 Some(build_id) => build_id,
-                None => backend.compile_document(id, revision, None, None, revision * 2 + 1).unwrap().build_id,
+                None => backend.compile_document(id, revision, None, None, revision * 3 + 1).unwrap().build_id,
             };
             let artifact = backend.layout_build(&baseline).unwrap();
             let damaged_probe = revision == 1 && engine == "lualatex";
             if damaged_probe {
                 let retained = artifact.inline_probe.get().unwrap();
-                fs::write(retained.directory.join(".out/preview.pdf"), b"changed probe").unwrap();
+                fs::write(retained.build.directory.join(".out/preview.pdf"), b"changed probe").unwrap();
             }
             let inspection = backend.inspect_layout(&artifact, None, &Cancellation::default())
                 .unwrap_or_else(|error| panic!("{engine} revision {revision} baseline inspection: {error}"));
@@ -1122,10 +1125,26 @@ fn structured_inline_caret_shipped_real_engine_workflow() {
                 assert!(planned.sources["main.tex"].contains(r"heading.\ \& \textbackslash{}"));
                 expected = planned.sources["main.tex"].clone();
             }
+            if revision == 1 && engine == "pdflatex" {
+                assert!(artifact.inline_probe.get().and_then(|probe| probe.evidence.as_ref()).is_some());
+                let mut mismatched = request.clone();
+                mismatched.inline_origin.as_mut().unwrap().y += 100.0;
+                let rejected = backend.document_prepare_visual(
+                    id, revision, planned.sources.clone(), &baseline,
+                    Some(VisualOperation::Text { request: mismatched }),
+                ).unwrap();
+                let error = backend.compile_document(id, revision, Some(&rejected.token), None, revision * 3 + 2)
+                    .err().expect("Retained inspection cannot approve a different click");
+                assert!(error.contains("did not match the clicked text"), "{error}");
+                let unchanged = backend.document_snapshot(id).unwrap();
+                assert_eq!(unchanged.revision, revision);
+                assert_eq!(unchanged.sources, current.sources);
+                backend.document_discard(id, &rejected.token).unwrap();
+            }
             let prepared = backend.document_prepare_visual(
                 id, revision, planned.sources, &baseline, Some(VisualOperation::Text { request }),
             ).unwrap();
-            let candidate = backend.compile_document(id, revision, Some(&prepared.token), None, revision * 2 + 2)
+            let candidate = backend.compile_document(id, revision, Some(&prepared.token), None, revision * 3 + 3)
                 .unwrap_or_else(|error| panic!("{engine} revision {revision} {error}"));
             let probe_count = backend.builds.lock().unwrap().values()
                 .filter(|build| build.sequence == candidate.job_id && build.purpose == "verification")
