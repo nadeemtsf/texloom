@@ -939,6 +939,19 @@ The Windows replay made a previously unavailable passage on page~32 of
 the 48-page report editable. Save preserved the spacing commands and
 the other report files. Undo restored the edited source bytes.
 
+\paragraph{Word selection and TeX punctuation.}
+PR~162 adds double-click word selection within supported PDF text.
+In the packaged Windows replay, double-clicking selected \emph{café}
+without compiling or changing source or history. A separate edit in
+an included file preserved the TeX shorthand for en and em dashes and
+curly double quotes through Save and Undo. The replay also replaced a
+rendered em dash as a single character and verified the corresponding
+source change. On page~23 of the report used for the replay, the
+unsupported prefix remained read-only while the plain-text continuation
+on the same line was editable. Save changed only the intended word in
+the included file and kept the en dash shorthand. Undo and Save
+restored all 16 source and bibliography files byte for byte.
+
 \paragraph{Preamble reuse with dependency checks.}
 A separate MiKTeX pdf\LaTeX{} experiment included the cost of checking
 and copying a format created with \texttt{mylatexformat}. Three measured
