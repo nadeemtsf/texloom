@@ -6,6 +6,9 @@
 //! a bare comparison result is not itself document-commit authorization.
 use std::{borrow::Cow, collections::BTreeMap};
 
+mod underline_reference;
+pub use underline_reference::compare_inline_underline_reference;
+
 pub type Result<T> = std::result::Result<T, &'static str>;
 const EPSILON: f64 = 0.000001;
 const NEIGHBOR_TOLERANCE: f64 = 0.02;
@@ -403,6 +406,29 @@ pub fn compare_inline_probe(a: &Inspection<RasterDigest>, b: &Inspection<RasterD
         max_geometry_error_bp,
     })
 }
+
+/// Verify the difference between the ordinary pages and an independently
+/// rendered copy of the styled page with its one attributed rule disabled.
+pub fn compare_inline_rule(
+    plain: &Inspection<RasterDigest>,
+    mut styled: Inspection<RasterDigest>,
+    rule: &Graphic,
+    without_rule_sha256: &str,
+) -> Result<()> {
+    validate_digests(&styled)?;
+    require(rule.kind == 2, "The marked underline is not a path")?;
+    let matches_rule = |item: &Graphic| {
+        item.page == rule.page && item.kind == rule.kind && item.bounds.near(rule.bounds, EPSILON)
+    };
+    let position = styled.graphics.iter().position(matches_rule).ok_or("The marked underline is missing")?;
+    styled.graphics.swap_remove(position);
+    require(!styled.graphics.iter().any(matches_rule), "The marked underline overlaps duplicate paint")?;
+    let raster = styled.rasters.get_mut(rule.page).ok_or("The underline page is missing")?;
+    require(raster.pixels.as_str() != without_rule_sha256, "This underline did not change the appearance")?;
+    raster.pixels = RasterDigest(without_rule_sha256.to_owned());
+    compare_inline_probe(plain, &styled).map(|_| ())
+}
+
 /// `prediction` is a separately inspected baseline whose selected PDF text
 /// objects were translated by the pinned worker. No candidate pixel is used to
 /// construct it. Its original geometry and the complete resulting raster are
@@ -564,4 +590,83 @@ fn match_pages<P>(a: &Inspection<P>, b: &Inspection<P>, checked_links: bool) -> 
         )?;
     }
     Ok(())
+}
+
+
+#[cfg(test)]
+mod inline_rule_tests {
+    use super::*;
+
+    fn rule() -> Graphic {
+        Graphic {
+            kind: 2,
+            page: 0,
+            bounds: Rect { x: 4.0, y: 9.0, width: 6.0, height: 0.5 },
+        }
+    }
+
+    fn pair() -> (Inspection<RasterDigest>, Inspection<RasterDigest>) {
+        let page = Page { width: 16.0, height: 14.0, crop: [0.0, 0.0, 16.0, 14.0],
+            rotation: 0, annotations: 0 };
+        let raster = Raster { width: 32, height: 28, stride: 100, channels: 3, scale: 2.0,
+            pixels: RasterDigest("a".repeat(64)) };
+        let plain = Inspection {
+            pages: vec![page.clone(), page],
+            glyphs: vec![Glyph {
+                text: "Text".into(), page: 0, target: true,
+                bounds: Rect { x: 4.0, y: 4.0, width: 6.0, height: 4.0 },
+            }],
+            graphics: vec![],
+            rasters: vec![raster.clone(), raster],
+        };
+        let mut styled = plain.clone();
+        styled.graphics.push(rule());
+        styled.rasters[0].pixels = RasterDigest("b".repeat(64));
+        (plain, styled)
+    }
+
+    #[test]
+    fn underline_requires_one_attributed_visible_rule() {
+        let (plain, mut styled) = pair();
+        let original = plain.rasters[0].pixels.as_str();
+        assert!(compare_inline_rule(&plain, styled.clone(), &rule(), original).is_ok());
+        assert_eq!(compare_inline_probe(&plain, &styled).err(), Some("Non-text object count changed"));
+
+        let mut wrong = rule();
+        wrong.page = 1;
+        assert_eq!(compare_inline_rule(&plain, styled.clone(), &wrong, original),
+            Err("The marked underline is missing"));
+        let mut duplicate = styled.clone();
+        duplicate.graphics.push(rule());
+        assert_eq!(compare_inline_rule(&plain, duplicate, &rule(), original),
+            Err("The marked underline overlaps duplicate paint"));
+
+        styled.rasters[0].pixels = plain.rasters[0].pixels.clone();
+        assert_eq!(compare_inline_rule(&plain, styled, &rule(), original),
+            Err("This underline did not change the appearance"));
+    }
+
+    #[test]
+    fn underline_preserves_neighbor_geometry_and_exact_appearance() {
+        let (plain, styled) = pair();
+        let original = plain.rasters[0].pixels.as_str();
+        let mut other_page = styled.clone();
+        other_page.rasters[1].pixels = RasterDigest("c".repeat(64));
+        assert_eq!(compare_inline_rule(&plain, other_page, &rule(), original),
+            Err("Raster appearance changed beyond the exact operation"));
+
+        let mut other_graphic = styled.clone();
+        other_graphic.graphics.push(Graphic {
+            kind: 2, page: 1, bounds: Rect { x: 4.0, y: 4.0, width: 6.0, height: 0.5 },
+        });
+        assert_eq!(compare_inline_rule(&plain, other_graphic, &rule(), original),
+            Err("Non-text object count changed"));
+
+        assert_eq!(compare_inline_rule(&plain, styled.clone(), &rule(), &"c".repeat(64)),
+            Err("Raster appearance changed beyond the exact operation"));
+
+        let mut altered_glyph = styled;
+        altered_glyph.glyphs[0].bounds.x += 0.1;
+        assert!(compare_inline_rule(&plain, altered_glyph, &rule(), original).is_err());
+    }
 }

@@ -1344,3 +1344,235 @@ fn inline_format_real_engine_workflow() {
         assert_eq!(backend.document_history(id, accepted.revision, false).unwrap().sources, sources(&source));
     }
 }
+
+
+#[test]
+#[ignore = "requires installed pdfLaTeX, XeLaTeX, LuaLaTeX and the pinned Windows verifier"]
+fn inline_underline_real_engine_workflow() {
+    const MAIN: &str = "\\documentclass{article}\n\\pagestyle{empty}\n\\begin{document}\n\
+                        Neighbor text stays here.\n\n\\input{parts/notes.tex}\n\n\
+                        Another paragraph stays here.\n\\end{document}\n";
+    const INCLUDED: &str = "Mark this target word today.\n";
+    const FILE: &str = "parts/notes.tex";
+    for engine in ["pdflatex", "xelatex", "lualatex"] {
+        let mut fixture = Fixture::new(MAIN);
+        prepare_test_verifier(&mut fixture);
+        let path = fixture.root.join("project/main.tex");
+        let included_path = fixture.root.join("project").join(FILE);
+        fs::create_dir(included_path.parent().unwrap()).unwrap();
+        fs::write(&included_path, INCLUDED).unwrap();
+        let backend = &fixture.backend;
+        let project = backend.open_project_with_profile(
+            Some(path.to_string_lossy().into_owned()),
+            Some(ProjectProfile { schema: 1, main: "main.tex".into(), engine: engine.into() }),
+        ).unwrap();
+        let id = &project.id;
+        let original = project.sources;
+        let mut styled = original.clone();
+        styled.insert(FILE.into(), INCLUDED.replace("target", r"\underline{target}"));
+        let mut baseline = backend.compile_document(id, 0, None, None, 1).unwrap();
+        assert!(baseline.ok && baseline.verification_eligible, "{engine}: {}", baseline.log);
+        let mut reference = None;
+        for (base, expected) in [(0, &styled), (1, &original)] {
+            let snapshot = backend.document_snapshot(id).unwrap();
+            let source = &snapshot.sources[FILE];
+            let flow = visual::project_inline_flows(&visual::InlineProjectRequest {
+                main: "main.tex".into(), sources: snapshot.sources.clone(),
+            }).unwrap().into_iter().find(|flow| flow.file == FILE).unwrap().primary;
+            let offset = flow.text.find("target").unwrap();
+            let build = backend.layout_build(&baseline.build_id).unwrap();
+            let inspection = backend.inspect_layout(&build, None, &Cancellation::default()).unwrap();
+            let glyph = |text: &str| inspection.view.glyphs.iter().find(|glyph| glyph.text == text).unwrap();
+            let bounds = glyph("M").bounds;
+            let request: ObjectEditRequest = serde_json::from_value(json!({
+                "sources":snapshot.sources, "main":"main.tex", "file":FILE,
+                "action":"edit_plain_flow", "id":"selected-underline",
+                "selection":flow.range, "expected":flow.expected, "plain":true,
+                "inline_format":{"style":"underline","start":offset,"end":offset+"target".len()},
+                "inline_origin":{"page":1,"x":bounds.x,"y":bounds.y+bounds.height/2.0},
+            })).unwrap();
+            let planned = visual::plan_direct_text(&request).unwrap();
+            assert_eq!(&planned.sources, expected, "{engine}: replacement changed unrelated bytes");
+
+            let reference_sources = &planned.underline.as_ref().unwrap().reference;
+            if base == 0 {
+                reference = Some(reference_sources.clone());
+            } else {
+                assert_eq!(reference.as_ref().unwrap(), reference_sources,
+                    "{engine}: both toggle directions must bind the same rule-free passage");
+            }
+
+            if engine == "pdflatex" && base == 0 {
+                let mut stale = request.clone();
+                stale.expected = Some("Stale source.".into());
+                assert!(backend.document_prepare_visual(
+                    id, base, planned.sources.clone(), &baseline.build_id,
+                    Some(VisualOperation::Text { request: stale }),
+                ).is_err());
+                let mut wrong = request.clone();
+                let wrong_bounds = glyph("N").bounds;
+                let origin = wrong.inline_origin.as_mut().unwrap();
+                origin.x = wrong_bounds.x;
+                origin.y = wrong_bounds.y + wrong_bounds.height / 2.0;
+                let rejected = backend.document_prepare_visual(
+                    id, base, planned.sources.clone(), &baseline.build_id,
+                    Some(VisualOperation::Text { request: wrong }),
+                ).unwrap();
+                let error = backend.compile_document(id, base, Some(&rejected.token), None, 2)
+                    .err().expect("A click on the neighboring paragraph cannot underline this one");
+                assert!(error.contains("did not match the clicked text"), "{error}");
+                let current = backend.document_snapshot(id).unwrap();
+                assert_eq!(current.revision, base);
+                assert_eq!(current.sources, original);
+                assert!(!current.can_undo);
+                assert_eq!(&current.sources[FILE], source);
+                assert_eq!(fs::read_to_string(&included_path).unwrap(), INCLUDED);
+                backend.document_discard(id, &rejected.token).unwrap();
+            }
+
+            let approved = backend.document_prepare_visual(
+                id, base, planned.sources, &baseline.build_id,
+                Some(VisualOperation::Text { request }),
+            ).unwrap();
+            let result = backend.compile_document(id, base, Some(&approved.token), None, base + 3)
+                .unwrap_or_else(|error| panic!("{engine}: underline at revision {base}: {error}"));
+            let committed = backend.document_commit(id, &approved.token, &result.build_id).unwrap();
+            assert_eq!(&committed.sources, expected);
+            assert_eq!(fs::read_to_string(&path).unwrap(), MAIN);
+            assert_eq!(fs::read_to_string(&included_path).unwrap(), INCLUDED);
+            baseline = result;
+        }
+
+        let undo = backend.document_history(id, 2, false).unwrap();
+        assert_eq!(undo.sources, styled);
+        backend.save_document(id, undo.revision).unwrap();
+        assert_eq!(fs::read_to_string(&included_path).unwrap(), styled[FILE]);
+        let undo = backend.document_history(id, undo.revision, false).unwrap();
+        assert_eq!(undo.sources, original);
+        backend.save_document(id, undo.revision).unwrap();
+        assert_eq!(fs::read_to_string(&included_path).unwrap(), INCLUDED);
+        assert_eq!(fs::read_to_string(&path).unwrap(), MAIN);
+        assert_eq!(fs::read(fixture.root.join("project/image.png")).unwrap(), b"fixture asset");
+        println!("{engine}: native underline apply and removal, included-file Save, and exact Undo");
+    }
+}
+
+
+#[test]
+#[ignore = "requires installed pdfLaTeX and the pinned Windows verifier"]
+fn inline_underline_no_op_override_real_engine_workflow() {
+    let source = "\\documentclass{article}\n\\renewcommand{\\underline}[1]{#1}\n\
+                  \\pagestyle{empty}\n\\begin{document}\nMark this word today.\n\
+                  \nAnother paragraph contains \\rule{12pt}{0.4pt} near text.\n\\end{document}\n";
+    let mut fixture = Fixture::new(source);
+    prepare_test_verifier(&mut fixture);
+    let path = fixture.root.join("project/main.tex");
+    let backend = &fixture.backend;
+    let project = backend.open_project_with_profile(
+        Some(path.to_string_lossy().into_owned()),
+        Some(ProjectProfile { schema: 1, main: "main.tex".into(), engine: "pdflatex".into() }),
+    ).unwrap();
+    let id = &project.id;
+    let baseline = backend.compile_document(id, 0, None, None, 1).unwrap();
+    assert!(baseline.ok && baseline.verification_eligible, "{}", baseline.log);
+    let original = backend.document_snapshot(id).unwrap().sources;
+    let flow = visual::inline_flows(source).unwrap().into_iter()
+        .find(|flow| flow.text.starts_with("Mark this")).unwrap();
+    let build = backend.layout_build(&baseline.build_id).unwrap();
+    let inspection = backend.inspect_layout(&build, None, &Cancellation::default()).unwrap();
+    let bounds = inspection.view.glyphs.iter().find(|glyph| glyph.text == "M").unwrap().bounds;
+    let request: ObjectEditRequest = serde_json::from_value(json!({
+        "sources":original, "main":"main.tex", "file":"main.tex", "action":"edit_plain_flow",
+        "id":"no-op-underline", "selection":flow.range, "expected":flow.expected, "plain":true,
+        "inline_format":{"style":"underline","start":10,"end":14},
+        "inline_origin":{"page":1,"x":bounds.x,"y":bounds.y+bounds.height/2.0},
+    })).unwrap();
+    let planned = visual::plan_direct_text(&request).unwrap();
+    assert_eq!(planned.sources["main.tex"], source.replace("this word", r"this \underline{word}"));
+    let prepared = backend.document_prepare_visual(
+        id, 0, planned.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
+    ).unwrap();
+    let error = backend.compile_document(id, 0, Some(&prepared.token), None, 2)
+        .err().expect("An unrelated rule cannot stand in for an invisible underline");
+    assert!(error.to_lowercase().contains("underline"), "{error}");
+    let snapshot = backend.document_snapshot(id).unwrap();
+    assert_eq!(snapshot.revision, 0);
+    assert!(!snapshot.can_undo);
+    assert_eq!(snapshot.sources, original);
+    assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    backend.document_discard(id, &prepared.token).unwrap();
+}
+
+
+#[test]
+#[ignore = "requires installed pdfLaTeX and the pinned Windows verifier"]
+fn inline_underline_retained_strokes_real_engine_workflow() {
+    let original = "This sentence singles out quiet text.";
+    let source = format!(
+        "\\documentclass{{article}}\n\\usepackage[T1]{{fontenc}}\n\\usepackage{{lmodern}}\n\
+         \\pagestyle{{empty}}\n\\begin{{document}}\n{original}\n\\end{{document}}\n"
+    );
+    let mut fixture = Fixture::new(&source);
+    prepare_test_verifier(&mut fixture);
+    let path = fixture.root.join("project/main.tex");
+    let backend = &fixture.backend;
+    let project = backend.open_project_with_profile(
+        Some(path.to_string_lossy().into_owned()),
+        Some(ProjectProfile { schema: 1, main: "main.tex".into(), engine: "pdflatex".into() }),
+    ).unwrap();
+    let id = &project.id;
+    let mut previous = backend.compile_document(id, 0, None, None, 1).unwrap();
+    assert!(previous.ok && previous.verification_eligible, "{}", previous.log);
+    let mut history = vec![source.clone()];
+    for (index, (word, draft, expected)) in [
+        (Some("quiet"), None, r"This sentence singles out \underline{quiet} text."),
+        (None, Some("This sentence singles out quies text."), r"This sentence singles out \underline{quies} text."),
+        (None, Some("This sentence singles out quies texs."), r"This sentence singles out \underline{quies} texs."),
+        (Some("texs"), None, r"This sentence singles out \underline{quies} \underline{texs}."),
+        (Some("texs"), None, r"This sentence singles out \underline{quies} texs."),
+    ].into_iter().enumerate() {
+        let base = index as u64;
+        let snapshot = backend.document_snapshot(id).unwrap();
+        let flow = visual::inline_flows(&snapshot.sources["main.tex"]).unwrap().remove(0);
+        let build = backend.layout_build(&previous.build_id).unwrap();
+        let inspection = backend.inspect_layout(&build, None, &Cancellation::default()).unwrap();
+        let bounds = inspection.view.glyphs.iter().find(|glyph| glyph.text == "T").unwrap().bounds;
+        let mut request = json!({
+            "sources":snapshot.sources, "main":"main.tex", "file":"main.tex",
+            "action":"edit_plain_flow", "id":"retained-underline",
+            "selection":flow.range, "expected":flow.expected, "plain":true,
+            "inline_origin":{"page":1,"x":bounds.x,"y":bounds.y+bounds.height/2.0},
+        });
+        if let Some(word) = word {
+            let start = flow.text.find(word).unwrap();
+            request["inline_format"] = json!({"style":"underline","start":start,"end":start+word.len()});
+        } else {
+            request["content"] = json!(draft.unwrap());
+        }
+        let request: ObjectEditRequest = serde_json::from_value(request).unwrap();
+        let plan = visual::plan_direct_text(&request).unwrap();
+        let expected = source.replace(original, expected);
+        assert_eq!(plan.sources, sources(&expected));
+        let prepared = backend.document_prepare_visual(
+            id, base, plan.sources, &previous.build_id,
+            Some(VisualOperation::Text { request }),
+        ).unwrap();
+        let result = backend.compile_document(id, base, Some(&prepared.token), None, base + 2)
+            .unwrap_or_else(|error| panic!("inline underline continuation at revision {base}: {error}"));
+        let committed = backend.document_commit(id, &prepared.token, &result.build_id).unwrap();
+        assert_eq!(committed.sources, sources(&expected));
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+        history.push(expected);
+        previous = result;
+    }
+    let mut revision = backend.document_snapshot(id).unwrap().revision;
+    backend.save_document(id, revision).unwrap();
+    assert_eq!(&fs::read_to_string(&path).unwrap(), history.last().unwrap());
+    for expected in history[..history.len()-1].iter().rev() {
+        let snapshot = backend.document_history(id, revision, false).unwrap();
+        assert_eq!(&snapshot.sources["main.tex"], expected);
+        revision = snapshot.revision;
+    }
+    backend.save_document(id, revision).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), source);
+}

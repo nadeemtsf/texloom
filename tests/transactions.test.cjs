@@ -448,6 +448,47 @@ test('typing directly on a proved PDF line retains newer keystrokes across verif
  assert.equal(input.hidden,true);
 });
 
+test('inline style shortcuts send complete selected ranges through the shared draft lane',async()=>{
+ const t=await setup(),requests=[];
+ const context={entry:{text:'Original source'},surface:{
+   value:'Original source',selection:{anchor:8,head:0},caretBoundaries:new Set([0,8,15])
+ }};
+ const intercept=t.run('(spy) => { flushInlineEdit = spy; }');
+ intercept((target,format)=>{assert.equal(target,context);requests.push({...format})});
+ const keydown=t.run('inlineKeydown');
+ const press=(key,modifiers={})=>{
+   let prevented=false;
+   keydown({key,ctrlKey:true,...modifiers,preventDefault(){prevented=true}},context);
+   return prevented;
+ };
+
+ for(const [key,style] of [['U','underline'],['b','bold'],['i','italic']]){
+   assert.equal(press(key),true);
+   assert.deepEqual(requests.at(-1),{start:0,end:8,style});
+ }
+ assert.equal(press('u',{ctrlKey:false,metaKey:true}),true);
+ assert.equal(press('u',{shiftKey:true}),false);
+ assert.equal(press('u',{altKey:true}),false);
+ assert.equal(press('x'),false);
+ assert.equal(press('u',{isComposing:true}),false);
+ context.composing=true;
+ assert.equal(press('u'),false);
+ context.composing=false;
+
+ const notice=t.run("$('toast')");
+ context.surface.selection={anchor:8,head:8};
+ assert.equal(press('u'),true);
+ assert.equal(notice.textContent,'Select the PDF text to format.');
+ context.surface.selection={anchor:8,head:1};
+ assert.equal(press('u'),true);
+ assert.equal(notice.textContent,'Select complete characters to format.');
+ context.surface.selection={anchor:8,head:0};
+ t.run('inlineTransaction=Promise.resolve()');
+ assert.equal(press('u'),true);
+ assert.equal(notice.textContent,'Let the current PDF edit finish before formatting.');
+ assert.equal(requests.length,4);
+});
+
 test('published rows share logical offsets through paragraphs, wrapping and a font change',async()=>{
  const {inlineRows,buildInlineIndex}=await import('../web/core/inline-text.js');
  const text='A red word wraps here.\nBlue text follows.';
