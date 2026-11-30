@@ -46,14 +46,20 @@ export class CanvasController {
         const editable=view.inlineIndex?.byLine.get(line);
         if(editable)hit.setAttribute('data-inline-source',editable.entry.file);
         this.position(hit,line,view.scale);shell.append(hit);
-        hit.onpointerdown=e=>{if(this.getSession().mode==='inline')e.preventDefault()};
+        hit.onpointerdown=e=>{
+          if(this.getSession().mode!=='inline')return;
+          e.preventDefault();
+          if(e.button===0&&e.pointerType==='mouse'&&!e.ctrlKey&&!e.metaKey&&this.view===view){
+            this.beginInlineSelection(e,line,page,view);
+          }
+        };
         hit.onclick=e=>{
           e.stopPropagation();
           if(this.getSession().mode==='inline'){
             if(this.view!==view)return;
-            const x=(e.clientX-shell.getBoundingClientRect().left)/view.scale;
+            const x=e.detail===0?line.x:(e.clientX-shell.getBoundingClientRect().left)/view.scale;
             if(e.ctrlKey||e.metaKey)void this.revealSource(line,page,Math.max(line.x,Math.min(x,line.x+line.width)));
-            else this.inlineEdit(line,page,x);
+            else if(e.detail===0||e.pointerType!=='mouse')this.inlineEdit(line,page,x,{extend:e.shiftKey});
             return;
           }
           this.lastClick={time:performance.now(),x:e.clientX,y:e.clientY};
@@ -65,6 +71,7 @@ export class CanvasController {
       shell.addEventListener('pointerdown',handler);this.pageHandlers.set(shell,handler);
   }
   unbindPage(shell) {
+    if(this.inlineSelectionShell===shell)this.cancelGesture?.();
     const handler=this.pageHandlers.get(shell);
     if(!handler)return;
     shell.removeEventListener('pointerdown',handler);
@@ -74,6 +81,32 @@ export class CanvasController {
   unbindPages(){
     if(this.view?.lazy){this.view.pagePainted=null;this.view.pageEvicted=null}
     for(const shell of this.pageHandlers.keys())this.unbindPage(shell);
+  }
+  beginInlineSelection(event,line,page,view){
+    this.cancelGesture?.();
+    const {pointerId,clientX,clientY}=event,{shell}=page;
+    const x=(clientX-shell.getBoundingClientRect().left)/view.scale;
+    const select=this.inlineEdit(line,page,x,{extend:event.shiftKey,drag:true});
+    if(typeof select!=='function')return;
+    let moved=false;
+    const move=e=>{
+      if(e.pointerId!==pointerId)return;
+      if(!moved&&Math.hypot(e.clientX-clientX,e.clientY-clientY)<3)return;
+      moved=true;
+      const rect=shell.getBoundingClientRect();
+      if(this.view!==view||!select((e.clientX-rect.left)/view.scale,(e.clientY-rect.top)/view.scale))cancel();
+    };
+    const up=e=>{if(e.pointerId===pointerId){move(e);cancel()}};
+    const cancel=e=>{
+      if(e&&e.pointerId!==pointerId)return;
+      for(const [name,handler] of listeners)shell.removeEventListener(name,handler);
+      if(this.cancelGesture===cancel){this.cancelGesture=null;this.inlineSelectionShell=null}
+      if(shell.hasPointerCapture?.(pointerId))shell.releasePointerCapture(pointerId);
+    };
+    const listeners=[['pointermove',move],['pointerup',up],['pointercancel',cancel],['lostpointercapture',cancel]];
+    this.cancelGesture=cancel;this.inlineSelectionShell=shell;
+    for(const [name,handler] of listeners)shell.addEventListener(name,handler);
+    shell.setPointerCapture(pointerId);
   }
   position(el,r,scale){Object.assign(el.style,{left:r.x*scale+'px',top:r.y*scale+'px',width:Math.max(3,r.width*scale)+'px',height:Math.max(8,r.height*scale)+'px'})}
   fresh(){const s=this.getSession();return !!this.view&&s.result?.verification_eligible!==false&&!s.previewZooming&&!s.busy&&s.revision===s.compiled&&!s.client?.pending&&!s.client?.error&&!s.mutating&&!s.composing&&!s.opening}
