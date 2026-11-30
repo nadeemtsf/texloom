@@ -922,6 +922,23 @@ opened the caret without a compile. Save changed only the wrapped item in
 its source file, and Undo restored its bytes. Creating and splitting list
 items remain source editor operations.
 
+\paragraph{Selection, formatting and text projection.}
+PR~157 adds standard bold and italic commands to selected PDF text.
+The native verifier rejects a style change that leaves the target page
+unchanged. In the Windows replay, the selection survived publication,
+Save edited the included file, and Undo restored the original source.
+PR~158 adds mouse selection over soft wraps within one mapped passage.
+Both drag directions and Shift-click after zoom passed the Windows
+replay. Selection started no compile, and replacement passed exact Save
+and Undo. PR~160 ties Shift+Home and Shift+End to the compiled row.
+The Windows replay selected the exact visible line in both directions
+and applied bold to the corresponding source text.
+
+PR~159 maps LaTeX nonbreaking spaces and explicit text symbols.
+The Windows replay made a previously unavailable passage on page~32 of
+the 48-page report editable. Save preserved the spacing commands and
+the other report files. Undo restored the edited source bytes.
+
 \paragraph{Preamble reuse with dependency checks.}
 A separate MiKTeX pdf\LaTeX{} experiment included the cost of checking
 and copying a format created with \texttt{mylatexformat}. Three measured
