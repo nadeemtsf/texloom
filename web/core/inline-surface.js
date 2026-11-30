@@ -158,18 +158,19 @@ export class InlineSurface {
     return rows.find(row=>row.line===this.preferredRow?.line&&contains(row))||rows.find(contains)
       ||rows.findLast(row=>row.end<offset)||rows[0];
   }
-  navigate(key) {
+  navigate(key,extend=false) {
     if(this.element.classList.contains('pdf-typing-draft'))return false;
     const selection=this.selection;
-    if(!selection||selection.anchor!==selection.head)return false;
+    const edge=key==='Home'||key==='End';
+    if(!selection||(!edge&&selection.anchor!==selection.head))return false;
     const rows=this.draftRows||this.entry.rows,row=this.rowAt(selection.head,rows);
-    if(key==='Home'||key==='End'){
+    if(edge){
       const home=key==='Home';
       let offset=home?row.start:row.end;
       if(this.caretBoundaries&&!this.caretBoundaries.has(offset))
         offset=this.offsetAt(row,home?row.stops[0]:row.stops.at(-1));
       if(offset===null)return false;
-      this.select(offset,row);
+      this.select(offset,row,extend?selection.anchor:offset);
     }else{
       const target=rows[rows.indexOf(row)+(key==='ArrowUp'?-1:1)];
       if(!target)return false;

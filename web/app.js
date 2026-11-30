@@ -1077,7 +1077,9 @@ function inlineKeydown(event,context){
     event.preventDefault();closeInlineEdit(context);return;
   }
   const plainNavigation=!event.shiftKey&&!event.ctrlKey&&!event.metaKey&&!event.altKey;
-  if(plainNavigation&&['Home','End','ArrowUp','ArrowDown'].includes(event.key)&&context.surface.navigate(event.key)){
+  const lineEdge=!event.ctrlKey&&!event.metaKey&&!event.altKey&&['Home','End'].includes(event.key);
+  if((lineEdge||(plainNavigation&&['ArrowUp','ArrowDown'].includes(event.key)))&&
+      context.surface.navigate(event.key,event.shiftKey)){
     event.preventDefault();return;
   }
   // Native arrows and deletion handle all rows in the same logical passage.

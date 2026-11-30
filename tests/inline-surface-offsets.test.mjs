@@ -43,3 +43,23 @@ test('browser input and composition invalidate old text offsets before refresh',
   surface.dispose();
   assert.equal(listeners.size,0);
 });
+
+test('Home and End follow the rendered row and preserve the anchor when extended',()=>{
+  const row={start:10,end:34,line:{}};
+  const surface=Object.create(InlineSurface.prototype);
+  surface.element={classList:{contains:()=>false}};
+  surface.entry={rows:[row]};
+  let selection={anchor:22,head:22};
+  Object.defineProperty(surface,'selection',{get:()=>selection});
+  surface.select=(head,position,anchor)=>{
+    assert.equal(position,row);
+    selection={anchor,head};
+  };
+  surface.drawSelection=()=>{};
+  assert.equal(surface.navigate('End',true),true);
+  assert.deepEqual(selection,{anchor:22,head:34});
+  assert.equal(surface.navigate('Home',true),true);
+  assert.deepEqual(selection,{anchor:22,head:10});
+  assert.equal(surface.navigate('End'),true);
+  assert.deepEqual(selection,{anchor:34,head:34});
+});
