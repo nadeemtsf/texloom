@@ -156,13 +156,13 @@ export type VisualOperation = { "kind": "adapter", request: AdapterRequest, } | 
 
 export type InlineFormat = { start: number, end: number, style: string, };
 
-export type InlineOrigin = { page: number, x: number, y: number, };
+export type InlineOrigin = { page: number, x: number, y: number, literal_punctuation?: boolean, };
 
 export type InlineFlowView = { file: string, primary: InlineRangeView, paragraphs: Array<InlineRangeView>, };
 
 export type InlineProjectRequest = { main: string, sources: { [key in string]?: string }, };
 
-export type InlineRangeView = { range: [number, number], expected: string, text: string, numbered_heading?: boolean, list_item?: boolean, };
+export type InlineRangeView = { range: [number, number], expected: string, text: string, partial_start?: boolean, literal_text?: string, numbered_heading?: boolean, list_item?: boolean, };
 
 export type EmptyRequest = Record<string, never>;
 

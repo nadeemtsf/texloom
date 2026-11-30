@@ -26,6 +26,7 @@ pub struct InlineFlow {
     pub text: String,
     pub heading: Option<InlineHeading>,
     pub list_item: bool,
+    pub partial_start: bool,
     pieces: Vec<Piece>,
     hard_lines: bool,
 }
@@ -66,11 +67,76 @@ fn push(pieces: &mut Vec<Piece>, source: Range<usize>, text: impl Into<String>) 
     });
 }
 
+fn punctuation_ligature(source: &str) -> Option<(&'static str, &'static str)> {
+    // Prefer the longest dash spelling within contiguous literal source.
+    Some(match source.as_bytes() {
+        [b'-', b'-', b'-', ..] => ("---", "—"),
+        [b'-', b'-', ..] => ("--", "–"),
+        [b'`', b'`', ..] => ("``", "“"),
+        [b'\'', b'\'', ..] => ("''", "”"),
+        _ => return None,
+    })
+}
+
+fn is_punctuation_ligature(source: &str, text: &str) -> bool {
+    punctuation_ligature(source).is_some_and(|(spelling, glyph)| spelling == source && glyph == text)
+}
+
+fn shorthand<'a>(source: &'a str, piece: &Piece) -> Option<&'a str> {
+    let spelling = source.get(piece.source.clone())?;
+    is_punctuation_ligature(spelling, &piece.text).then_some(spelling)
+}
+
+/// Only allocate a second display string for a passage with shorthand.
+pub fn literal_inline_text(source: &str, flow: &InlineFlow) -> Option<String> {
+    let mut text: Option<String> = None;
+    let mut displayed = 0;
+    for piece in &flow.pieces {
+        if let Some(spelling) = shorthand(source, piece) {
+            text.get_or_insert_with(|| flow.text[..displayed].to_owned()).push_str(spelling);
+        } else if let Some(text) = &mut text {
+            text.push_str(&piece.text);
+        }
+        displayed += piece.text.len();
+    }
+    text
+}
+
+/// Expand the source positions only when editing a verified literal reading.
+pub fn literal_inline_flow(source: &str, flow: &InlineFlow) -> Option<InlineFlow> {
+    let text = literal_inline_text(source, flow)?;
+    let mut pieces = Vec::with_capacity(flow.pieces.len());
+    for piece in &flow.pieces {
+        if shorthand(source, piece).is_some() {
+            for (index, ch) in source[piece.source.clone()].char_indices() {
+                let start = piece.source.start + index;
+                pieces.push(Piece {
+                    source: start..start + ch.len_utf8(),
+                    text: ch.to_string(),
+                    style: piece.style,
+                });
+            }
+        } else {
+            pieces.push(piece.clone());
+        }
+    }
+    Some(InlineFlow {
+        range: flow.range.clone(),
+        text,
+        heading: flow.heading,
+        list_item: flow.list_item,
+        partial_start: flow.partial_start,
+        pieces,
+        hard_lines: flow.hard_lines,
+    })
+}
+
 fn parse(
     source: &str,
     range: Range<usize>,
     definitions: &[(String, String)],
     pieces: &mut Vec<Piece>,
+    punctuation_ligatures: bool,
     depth: usize,
 ) -> Option<()> {
     if depth > 16 {
@@ -104,7 +170,12 @@ fn parse(
                         return None;
                     }
                     let first_piece = pieces.len();
-                    parse(source, inner, definitions, pieces, depth + 1)?;
+                    let ligatures = match name {
+                        "\\texttt" => false,
+                        "\\textsf" | "\\textrm" => true,
+                        _ => punctuation_ligatures,
+                    };
+                    parse(source, inner, definitions, pieces, ligatures, depth + 1)?;
                     for piece in &mut pieces[first_piece..] {
                         piece.style.get_or_insert(cursor);
                     }
@@ -174,7 +245,13 @@ fn parse(
             if ch.is_control() || "{}%&#_$~^".contains(ch) {
                 return None;
             }
-            push(pieces, cursor..end, ch);
+            let ligature = punctuation_ligatures.then(|| punctuation_ligature(rest)).flatten();
+            if let Some((spelling, glyph)) = ligature {
+                end = cursor + spelling.len();
+                push(pieces, cursor..end, glyph);
+            } else {
+                push(pieces, cursor..end, ch);
+            }
         }
         cursor = end;
     }
@@ -235,13 +312,13 @@ fn heading_flow(
         tail = skip_space(source, argument(source, at).ok()?.1);
     }
     let mut pieces = Vec::new();
-    parse(source, range.clone(), defs, &mut pieces, 0)?;
+    parse(source, range.clone(), defs, &mut pieces, true, 0)?;
     let text: String = pieces.iter().map(|part| part.text.as_str()).collect();
     if text.trim().is_empty() || text.contains(['\n', '\t']) {
         return None;
     }
     let heading = InlineHeading { command_start: span.start, numbered: !starred };
-    Some(InlineFlow { range, text, heading: Some(heading), list_item: false, pieces, hard_lines: false })
+    Some(InlineFlow { range, text, heading: Some(heading), list_item: false, partial_start: false, pieces, hard_lines: false })
 }
 
 /// Mark the heading command in a private proof without changing the title tokens.
@@ -274,6 +351,22 @@ pub fn mark_list_item_probe(source: &str, range: Range<usize>, id: &str) -> Resu
     Ok(marked)
 }
 
+fn prose_with_tex_logo(mut line: &str) -> bool {
+    if !line.starts_with(char::is_alphabetic) || line.contains(['\r', '\n', '%', '&', '$', '#', '_', '^', '~']) {
+        return false;
+    }
+    let mut logo = false;
+    while let Some(at) = line.find('\\') {
+        let (name, end) = command(line, at);
+        if !matches!(name, "\\LaTeX" | "\\TeX") || line[..at].contains(['{', '}']) {
+            return false;
+        }
+        line = line[end..].strip_prefix("{}").unwrap_or(&line[end..]);
+        logo = true;
+    }
+    logo && !line.contains(['{', '}'])
+}
+
 fn append_scope(
     source: &str,
     range: Range<usize>,
@@ -285,6 +378,7 @@ fn append_scope(
     let mut cursor = range.start;
     let mut block_start = cursor;
     let mut depth = 0;
+    let mut follows_logo_line = false;
     for line in source[range].split_inclusive('\n') {
         let end = cursor + line.len();
         depth += brace_delta(line);
@@ -297,6 +391,10 @@ fn append_scope(
         let block = &source[start..end];
         block_start = end;
         if block.trim().is_empty() {
+            follows_logo_line = false;
+            if run.as_ref().is_some_and(|flow| flow.partial_start) {
+                flows.extend(run.take());
+            }
             continue;
         }
         // Consecutive physical lines share a paragraph unless a blank source line separates them.
@@ -312,6 +410,7 @@ fn append_scope(
                 == 1;
         let end = start + trimmed.len() + usize::from(escaped_space);
         let start = start + leading;
+        let partial_start = std::mem::take(&mut follows_logo_line);
         if !hard_lines {
             if let Some(heading) = heading_flow(source, start..end, defs) {
                 flows.extend(run.take());
@@ -320,8 +419,11 @@ fn append_scope(
             }
         }
         let mut pieces = Vec::new();
-        if parse(source, start..end, defs, &mut pieces, 0).is_none() || pieces.is_empty() {
+        if parse(source, start..end, defs, &mut pieces, true, 0).is_none() || pieces.is_empty() {
             flows.extend(run.take());
+            // TeX logos can split into raised PDF runs. Authorize an exact
+            // match for the following prose while keeping the logo outside it.
+            follows_logo_line = !hard_lines && prose_with_tex_logo(&source[start..end]);
             continue;
         }
         let text: String = pieces.iter().map(|piece| piece.text.as_str()).collect();
@@ -359,6 +461,7 @@ fn append_scope(
             text,
             heading: None,
             list_item: false,
+            partial_start,
             pieces,
             hard_lines,
         });
@@ -428,12 +531,12 @@ fn list_item_flow(
     }
     let range = start..end;
     let mut pieces = Vec::new();
-    parse(source, range.clone(), definitions, &mut pieces, 0)?;
+    parse(source, range.clone(), definitions, &mut pieces, true, 0)?;
     let text: String = pieces.iter().map(|piece| piece.text.as_str()).collect();
     if text.trim().is_empty() || text.contains('\n') {
         return None;
     }
-    Some(InlineFlow { range, text, heading: None, list_item: true, pieces, hard_lines: false })
+    Some(InlineFlow { range, text, heading: None, list_item: true, partial_start: false, pieces, hard_lines: false })
 }
 
 fn append_list(
@@ -603,7 +706,8 @@ pub fn inline_paragraphs(source: &str, flow: &InlineFlow) -> Vec<InlineFlow> {
         first=last+1;
         let text: String=pieces.iter().map(|piece|piece.text.as_str()).collect();
         (!text.trim().is_empty() && text.len()<=4096 && !text.contains('\n'))
-            .then(||InlineFlow{range,text,heading:None,list_item:false,pieces:pieces.to_vec(),hard_lines:false})
+            .then(||InlineFlow{partial_start:flow.partial_start && range.start==flow.range.start,
+                range,text,heading:None,list_item:false,pieces:pieces.to_vec(),hard_lines:false})
     }).collect()
 }
 
@@ -621,7 +725,8 @@ pub fn inline_paragraph_range(source: &str, flow: &InlineFlow, range: Range<usiz
     // A skipped or oversized paragraph must not disappear inside a selection.
     let joined = parts.iter().map(|part| part.text.as_str()).collect::<Vec<_>>().join("\n");
     (text == joined && text.len() <= 4096 && parts.len() <= 24)
-        .then_some(InlineFlow { range, text, heading: None, list_item: false, pieces, hard_lines: false })
+        .then_some(InlineFlow { partial_start: flow.partial_start && range.start == flow.range.start,
+            range, text, heading: None, list_item: false, pieces, hard_lines: false })
 }
 
 fn literal_inputs<'a>(source: &str, range: Range<usize>, sources: &'a crate::document::Sources) -> Vec<(usize,&'a str)> {
@@ -783,8 +888,12 @@ fn encode(text: &str, hard_lines: bool, line_ending: &str) -> String {
             '>' => result.push_str(r"\textgreater{}"),
             '\'' => result.push_str(r"\textquotesingle{}"),
             '`' => result.push_str(r"\textasciigrave{}"),
+            '–' => result.push_str(r"\textendash{}"),
+            '—' => result.push_str(r"\textemdash{}"),
+            '“' => result.push_str(r"\textquotedblleft{}"),
+            '”' => result.push_str(r"\textquotedblright{}"),
             '-' => {
-                // An empty group prevents TeX's punctuation ligatures (e.g. double hyphen).
+                // Keep adjacent typed hyphens as separate source tokens.
                 result.push_str("{}");
                 result.push(ch);
                 result.push_str("{}");
@@ -885,9 +994,11 @@ fn protected_spans(
         .iter()
         .map(|piece| {
             let next = at + piece.text.len();
+            let spelling = &source[piece.source.clone()];
             let span = (
                 piece.style.map(ProtectedSpan::Style),
-                (source.as_bytes()[piece.source.start] == b'\\' || piece.text == "\n")
+                (spelling.starts_with('\\') || piece.text == "\n"
+                    || is_punctuation_ligature(spelling, &piece.text))
                     .then_some(ProtectedSpan::Token(piece.source.start)),
                 at..next,
             );
@@ -1043,6 +1154,7 @@ pub fn format_inline_flow(
 
 fn literal_format_piece(source: &str, rendered: &str) -> bool {
     (source == rendered && rendered.chars().count() == 1)
+        || is_punctuation_ligature(source, rendered)
         || (rendered == " " && source.bytes().all(|byte| byte.is_ascii_whitespace()))
         || (rendered == NONBREAKING_SPACE && source == "~")
         || source.strip_suffix("{}").and_then(explicit_text_symbol) == Some(rendered)
@@ -1157,6 +1269,106 @@ mod tests {
     use super::*;
 
     const EXAMPLE: &str = include_str!("../../../resources/main.tex");
+
+    #[test]
+    fn only_plain_prose_after_an_opaque_logo_line_can_start_inside_a_pdf_row() {
+        let source = concat!(
+            "\\begin{document}\r\n",
+            "Reported by pdf\\LaTeX{} and Xe\\LaTeX{}.\r\n",
+            "The range was 2--4 and it ran again.\r\n",
+            "The next source line continues.\r\n\r\n",
+            "An independent paragraph.\r\n\r\n",
+            "Contains a logo \\LaTeX{} with a command \\section{Unsupported}.\r\n",
+            "No partial permission here.\r\n\r\n",
+            "Or an explicit break after \\LaTeX{} \\\\\r\n",
+            "No partial permission after this either.\r\n",
+            "\\end{document}",
+        );
+        let flows = inline_flows(source);
+        assert!(flows[0].partial_start);
+        assert!(flows[1..].iter().all(|flow| !flow.partial_start));
+        assert_eq!(flows[0].text, "The range was 2–4 and it ran again. The next source line continues.");
+        let draft = flows[0].text.replace("again", "twice");
+        assert_eq!(edit_inline_flow(source, &flows[0], &draft).unwrap().0, source.replace("again", "twice"));
+    }
+
+    #[test]
+    fn included_prose_projects_punctuation_and_preserves_untouched_tex_bytes() {
+        let chapter = "First: 2--4 and A---B in ``quoted text''.\r\n";
+        let sources = crate::document::Sources::from([
+            ("main.tex".into(), "\\begin{document}\n\\input{./parts/chapter}\n\\end{document}".into()),
+            ("parts/chapter.tex".into(), chapter.into()),
+        ]);
+        let (file, flow) = project_inline_flows(&sources, "main.tex").remove(0);
+        assert_eq!(file, "parts/chapter.tex");
+        assert_eq!(flow.text, "First: 2–4 and A—B in “quoted text”.");
+        assert_eq!(&chapter[flow.range.clone()], chapter.trim_end());
+
+        let draft = flow.text.replace("First", "Next").replace("text", "prose");
+        assert_eq!(edit_inline_flow(chapter, &flow, &draft).unwrap().0,
+            chapter.replace("First", "Next").replace("text", "prose"));
+    }
+
+    #[test]
+    fn punctuation_ligatures_are_single_edit_and_formatting_tokens() {
+        let source = "\\begin{document}\n2--4, A---B and ``hello''.\n\\end{document}";
+        let flow = inline_flows(source).remove(0);
+        let draft = "24, A–B and hello”.";
+        let (edited, range) = edit_inline_flow(source, &flow, draft).unwrap();
+        assert_eq!(&edited[range], r"24, A\textendash{}B and hello''.");
+        assert_eq!(inline_flows(&edited)[0].text, draft);
+
+        let start = flow.text.find('—').unwrap();
+        let (bold, _) = format_inline_flow(source, &flow, start..start + '—'.len_utf8(), "bold").unwrap();
+        assert_eq!(bold, source.replace("A---B", r"A\textbf{---}B"));
+        assert_eq!(inline_flows(&bold)[0].text, flow.text);
+    }
+
+    #[test]
+    fn punctuation_ligatures_do_not_span_groups_commands_or_typewriter_text() {
+        let source = concat!(
+            "\\begin{document}\n",
+            r"Group 2-{}-4; literal \texttt{\emph{A---B} and ``code''}; ",
+            r"roman \texttt{\textrm{A---B}}; explicit \textquotesingle{}\textquotesingle{} and \textemdash{}.",
+            "\n\\end{document}"
+        );
+        let flow = inline_flows(source).remove(0);
+        assert_eq!(flow.text, "Group 2--4; literal A---B and ``code''; roman A—B; explicit '' and —.");
+        let draft = flow.text.replace("Group", "Split");
+        assert_eq!(edit_inline_flow(source, &flow, &draft).unwrap().0, source.replace("Group", "Split"));
+    }
+
+    #[test]
+    fn literal_punctuation_retains_individual_source_positions_in_custom_fonts() {
+        let source = concat!(
+            "\\begin{document}\r\n",
+            "Literal \\textit{A---B} and ``code'' have \\textendash{} here.\r\n",
+            "\\end{document}"
+        );
+        let pages = inline_flows(source);
+        assert_eq!(pages[0].text, "Literal A—B and “code” have – here.");
+        let literal = literal_inline_flow(source, &pages[0]).unwrap();
+        assert_eq!(literal.range, pages[0].range);
+        assert_eq!(literal.text, "Literal A---B and ``code'' have – here.");
+
+        let draft = literal.text.replace("A---B", "A--B").replace("code''", "code'");
+        assert_eq!(edit_inline_flow(source, &literal, &draft).unwrap().0,
+            source.replace("A---B", "A--B").replace("code''", "code'"));
+        let dash = literal.text.find("---").unwrap();
+        let (formatted, _) = format_inline_flow(source, &literal, dash..dash + 1, "bold").unwrap();
+        assert_eq!(formatted, source.replace("A---B", r"A\textbf{-}--B"));
+
+        let explicit = "\\begin{document}\n\\texttt{Code A--B} and \\textendash{}.\n\\end{document}";
+        assert!(literal_inline_flow(explicit, &inline_flows(explicit)[0]).is_none());
+    }
+
+    #[test]
+    fn repeated_punctuation_with_different_source_tokens_is_ambiguous() {
+        let source = "\\begin{document}\nA--\\textendash{}B\n\\end{document}";
+        let flow = inline_flows(source).remove(0);
+        assert_eq!(flow.text, "A––B");
+        assert!(edit_inline_flow(source, &flow, "A–B").is_err());
+    }
 
     #[test]
     fn inline_typography_retains_nonbreaking_spaces_and_symbol_commands() {

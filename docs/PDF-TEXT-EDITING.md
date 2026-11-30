@@ -7,6 +7,7 @@ Word’s documented file structure stores main-story paragraphs and text runs. I
 | Interaction | Implication for Texloom |
 | --- | --- |
 | Click between letters | Project the caret into a known range of the current LaTeX source from the PDF already on screen. |
+| Double-click a word | Select the word under the pointer in a mapped passage. Typing replaces the selection. A double-click on punctuation or whitespace leaves a caret. |
 | Arrow and Shift-arrow movement | Keep one text selection across consecutive paragraphs. Wrapped rows share offsets in the paragraph text. |
 | Shift+Home and Shift+End | Extend the selection to the start or end of the rendered row inside the active passage. |
 | Backspace at a paragraph start | Delete the paragraph separator and reflow the joined text. At a soft wrap, Backspace removes the preceding logical character. |
@@ -26,7 +27,7 @@ Type in PDF supports long projects and uniquely mapped prose in literal project-
 
 Character edits that fit on a mapped line display a draft at the compiled baseline and leave the neighboring PDF lines in place. Edits that change line breaks or need more room use the multiline draft before TeX publishes the verified layout.
 
-Supported text can contain LaTeX nonbreaking spaces such as `256~MiB` and explicit dash or quotation commands. Editing nearby characters retains the original spacing and punctuation commands in the source.
+Supported text can contain LaTeX nonbreaking spaces such as `256~MiB`, explicit punctuation commands, and ordinary TeX shorthand for dashes and paired quotation marks. Texloom matches the punctuation printed by the project's font. Editing a nearby word preserves the original TeX spelling.
 
 Run the packaged Windows pointer, typing, join, Undo and Save regression with Node from the repository root. Supply the path to the executable in a complete portable build. Test documents and results go under `artifacts/native-pdf-typing/`.
 

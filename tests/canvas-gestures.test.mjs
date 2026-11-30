@@ -117,7 +117,7 @@ test('dragging PDF text uses document coordinates, keeps the anchor and suppress
  const hit=t.generated[0];
  const down={...t.event,pointerType:'mouse',clientX:72,clientY:174,shiftKey:true};
  hit.onpointerdown(down);
- assert.equal(shell.capture,down.pointerId);
+ assert.equal(hit.capture,down.pointerId);
  assert.deepEqual(starts,[[line,page,21,{extend:true,drag:true}]]);
  shell.events.get('pointermove')({...down,clientX:73});
  assert.equal(ends.length,0);
@@ -128,6 +128,43 @@ test('dragging PDF text uses document coordinates, keeps the anchor and suppress
  assert.equal(starts.length,1);
  assert.equal(shell.events.size,1);
  assert.equal(t.c.cancelGesture,null);
+});
+
+test('a native double-click selects a word only after two unmodified stationary mouse clicks',()=>{
+ const t=setup({mode:'inline',scale:2}),shell=new Element();
+ shell.append=()=>{};
+ shell.getBoundingClientRect=()=>({left:30,top:50});
+ const line={text:'First row',x:20,y:60,width:100,height:12};
+ const page={shell,lines:[line],number:2};
+ const edits=[],moves=[],objectEdits=[];
+ t.c.inlineEdit=(...args)=>{edits.push(args);return (x,y)=>{moves.push([x,y]);return true}};
+ t.c.selectHits=(...args)=>objectEdits.push(args);
+ t.c.bindPage(t.c.view,page);
+ const hit=t.generated[0],down={...t.event,pointerType:'mouse',clientX:90,clientY:180};
+ const click=(event=down,release=event)=>{
+   hit.onpointerdown(event);
+   shell.events.get('pointerup')?.(release);
+ };
+ click();click({...down,clientX:92});
+ hit.ondblclick({...down,clientX:92});
+ assert.deepEqual(edits.splice(0),[
+   [line,page,30,{extend:undefined,drag:true}],
+   [line,page,31,{extend:undefined,drag:true}],
+   [line,page,31,{word:true}],
+ ]);
+ for(const modifier of ['shiftKey','ctrlKey','metaKey','altKey']){
+   click({...down,[modifier]:true});click();
+   hit.ondblclick(down);
+ }
+ click(down,{...down,ctrlKey:true});click();
+ hit.ondblclick(down);
+ click(down,{...down,clientX:130});click();
+ hit.ondblclick(down);
+ assert.equal(edits.some(args=>args[3].word),false);
+ assert.deepEqual(moves,[[50,65]]);
+ t.state.mode='select';
+ hit.ondblclick(down);
+ assert.deepEqual(objectEdits,[[[line],2,true]]);
 });
 
 test('a removed PDF page cancels its held text selection',()=>{

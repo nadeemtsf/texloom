@@ -134,6 +134,41 @@ mod tests {
         );
         assert!(result.starts_with('\u{feff}'));
     }
+
+    #[test]
+    fn inline_punctuation_variant_controls_planning_against_the_same_source_range() {
+        let main = "\\documentclass{article}\n\\begin{document}\n\\input{chapter}\n\\end{document}";
+        let chapter = "Literal A--B.\r\n";
+        let project = InlineProjectRequest {
+            main: "main.tex".into(),
+            sources: BTreeMap::from([
+                ("main.tex".into(), main.into()),
+                ("chapter.tex".into(), chapter.into()),
+            ]),
+        };
+        let ranges = project_inline_flows(&project).unwrap();
+        assert_eq!(ranges[0].file, "chapter.tex");
+        let flow = &ranges[0].primary;
+        assert_eq!(flow.text, "Literal A–B.");
+        assert_eq!(flow.literal_text.as_deref(), Some("Literal A--B."));
+
+        let request = |origin| serde_json::from_value(json!({
+            "sources": project.sources, "main": "main.tex", "file": "chapter.tex",
+            "action": "edit_plain_flow", "id": "literal-dashes", "plain": true,
+            "selection": flow.range, "expected": flow.expected, "content": "Literal A-B.",
+            "inline_origin": origin,
+        })).unwrap();
+        let literal = request(json!({"page": 1, "x": 1.0, "y": 1.0, "literal_punctuation": true}));
+        let standard = request(json!({"page": 1, "x": 1.0, "y": 1.0}));
+        let literal_plan = plan_direct_text(&literal).unwrap();
+        assert_eq!(literal_plan.sources["main.tex"], main);
+        assert_eq!(literal_plan.sources["chapter.tex"], "Literal A-B.\r\n");
+        assert_eq!(plan_direct_text(&standard).unwrap().sources["chapter.tex"], "Literal A{}-{}B.\r\n");
+
+        let mut stale = literal;
+        stale.sources.insert("chapter.tex".into(), "Literal AA-B.\r\n".into());
+        assert!(plan_direct_text(&stale).err().unwrap().contains("source changed"));
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -185,6 +220,9 @@ pub struct InlineOrigin {
     pub page: usize,
     pub x: f64,
     pub y: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature="typegen", ts(optional))]
+    pub literal_punctuation: Option<bool>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -346,6 +384,12 @@ pub struct InlineRangeView {
     pub text: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature="typegen", ts(optional))]
+    pub partial_start: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature="typegen", ts(optional))]
+    pub literal_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature="typegen", ts(optional))]
     pub numbered_heading: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature="typegen", ts(optional))]
@@ -369,11 +413,14 @@ pub struct InlineProjectRequest {
 
 fn inline_range(source:&str, editor:&EditorProjection, flow:texloom_core::inline_flow::InlineFlow)
     -> Result<InlineRangeView> {
+    let literal_text = texloom_core::inline_flow::literal_inline_text(source, &flow);
     Ok(InlineRangeView {
         range: [editor.editor_offset(flow.range.start).map_err(fail)?,
                 editor.editor_offset(flow.range.end).map_err(fail)?],
         expected: source[flow.range].to_owned(),
         text: flow.text,
+        partial_start: flow.partial_start.then_some(true),
+        literal_text,
         numbered_heading: flow.heading.map(|heading| heading.numbered),
         list_item: flow.list_item.then_some(true),
     })
@@ -464,6 +511,12 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
                     if flow.range==range {Some(flow)}
                     else {texloom_core::inline_flow::inline_paragraph_range(source,&flow,range.clone())}
                 }).ok_or("Select a current inline text flow with a unique project file")?;
+            let flow = if request.inline_origin.as_ref().is_some_and(|origin| origin.literal_punctuation == Some(true)) {
+                texloom_core::inline_flow::literal_inline_flow(source, &flow)
+                    .ok_or("The selected literal punctuation changed. Select it again.")?
+            } else {
+                flow
+            };
             let (updated, new_range) = match (&request.inline_format, request.content.as_deref()) {
                 (None, Some(draft)) => texloom_core::inline_flow::edit_inline_flow(source, &flow, draft)?,
                 (Some(format), None) => {

@@ -160,7 +160,12 @@ export function acceptWorkspaceReply(name, args, value) {
                 record(flow);
                 const heading = Object.hasOwn(flow, 'numbered_heading');
                 const item = Object.hasOwn(flow, 'list_item');
-                record(flow, ['range', 'expected', 'text', ...(heading ? ['numbered_heading'] : []), ...(item ? ['list_item'] : [])]);
+                const literal = Object.hasOwn(flow, 'literal_text');
+                const partial = Object.hasOwn(flow, 'partial_start');
+                record(flow, ['range', 'expected', 'text', ...(heading ? ['numbered_heading'] : []), ...(item ? ['list_item'] : []),
+                    ...(literal ? ['literal_text'] : []), ...(partial ? ['partial_start'] : [])]);
+                require(!literal || (nonempty(flow.literal_text) && flow.literal_text !== flow.text));
+                require(!partial || (!heading && !item && flow.partial_start === true));
                 require(!heading || typeof flow.numbered_heading === 'boolean');
                 require(!item || (!heading && flow.list_item === true));
                 require(Array.isArray(flow.range) && flow.range.length === 2 && text(flow.expected) && text(flow.text));
