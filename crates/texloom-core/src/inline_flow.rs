@@ -957,20 +957,21 @@ fn ambiguous_protected_edit(
     forward != reverse
 }
 
+fn control_word_letter(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'@'
+}
+
 fn separates_control_word(source: &str, range: &Range<usize>) -> bool {
-    let letter = |byte: u8| byte.is_ascii_alphabetic() || byte == b'@';
-    if !source
-        .as_bytes()
-        .get(range.end)
-        .is_some_and(|byte| letter(*byte))
-    {
-        return false;
-    }
-    let prefix = &source.as_bytes()[..range.start];
+    source.as_bytes().get(range.end).copied().is_some_and(control_word_letter)
+        && separates_control_word_at(source, range.start)
+}
+
+fn separates_control_word_at(source: &str, offset: usize) -> bool {
+    let prefix = &source.as_bytes()[..offset];
     let name = prefix
         .iter()
         .rev()
-        .take_while(|byte| letter(**byte))
+        .take_while(|byte| control_word_letter(**byte))
         .count();
     name > 0
         && prefix[..prefix.len() - name]
@@ -980,6 +981,79 @@ fn separates_control_word(source: &str, range: &Range<usize>) -> bool {
             .count()
             % 2
             == 1
+}
+
+/// Toggle one standard inline style on a contiguous range of literal text.
+pub fn format_inline_flow(
+    source: &str,
+    flow: &InlineFlow,
+    selection: Range<usize>,
+    style: &str,
+) -> Result<(String, Range<usize>)> {
+    let name = match style {
+        "bold" => r"\textbf",
+        "italic" => r"\textit",
+        _ => return Err("Choose bold or italic.".into()),
+    };
+    flow.text.get(selection.clone())
+        .filter(|text| !text.trim().is_empty() && !text.contains(['\n', '\t']))
+        .ok_or("Select text within one paragraph to format.")?;
+    if flow.heading.is_some() {
+        return Err("Format heading titles in the source editor.".into());
+    }
+    let mut offset = 0;
+    let mut covered = Vec::new();
+    for piece in &flow.pieces {
+        let end = offset + piece.text.len();
+        if offset < selection.end && end > selection.start {
+            let spelling = &source[piece.source.clone()];
+            if offset < selection.start || end > selection.end
+                || !literal_format_piece(spelling, &piece.text)
+            {
+                return Err("Select literal text without splitting a LaTeX command.".into());
+            }
+            covered.push(piece);
+        }
+        offset = end;
+    }
+    let first = covered.first().ok_or("The displayed selection changed.")?;
+    let last = covered.last().ok_or("The displayed selection changed.")?;
+    if covered.windows(2).any(|pair| pair[0].source.end != pair[1].source.start
+        || pair[0].style != pair[1].style)
+    {
+        return Err("Select text within a single formatting run.".into());
+    }
+    let mut range = first.source.start..last.source.end;
+    let existing = first.style.and_then(|wrapper| {
+        let (current, after) = command(source, wrapper);
+        (current == name).then_some((wrapper, after))
+    });
+    let replacement = if let Some((wrapper, after)) = existing {
+        let (argument, end) = argument(source, after)?;
+        if argument != range || &source[after..argument.start] != "{" {
+            return Err("Select the complete formatted run to remove its style.".into());
+        }
+        if source.as_bytes().get(range.start).copied().is_some_and(control_word_letter)
+            && separates_control_word_at(source, wrapper)
+        {
+            return Err("This style separates a LaTeX command from the selected text.".into());
+        }
+        range = wrapper..end;
+        source[argument].to_owned()
+    } else {
+        format!("{name}{{{}}}", &source[range.clone()])
+    };
+    let mut updated = source.to_owned();
+    updated.replace_range(range, &replacement);
+    let end = flow.range.end + updated.len() - source.len();
+    Ok((updated, flow.range.start..end))
+}
+
+fn literal_format_piece(source: &str, rendered: &str) -> bool {
+    (source == rendered && rendered.chars().count() == 1)
+        || (rendered == " " && source.bytes().all(|byte| byte.is_ascii_whitespace()))
+        || (rendered.chars().count() == 1 && source.starts_with('\\')
+            && escape_text(rendered) == source)
 }
 
 /// Applies display edits while leaving source-only formatting and untouched separators in place.
@@ -1089,6 +1163,47 @@ mod tests {
     use super::*;
 
     const EXAMPLE: &str = include_str!("../../../resources/main.tex");
+
+    #[test]
+    fn inline_format_preserves_exact_text_and_source_separators() {
+        let source = "\\begin{document}\r\nBefore café \\& notes.\r\n\r\nNext.\r\n\\end{document}";
+        let phrase = "café &";
+        let flow = inline_flows(source).remove(0);
+        let start = flow.text.find(phrase).unwrap();
+        let selection = start..start + phrase.len();
+        let (bold, body) = format_inline_flow(source, &flow, selection.clone(), "bold").unwrap();
+        assert_eq!(bold, source.replace("café \\&", "\\textbf{café \\&}"));
+        let formatted = inline_flows(&bold).remove(0);
+        assert_eq!(formatted.range, body);
+        assert_eq!(formatted.text, flow.text);
+        let (restored, _) = format_inline_flow(&bold, &formatted, selection, "bold").unwrap();
+        assert_eq!(restored, source);
+    }
+
+    #[test]
+    fn inline_format_respects_literal_and_style_boundaries() {
+        let source = r"\newcommand{\Name}{Jon}
+\begin{document}
+Before \Name{} and \textbf{important} notes.
+\end{document}";
+        let flow = inline_flows(source).remove(0);
+        let selected = |word: &str| {
+            let start = flow.text.find(word).unwrap();
+            start..start+word.len()
+        };
+        assert!(format_inline_flow(source, &flow, selected("Jon"), "bold").is_err());
+        assert!(format_inline_flow(source, &flow, selected("important notes"), "italic").is_err());
+        assert!(format_inline_flow(source, &flow, selected("port"), "bold").is_err());
+        let (italic, _) = format_inline_flow(source, &flow, selected("important"), "italic").unwrap();
+        assert_eq!(italic, source.replace("important", r"\textit{important}"));
+        let combined = r"\newcommand{\Name}{Jon}
+\begin{document}
+\Name\textbf{notes}
+\end{document}";
+        let flow = inline_flows(combined).remove(0);
+        let start = flow.text.find("notes").unwrap();
+        assert!(format_inline_flow(combined, &flow, start..start+5, "bold").is_err());
+    }
 
     fn update(source: &str, prefix: &str, text: &str) -> String {
         let flow = inline_flows(source)

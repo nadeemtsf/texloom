@@ -1276,3 +1276,70 @@ fn inline_list_item_real_engine_workflow() {
         assert_eq!(backend.document_history(id, accepted.revision, false).unwrap().sources, sources(&source));
     }
 }
+
+#[test]
+#[ignore = "requires the pinned native PDFium verifier and three local TeX engines"]
+fn inline_format_real_engine_workflow() {
+    for (engine, style, command, preamble) in [
+        ("pdflatex", "bold", r"\textbf", ""),
+        ("xelatex", "italic", r"\textit", ""),
+        ("lualatex", "bold", r"\textbf", ""),
+        ("pdflatex", "bold", r"\textbf", "\\renewcommand{\\textbf}[1]{#1}\n"),
+    ] {
+        let source = format!(
+            "\\documentclass{{article}}\n\\usepackage{{lmodern,microtype}}\n{preamble}\
+             \\begin{{document}}\nBefore the edit.\n\nFormat these words.\n\n\
+             After the edit.\n\\end{{document}}\n"
+        );
+        let expected = source.replace("these words", &format!("{command}{{these words}}"));
+        let mut fixture = Fixture::new(&source);
+        prepare_test_verifier(&mut fixture);
+        let path = fixture.root.join("project/main.tex").to_string_lossy().into_owned();
+        let backend = &fixture.backend;
+        let project = backend.open_project_with_profile(Some(path.clone()), Some(ProjectProfile {
+            schema: 1, main: "main.tex".into(), engine: engine.into(),
+        })).unwrap();
+        let id = &project.id;
+        let baseline = backend.compile_document(id, 0, None, None, 1).unwrap();
+        assert!(baseline.ok && baseline.verification_eligible, "{engine}: {}", baseline.log);
+        let artifact = backend.layout_build(&baseline.build_id).unwrap();
+        let before = backend.inspect_layout(&artifact, None, &Cancellation::default()).unwrap();
+        let flow = visual::inline_flows(&source).unwrap().into_iter()
+            .find(|flow| flow.text.contains("Format these words")).unwrap();
+        let initial = flow.text.chars().next().unwrap().to_string();
+        let first = before.view.glyphs.iter().find(|glyph| glyph.text == initial).unwrap();
+        let start = flow.text.find("these words").unwrap();
+        let end = start + "these words".len();
+        let request: ObjectEditRequest = serde_json::from_value(json!({
+            "sources":project.sources, "main":"main.tex", "file":"main.tex",
+            "action":"edit_plain_flow", "id":"inline-format", "selection":flow.range,
+            "expected":flow.expected, "plain":true,
+            "inline_format":{"start":start,"end":end,"style":style},
+            "inline_origin":{"page":first.page+1,"x":first.bounds.x,
+                "y":first.bounds.y+first.bounds.height/2.0},
+        })).unwrap();
+        let plan = visual::plan_object_edit(request.clone()).unwrap();
+        assert_eq!(plan.sources, sources(&expected));
+        let prepared = backend.document_prepare_visual(
+            id, 0, plan.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
+        ).unwrap();
+        let compiled = backend.compile_document(id, 0, Some(&prepared.token), None, 2);
+        if !preamble.is_empty() {
+            assert!(compiled.err().unwrap().contains("did not change the appearance"));
+            assert_eq!(backend.document_snapshot(id).unwrap().sources, sources(&source));
+            continue;
+        }
+        let result = compiled
+            .unwrap_or_else(|error| panic!("{engine} formatting proof: {error}"));
+        assert!(result.ok && result.verification_eligible, "{engine}: {}", result.log);
+        let artifact = backend.layout_build(&result.build_id).unwrap();
+        let after = backend.inspect_layout(&artifact, None, &Cancellation::default()).unwrap();
+        assert!(before.view.glyphs.iter().zip(&after.view.glyphs).all(|(a,b)| a.text == b.text));
+        assert_eq!(before.view.glyphs.len(), after.view.glyphs.len());
+        assert_ne!(before.view.rasters[0].pixels, after.view.rasters[0].pixels);
+        let accepted = backend.document_commit(id, &prepared.token, &result.build_id).unwrap();
+        assert_eq!(accepted.sources, sources(&expected));
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+        assert_eq!(backend.document_history(id, accepted.revision, false).unwrap().sources, sources(&source));
+    }
+}

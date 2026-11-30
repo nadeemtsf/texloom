@@ -120,6 +120,7 @@ mod tests {
             neighbor: None,
             before_neighbor: false,
             inline_origin: None,
+            inline_format: None,
         };
         let plan = plan_object_edit(request).unwrap();
         let result = &plan.sources["main.tex"];
@@ -165,6 +166,17 @@ pub struct ObjectEditRequest {
     pub before_neighbor: bool,
     #[serde(default)]
     pub inline_origin: Option<InlineOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature="typegen", ts(optional))]
+    pub inline_format: Option<InlineFormat>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[cfg_attr(feature="typegen",derive(ts_rs::TS))]
+pub struct InlineFormat {
+    start: usize,
+    end: usize,
+    style: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -417,6 +429,9 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
     }
     let dx = request.dx.unwrap_or(0.0);
     let dy = request.dy.unwrap_or(0.0);
+    if request.inline_format.is_some() && request.action != "edit_plain_flow" {
+        return Err("Apply formatting through the PDF text selection.".into());
+    }
     if request.action != "move_source" && (dx != 0.0 || dy != 0.0) {
         return Err("Change text and position in separate operations".into());
     }
@@ -440,7 +455,6 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
             let range = projection.source_offset(start).map_err(fail)?
                 ..projection.source_offset(end).map_err(fail)?;
             let old = request.expected.as_deref().ok_or("Missing selected text")?;
-            let draft = request.content.as_deref().ok_or("Enter the edited text")?;
             if source.get(range.clone()) != Some(old) {
                 return Err("The selected source changed. Select it again.".into());
             }
@@ -450,7 +464,16 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
                     if flow.range==range {Some(flow)}
                     else {texloom_core::inline_flow::inline_paragraph_range(source,&flow,range.clone())}
                 }).ok_or("Select a current inline text flow with a unique project file")?;
-            let (updated, new_range) = texloom_core::inline_flow::edit_inline_flow(source, &flow, draft)?;
+            let (updated, new_range) = match (&request.inline_format, request.content.as_deref()) {
+                (None, Some(draft)) => texloom_core::inline_flow::edit_inline_flow(source, &flow, draft)?,
+                (Some(format), None) => {
+                    let visible = EditorProjection::new(&flow.text);
+                    let selection = visible.source_offset(format.start).map_err(fail)?
+                        ..visible.source_offset(format.end).map_err(fail)?;
+                    texloom_core::inline_flow::format_inline_flow(source, &flow, selection, &format.style)?
+                }
+                _ => return Err("Choose either a text edit or a style change.".into()),
+            };
             heading = flow.heading;
             list_item = flow.list_item;
             let before = mark_inline_flow(request, source, range, heading, list_item)?;

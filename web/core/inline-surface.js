@@ -68,21 +68,24 @@ export class InlineSurface {
     const anchor=selection.isCollapsed?head:offset(selection.anchorNode,selection.anchorOffset);
     return head>=0&&anchor>=0?{anchor,head}:null;
   }
-  select(offset,row) {
-    const node=this.element,selection=node.ownerDocument.getSelection();
-    this.preferredRow=row;
-    node.focus({preventScroll:true});
-    const range=document.createRange();
+  textPosition(offset) {
+    const node=this.element;
     for(const block of node.children){
       const length=block.textContent.length;
       if(offset>length){offset-=length+1;continue}
       const walker=document.createTreeWalker(block,NodeFilter.SHOW_TEXT);
       let text;
       while((text=walker.nextNode())&&offset>text.length)offset-=text.length;
-      range.setStart(text||block,text?offset:0);range.collapse(true);
-      selection.removeAllRanges();selection.addRange(range);return;
+      return text?[text,offset]:[block,0];
     }
-    range.selectNodeContents(node);range.collapse(false);selection.removeAllRanges();selection.addRange(range);
+    return [node,node.childNodes.length];
+  }
+  select(offset,row,anchor=offset) {
+    const node=this.element,selection=node.ownerDocument.getSelection();
+    this.preferredRow=row;
+    node.focus({preventScroll:true});
+    const head=this.textPosition(offset),start=anchor===offset?head:this.textPosition(anchor);
+    selection.setBaseAndExtent(...start,...head);
   }
   initialize(entry,scale) {
     const node=this.element,fragment=document.createDocumentFragment(),rows=entry.rows;

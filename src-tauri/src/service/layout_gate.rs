@@ -54,6 +54,7 @@ enum Policy {
         displacement: Option<(f64, f64)>,
         origin: Option<visual::InlineOrigin>,
         list_item: bool,
+        style_change: bool,
     },
 }
 /// Retained only inside the pending native transaction. Artifacts are pinned
@@ -164,6 +165,7 @@ impl Plan {
                         displacement: plan.displacement,
                         origin,
                         list_item: plan.list_item,
+                        style_change: request.inline_format.is_some(),
                     })
                 } else {
                     let planned = visual::plan_object_edit(request.clone())?;
@@ -337,6 +339,7 @@ struct InlineEvidence {
     graphics: usize,
     targets: usize,
     origin: Option<InlineOriginEvidence>,
+    target_page_raster: Option<(usize, verification::RasterDigest)>,
 }
 impl InlineEvidence {
     fn verify_origin(&self, origin: &visual::InlineOrigin) -> Result<()> {
@@ -546,6 +549,10 @@ impl Backend {
                     evidence.origin = InlineOriginEvidence::from_window(&marked.view.glyphs, start);
                     if let Some(origin_evidence) = &mut evidence.origin {
                         origin_evidence.list_label = label;
+                        let page = origin_evidence.page;
+                        let raster = ordinary.view.rasters.get(page - start - 1)
+                            .ok_or("The target page raster is missing")?;
+                        evidence.target_page_raster = Some((page, raster.pixels.clone()));
                     }
                     if let Some(origin) = origin { evidence.verify_origin(origin)?; }
                 }
@@ -623,7 +630,7 @@ impl Backend {
                 verify_reorder_order(new_order.iter().map(|index| bounds[*index].1))?;
                 private_builds.extend([before, after]);
             }
-            Policy::DirectText { marker, before_probe, after_probe, origin: Some(origin), list_item, .. } => {
+            Policy::DirectText { marker, before_probe, after_probe, origin: Some(origin), list_item, style_change, .. } => {
                 let sources = before_probe.as_ref().ok_or("The inline edit is missing its source proof")?;
                 let retained = plan.baseline.inline_probe.get().filter(|probe| {
                     probe.marker == *marker
@@ -679,6 +686,12 @@ impl Backend {
                 )?;
                 if before.outside != after.outside || before.graphics != after.graphics {
                     return Err("Text or graphics outside the edited passage changed".into());
+                }
+                if *style_change && (before.target_page_raster.is_none()
+                    || after.target_page_raster.is_none()
+                    || before.target_page_raster == after.target_page_raster)
+                {
+                    return Err("This style did not change the appearance of the selected text.".into());
                 }
                 inline_probe = next.map(|build| RetainedInlineProbe {
                     build,
