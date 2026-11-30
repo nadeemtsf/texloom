@@ -1,6 +1,6 @@
 // Map the text that TeX actually painted to UTF-16 positions in the native
 // source projection. Each offset is a caret boundary, including soft wraps.
-const space = character => character === ' ' || character === '\t';
+const space = character => character === ' ' || character === '\t' || character === '\u00a0';
 const whitespace = character => space(character) || character === '\n';
 const ligatures = {'ﬀ':'ff','ﬁ':'fi','ﬂ':'fl','ﬃ':'ffi','ﬄ':'ffl'};
 const quotes = {'’':"'", '‘':'`'};

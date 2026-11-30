@@ -1288,7 +1288,7 @@ fn inline_format_real_engine_workflow() {
     ] {
         let source = format!(
             "\\documentclass{{article}}\n\\usepackage{{lmodern,microtype}}\n{preamble}\
-             \\begin{{document}}\nBefore the edit.\n\nFormat these words.\n\n\
+             \\begin{{document}}\nBefore the edit at 256~MiB over 2\\textendash{{}}4 pages.\n\nFormat these words.\n\n\
              After the edit.\n\\end{{document}}\n"
         );
         let expected = source.replace("these words", &format!("{command}{{these words}}"));
@@ -1308,8 +1308,9 @@ fn inline_format_real_engine_workflow() {
             .find(|flow| flow.text.contains("Format these words")).unwrap();
         let initial = flow.text.chars().next().unwrap().to_string();
         let first = before.view.glyphs.iter().find(|glyph| glyph.text == initial).unwrap();
-        let start = flow.text.find("these words").unwrap();
-        let end = start + "these words".len();
+        let byte_start = flow.text.find("these words").unwrap();
+        let start = flow.text[..byte_start].encode_utf16().count();
+        let end = start + "these words".encode_utf16().count();
         let request: ObjectEditRequest = serde_json::from_value(json!({
             "sources":project.sources, "main":"main.tex", "file":"main.tex",
             "action":"edit_plain_flow", "id":"inline-format", "selection":flow.range,

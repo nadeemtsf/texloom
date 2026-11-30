@@ -70,3 +70,15 @@ test('a wrapped item with a merged PDF label starts at its continuation column',
   assert.equal(index.byLine.get(second).entry,match.entry);
  }
 });
+
+test('typeset spacing maps to the authored nonbreaking separator',()=>{
+ const file='main.tex',source='Limit 256~MiB.',text='Limit 256\u00a0MiB.';
+ const primary={range:[0,source.length],expected:source,text};
+ for(const separator of [' ','\u00a0']){
+  const line={page:1,x:30,y:61,width:85,height:14,text:'Limit 256'+separator+'MiB.'};
+  const index=buildInlineIndex({pages:[{number:1,lines:[line]}]},[{file,primary,paragraphs:[]}],{[file]:source});
+  const match=index.byLine.get(line);
+  assert.equal(match.entry.text,text);
+  assert.equal(match.row.offsets[10],10);
+ }
+});

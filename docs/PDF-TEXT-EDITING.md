@@ -25,6 +25,8 @@ Type in PDF supports long projects and uniquely mapped prose in literal project-
 
 Character edits that fit on a mapped line display a draft at the compiled baseline and leave the neighboring PDF lines in place. Edits that change line breaks or need more room use the multiline draft before TeX publishes the verified layout.
 
+Supported text can contain LaTeX nonbreaking spaces such as `256~MiB` and explicit dash or quotation commands. Editing nearby characters retains the original spacing and punctuation commands in the source.
+
 Run the packaged Windows pointer, typing, join, Undo and Save regression with Node from the repository root. Supply the path to the executable in a complete portable build. Test documents and results go under `artifacts/native-pdf-typing/`.
 
 ```powershell
