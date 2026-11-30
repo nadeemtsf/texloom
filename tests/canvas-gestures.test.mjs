@@ -101,8 +101,50 @@ test('Ctrl-click on a typeset line routes to source navigation without creating 
  assert.deepEqual(navigations,[[line,page,20]]);
  assert.equal(edits.length,0);
  hit.onclick({...t.event,clientX:150});
- assert.deepEqual(edits,[[line,page,60]]);
+ assert.deepEqual(edits,[[line,page,60,{extend:undefined}]]);
  assert.equal(navigations.length,1);
+});
+
+test('dragging PDF text uses document coordinates, keeps the anchor and suppresses the release click',()=>{
+ const t=setup({mode:'inline',scale:2}),shell=new Element();
+ shell.append=()=>{};
+ shell.getBoundingClientRect=()=>({left:30,top:50});
+ const line={text:'First row',x:20,y:60,width:100,height:12};
+ const page={shell,lines:[line],number:2};
+ const starts=[],ends=[];
+ t.c.inlineEdit=(...args)=>{starts.push(args);return (x,y)=>{ends.push([x,y]);return true}};
+ t.c.bindPage(t.c.view,page);
+ const hit=t.generated[0];
+ const down={...t.event,pointerType:'mouse',clientX:72,clientY:174,shiftKey:true};
+ hit.onpointerdown(down);
+ assert.equal(shell.capture,down.pointerId);
+ assert.deepEqual(starts,[[line,page,21,{extend:true,drag:true}]]);
+ shell.events.get('pointermove')({...down,clientX:73});
+ assert.equal(ends.length,0);
+ shell.events.get('pointermove')({...down,clientX:150,clientY:216});
+ shell.events.get('pointerup')({...down,clientX:170,clientY:220});
+ hit.onclick({...down,detail:1,clientX:170,clientY:220});
+ assert.deepEqual(ends,[[60,83],[70,85]]);
+ assert.equal(starts.length,1);
+ assert.equal(shell.events.size,1);
+ assert.equal(t.c.cancelGesture,null);
+});
+
+test('a removed PDF page cancels its held text selection',()=>{
+ const t=setup({mode:'inline'}),shell=new Element();
+ shell.append=()=>{};
+ shell.querySelectorAll=()=>[];
+ shell.getBoundingClientRect=()=>({left:0,top:0});
+ const line={text:'First row',x:20,y:60,width:100,height:12};
+ const page={shell,lines:[line],number:1};
+ t.c.inlineEdit=()=>()=>true;
+ t.c.bindPage(t.c.view,page);
+ const hit=t.generated[0];
+ hit.onpointerdown({...t.event,pointerType:'mouse'});
+ assert.equal(shell.events.size,5);
+ t.c.unbindPage(shell);
+ assert.equal(shell.events.size,0);
+ assert.equal(t.c.cancelGesture,null);
 });
 test('selecting the verified movable object restores keyboard focus after a PDF publication',()=>{
  const t=setup(),object={id:'text-current',kind:'object',page:1};

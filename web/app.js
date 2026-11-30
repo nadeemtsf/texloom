@@ -208,7 +208,7 @@ function updateControls(){
   if(timing.textContent!==label)timing.textContent=label;
   $('pages').classList.toggle('stale',state.revision!==state.compiled||state.busy);
   $('selection-hint').textContent=inlineEditContext?.error||(state.mode==='read'?'Drag over text to highlight and copy it.':
-    state.mode==='inline'?'Click in the PDF text to type.':
+    state.mode==='inline'?'Click to type. Drag to select text.':
     state.result&&!state.result.objects?.length?
       'Click text to select it. Shift-click or draw a box for a group.':
       'Select text or an object. Drag its frame; double-click to edit.');
@@ -971,7 +971,7 @@ function closeInlineEdit(context){
   editorReadOnly();updateControls();
 }
 
-function openInlineEdit(line,page,x){
+function openInlineEdit(line,page,x,{extend=false,drag=false}={}){
   if(!(fresh()||inlineTransaction&&state.revision===state.compiled)||state.mode!=='inline')return;
   const index=state.view.inlineIndex,mapped=index?.byLine.get(line.originalLine||line);
   if(!mapped)return toast(index?.error||'This text is read-only in the PDF. Ctrl+click to find its source line.');
@@ -1013,9 +1013,33 @@ function openInlineEdit(line,page,x){
   inlineEditContext=context;
   const offset=context.surface.offsetAt(row,x);
   if(offset===null)return;
-  context.surface.select(Math.min(offset,context.surface.value.length),row);
-  context.surface.drawSelection();
+  const {surface}=context;
+  const head=Math.min(offset,surface.value.length);
+  const anchor=(extend&&document.activeElement===surface.element?surface.selection?.anchor:undefined)??head;
+  surface.select(head,row,anchor);
+  surface.drawSelection();
   editorReadOnly();updateControls();
+  if(!drag)return;
+  const initialView=state.view,initialRevision=state.revision;
+  let lastHead=head,lastRow=row;
+  return (x,y)=>{
+    if(state.view!==initialView||!inlineSessions.has(context)||context.entry!==entry||
+        state.revision!==initialRevision||state.opening||state.mode!=='inline'||
+        state.previewZooming||document.activeElement!==surface.element)return false;
+    const rows=surface.draftRows||entry.rows;
+    const distance=row=>Math.abs(y-(row.line.y+row.line.height/2));
+    const target=rows.reduce((nearest,row)=>distance(row)<distance(nearest)?row:nearest);
+    const offset=surface.offsetAt(target,x);
+    if(offset!==null){
+      const next=Math.min(offset,surface.value.length);
+      if(next!==lastHead||target!==lastRow){
+        lastHead=next;lastRow=target;
+        surface.select(next,target,anchor);
+        surface.drawSelection();
+      }
+    }
+    return true;
+  };
 }
 
 function inlineKeydown(event,context){
