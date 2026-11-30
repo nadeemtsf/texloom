@@ -693,12 +693,12 @@ async function commitSources(sources,{file=state.file,policy=null,operation=null
     }
   }
 }
-async function textOperation(selection,{dx,dy,content,literalEdits,spacingEdits,plain=false,detach=false,inlinePolicy=null}={},trace=diagnostics.begin('text-edit')){
+async function textOperation(selection,{dx,dy,content,literalEdits,spacingEdits,plain=false,detach=false,inlinePolicy=null,inlineFormat=null}={},trace=diagnostics.begin('text-edit')){
   if(!fresh()){trace?.finish('refused');return toast('Compile the current source before changing the canvas.')}
   if(selection.kind==='source'&&state.sources[selection.file]!==selection.expected_source){trace?.finish('stale');return toast('That source selection changed. Select it again.')}
   const identity=sessionIdentity(state),id=selection.kind==='object'?selection.id:'text-'+crypto.randomUUID().slice(0,8);
   if((literalEdits||spacingEdits)&&!literalEdits?.length&&!spacingEdits?.length){trace?.finish('refused');return true}
-  const isEdit=content!==undefined||literalEdits!==undefined||spacingEdits!==undefined;
+  const isEdit=content!==undefined||literalEdits!==undefined||spacingEdits!==undefined||inlineFormat!==null;
   const direct=selection.kind==='source';
   const action=inlinePolicy?'edit_plain_flow':detach?'detach':direct?(isEdit?'replace_source':'move_source'):isEdit?'edit':'move';
   let accepted=false;
@@ -707,6 +707,7 @@ async function textOperation(selection,{dx,dy,content,literalEdits,spacingEdits,
       action,id,selection:selection.kind==='source'?[selection.start,selection.end]:null,
       expected:selection.content,
       inline_origin:inlinePolicy?{page:inlinePolicy.page,x:inlinePolicy.line.x,y:inlinePolicy.line.baseline-inlinePolicy.line.height*0.35}:null,
+      ...(inlineFormat?{inline_format:inlineFormat}:{}),
       dx:dx??selection.dx??0,dy:dy??selection.dy??0,content:content??null,literal_edits:literalEdits??null,spacing_edits:spacingEdits??null,plain};
     const plan=await invoke('plan_text_object',{request});
     trace?.mark('planned');
@@ -1019,6 +1020,20 @@ function openInlineEdit(line,page,x){
 
 function inlineKeydown(event,context){
   if(event.isComposing||context.composing)return;
+  const shortcut=(event.ctrlKey||event.metaKey)&&!event.altKey&&!event.shiftKey;
+  const key=event.key.toLowerCase();
+  if(shortcut&&(key==='b'||key==='i')){
+    event.preventDefault();
+    const {surface}=context,selection=surface.selection;
+    if(!selection||selection.anchor===selection.head)return toast('Select the PDF text to format.');
+    if(hasInlineDrafts())return toast('Let the current PDF edit finish before formatting.');
+    const start=Math.min(selection.anchor,selection.head),end=Math.max(selection.anchor,selection.head);
+    if(surface.caretBoundaries&&(!surface.caretBoundaries.has(start)||!surface.caretBoundaries.has(end))){
+      return toast('Select complete characters to format.');
+    }
+    void flushInlineEdit(context,{start,end,style:key==='b'?'bold':'italic'});
+    return;
+  }
   if(event.key==='Enter'&&context.entry.listItem&&!event.ctrlKey&&!event.metaKey&&!event.altKey){
     event.preventDefault();
     return toast('Use the source editor to add or split list items.');
@@ -1064,7 +1079,7 @@ function queueInlineEdit(context){
   if(context.surface.value.trim()||document.activeElement!==context.surface.element)
     context.timer=setTimeout(()=>flushInlineEdit(context),650);
 }
-async function flushInlineEdit(context){
+async function flushInlineEdit(context,format=null){
   clearTimeout(context.timer);
   // Serialize source transactions. All active surfaces remain editable while
   // older drafts are being compiled and independently verified.
@@ -1072,7 +1087,8 @@ async function flushInlineEdit(context){
   if(!inlineSessions.has(context))return true;
   if(context.composing)return false;
   const entry=context.entry,text=context.surface.value;
-  if(text===entry.text)return true;
+  if(format&&text!==entry.text)return false;
+  if(!format&&text===entry.text)return true;
   if(!fresh()||state.sources[entry.file]!==entry.expected_source){
     context.error='The source changed. Your draft is still on the page.';updateControls();return false;
   }
@@ -1080,8 +1096,9 @@ async function flushInlineEdit(context){
   const policy={kind:'inline-text',file:entry.file,page:entry.page,line:line.originalLine||line,start:entry.start,text};
   context.inFlight=true;
   inlineTransaction=(async()=>{
-    if(!await textOperation(entry,{content:text,plain:true,inlinePolicy:policy})){
-      context.error='Texloom could not verify this edit. Your draft is still on the page.';return false;
+    if(!await textOperation(entry,{content:format?undefined:text,plain:true,inlinePolicy:policy,inlineFormat:format})){
+      if(!format)context.error='Texloom could not verify this edit. Your draft is still on the page.';
+      return false;
     }
     const source=state.sources[entry.file],delta=editorText(source).length-editorText(entry.expected_source).length;
     for(const other of inlineSessions){
@@ -1095,14 +1112,25 @@ async function flushInlineEdit(context){
         other.error='The edited passage moved outside its mapped page. Your draft is still available.';
         continue;
       }
-      const surface=other.surface,oldFonts=old.rows.flatMap(r=>r.line.runs),newFonts=next.rows.flatMap(r=>r.line.runs);
+      const surface=other.surface,page=state.view.pages.find(p=>p.number===next.page);
+      if(format&&other===context&&surface.value===text){
+        const selection=document.activeElement===surface.element?surface.selection:null;
+        other.entry=next;
+        surface.initialize(next,state.view.scale);
+        surface.position(page,next,state.view.scale,surfaceElements.scroller);
+        if(selection){
+          surface.select(selection.head,surface.rowAt(selection.head),selection.anchor);
+          surface.drawSelection();
+        }
+        continue;
+      }
+      const oldFonts=old.rows.flatMap(r=>r.line.runs),newFonts=next.rows.flatMap(r=>r.line.runs);
       const fonts=new Map(oldFonts.map((run,i)=>[run.font,newFonts[i]?.font]));
       for(const span of surface.element.querySelectorAll?.('span')||[]){
         const oldFont=span.style.fontFamily.split(',')[0].replaceAll('"','').trim(),font=fonts.get(oldFont);
         if(font)span.style.fontFamily=JSON.stringify(font)+', serif';
       }
       other.entry=next;
-      const page=state.view.pages.find(p=>p.number===next.page);
       other.surface.position(page,next,state.view.scale,surfaceElements.scroller);
     }
     return !inlineSessions.has(context)||context.entry!==entry;

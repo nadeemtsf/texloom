@@ -138,7 +138,7 @@ export type AdapterParameter = { key: string, label: string, value: string, reas
 
 export type AdapterPlan = { sources: { [key in string]?: string }, file: string, };
 
-export type ObjectEditRequest = { sources: { [key in string]?: string }, main: string, file: string, action: string, id: string, selection: [number, number] | null, expected: string | null, dx: number | null, dy: number | null, content: string | null, plain: boolean, literal_edits: Array<LiteralEditRequest> | null, spacing_edits: Array<SpacingEditRequest> | null, neighbor: [number, number] | null, before_neighbor: boolean, inline_origin: InlineOrigin | null, };
+export type ObjectEditRequest = { sources: { [key in string]?: string }, main: string, file: string, action: string, id: string, selection: [number, number] | null, expected: string | null, dx: number | null, dy: number | null, content: string | null, plain: boolean, literal_edits: Array<LiteralEditRequest> | null, spacing_edits: Array<SpacingEditRequest> | null, neighbor: [number, number] | null, before_neighbor: boolean, inline_origin: InlineOrigin | null, inline_format?: InlineFormat, };
 
 export type ObjectPlan = { sources: { [key in string]?: string }, object_id: string, file: string, operation: string, };
 
@@ -153,6 +153,8 @@ export type SpacingView = { id: number, value: number | null, unit: string, sour
 export type TextEditModel = { runs: Array<LiteralRunView>, protected: Array<string>, spacing: Array<SpacingView>, };
 
 export type VisualOperation = { "kind": "adapter", request: AdapterRequest, } | { "kind": "text", request: ObjectEditRequest, };
+
+export type InlineFormat = { start: number, end: number, style: string, };
 
 export type InlineOrigin = { page: number, x: number, y: number, };
 

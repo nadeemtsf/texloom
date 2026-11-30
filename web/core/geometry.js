@@ -18,7 +18,9 @@ export function normalizedRectangle(a,b) {return {x:Math.min(a.x,b.x),y:Math.min
 /** Preserve columns and separate fragments interrupted by a large horizontal gap. */
 export function groupTextRuns(runs,page) {
   const lines=[];
-  for(const run of [...runs].sort((a,b)=>a.y-b.y||a.x-b.x)) {
+  // Font ascents can differ on a single baseline. Read its fragments left to
+  // right so punctuation is joined after the styled run next to it.
+  for(const run of [...runs].sort((a,b)=>a.baseline-b.baseline||a.x-b.x)) {
     if(!run.text.trim()||run.width<=0||run.height<=0)continue;
     const line=lines.find(l=>Math.abs(l.baseline-run.baseline)<=Math.max(1,Math.min(l.height,run.height)*0.25) && run.x<=l.x+l.width+Math.max(12,run.height*1.5) && run.x+run.width>=l.x-2);
     if(line){const bounds=union([line,run]);Object.assign(line,bounds);line.runs.push(run);line.text=line.runs.sort((a,b)=>a.x-b.x).map(r=>r.text).join(' ')}
