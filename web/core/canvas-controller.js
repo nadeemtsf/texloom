@@ -40,17 +40,26 @@ export class CanvasController {
   bindPage(view,page) {
     const {shell,lines,number}=page;
     if(this.pageHandlers.has(shell))return;
+    page.inlineLineHits=new WeakMap();
       for(const line of lines){
         const hit=document.createElement('button');hit.type='button';hit.className='line-hit';hit.tabIndex=-1;
         hit.setAttribute('aria-label','Select text: '+line.text);
         const editable=view.inlineIndex?.byLine.get(line);
-        if(editable)hit.setAttribute('data-inline-source',editable.entry.file);
+        if(editable){
+          hit.setAttribute('data-inline-source',editable.entry.file);
+          page.inlineLineHits.set(line,hit);
+        }
         this.position(hit,line,view.scale);shell.append(hit);
+        let plainClicks=0;
+        const unmodified=e=>!e.ctrlKey&&!e.metaKey&&!e.shiftKey&&!e.altKey;
         hit.onpointerdown=e=>{
           if(this.getSession().mode!=='inline')return;
           e.preventDefault();
+          if(e.button!==0||e.pointerType!=='mouse'||!unmodified(e))plainClicks=0;
           if(e.button===0&&e.pointerType==='mouse'&&!e.ctrlKey&&!e.metaKey&&this.view===view){
-            this.beginInlineSelection(e,line,page,view);
+            this.beginInlineSelection(e,line,page,view,hit,released=>{
+              plainClicks=released&&unmodified(e)&&unmodified(released)?plainClicks+1:0;
+            });
           }
         };
         hit.onclick=e=>{
@@ -65,16 +74,27 @@ export class CanvasController {
           this.lastClick={time:performance.now(),x:e.clientX,y:e.clientY};
           this.selectHits(e.shiftKey?[...this.hits,line]:[line],number);
         };
-        hit.ondblclick=e=>{e.stopPropagation();if(this.getSession().mode==='select')this.selectHits([line],number,true)};
+        hit.ondblclick=e=>{
+          e.stopPropagation();
+          const mode=this.getSession().mode;
+          if(mode==='select')this.selectHits([line],number,true);
+          if(mode==='inline'&&this.view===view&&e.button===0&&unmodified(e)&&plainClicks>=2){
+            e.preventDefault();
+            const x=(e.clientX-shell.getBoundingClientRect().left)/view.scale;
+            this.inlineEdit(line,page,x,{word:true});
+          }
+          plainClicks=0;
+        };
       }
       const handler=event=>this.marquee(event,shell,lines,number);
-      shell.addEventListener('pointerdown',handler);this.pageHandlers.set(shell,handler);
+      shell.addEventListener('pointerdown',handler);this.pageHandlers.set(shell,{handler,page});
   }
   unbindPage(shell) {
     if(this.inlineSelectionShell===shell)this.cancelGesture?.();
-    const handler=this.pageHandlers.get(shell);
-    if(!handler)return;
-    shell.removeEventListener('pointerdown',handler);
+    const binding=this.pageHandlers.get(shell);
+    if(!binding)return;
+    shell.removeEventListener('pointerdown',binding.handler);
+    delete binding.page.inlineLineHits;
     shell.querySelectorAll('.line-hit').forEach(hit=>hit.remove());
     this.pageHandlers.delete(shell);
   }
@@ -82,12 +102,12 @@ export class CanvasController {
     if(this.view?.lazy){this.view.pagePainted=null;this.view.pageEvicted=null}
     for(const shell of this.pageHandlers.keys())this.unbindPage(shell);
   }
-  beginInlineSelection(event,line,page,view){
+  beginInlineSelection(event,line,page,view,hit,recordClick){
     this.cancelGesture?.();
     const {pointerId,clientX,clientY}=event,{shell}=page;
     const x=(clientX-shell.getBoundingClientRect().left)/view.scale;
     const select=this.inlineEdit(line,page,x,{extend:event.shiftKey,drag:true});
-    if(typeof select!=='function')return;
+    if(typeof select!=='function'){recordClick();return}
     let moved=false;
     const move=e=>{
       if(e.pointerId!==pointerId)return;
@@ -96,17 +116,29 @@ export class CanvasController {
       const rect=shell.getBoundingClientRect();
       if(this.view!==view||!select((e.clientX-rect.left)/view.scale,(e.clientY-rect.top)/view.scale))cancel();
     };
-    const up=e=>{if(e.pointerId===pointerId){move(e);cancel()}};
+    const up=e=>{
+      if(e.pointerId!==pointerId)return;
+      move(e);
+      if(this.cancelGesture===cancel){
+        recordClick(!moved?e:null);
+        clean();
+      }
+    };
     const cancel=e=>{
       if(e&&e.pointerId!==pointerId)return;
+      recordClick();
+      clean();
+    };
+    const clean=()=>{
       for(const [name,handler] of listeners)shell.removeEventListener(name,handler);
       if(this.cancelGesture===cancel){this.cancelGesture=null;this.inlineSelectionShell=null}
-      if(shell.hasPointerCapture?.(pointerId))shell.releasePointerCapture(pointerId);
+      if(hit.hasPointerCapture?.(pointerId))hit.releasePointerCapture(pointerId);
     };
     const listeners=[['pointermove',move],['pointerup',up],['pointercancel',cancel],['lostpointercapture',cancel]];
     this.cancelGesture=cancel;this.inlineSelectionShell=shell;
     for(const [name,handler] of listeners)shell.addEventListener(name,handler);
-    shell.setPointerCapture(pointerId);
+    // Capture on the hit so Chromium keeps the click target on the line.
+    hit.setPointerCapture(pointerId);
   }
   position(el,r,scale){Object.assign(el.style,{left:r.x*scale+'px',top:r.y*scale+'px',width:Math.max(3,r.width*scale)+'px',height:Math.max(8,r.height*scale)+'px'})}
   fresh(){const s=this.getSession();return !!this.view&&s.result?.verification_eligible!==false&&!s.previewZooming&&!s.busy&&s.revision===s.compiled&&!s.client?.pending&&!s.client?.error&&!s.mutating&&!s.composing&&!s.opening}

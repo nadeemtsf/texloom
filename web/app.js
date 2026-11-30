@@ -706,7 +706,8 @@ async function textOperation(selection,{dx,dy,content,literalEdits,spacingEdits,
     const request={sources:clone(state.sources),main:state.project.main,file:selection.file,
       action,id,selection:selection.kind==='source'?[selection.start,selection.end]:null,
       expected:selection.content,
-      inline_origin:inlinePolicy?{page:inlinePolicy.page,x:inlinePolicy.line.x,y:inlinePolicy.line.baseline-inlinePolicy.line.height*0.35}:null,
+      inline_origin:inlinePolicy?{page:inlinePolicy.page,x:inlinePolicy.line.x,y:inlinePolicy.line.baseline-inlinePolicy.line.height*0.35,
+        ...(selection.literalPunctuation?{literal_punctuation:true}:{})}:null,
       ...(inlineFormat?{inline_format:inlineFormat}:{}),
       dx:dx??selection.dx??0,dy:dy??selection.dy??0,content:content??null,literal_edits:literalEdits??null,spacing_edits:spacingEdits??null,plain};
     const plan=await invoke('plan_text_object',{request});
@@ -971,13 +972,14 @@ function closeInlineEdit(context){
   editorReadOnly();updateControls();
 }
 
-function openInlineEdit(line,page,x,{extend=false,drag=false}={}){
+function openInlineEdit(line,page,x,{extend=false,drag=false,word=false}={}){
   if(!(fresh()||inlineTransaction&&state.revision===state.compiled)||state.mode!=='inline')return;
   const index=state.view.inlineIndex,mapped=index?.byLine.get(line.originalLine||line);
   if(!mapped)return toast(index?.error||'This text is read-only in the PDF. Ctrl+click to find its source line.');
   const {entry,row}=mapped;
   if(!Number.isFinite(x))return;
   if(row.line.originalLine&&x<row.line.x){
+    if(row.line.prefixLength)return toast('This text is read-only in the PDF. Ctrl+click to find its source line.');
     return toast(entry.listItem
       ? 'Ctrl+click to find the list item in the source.'
       : 'Ctrl+click to find the heading source.');
@@ -1014,8 +1016,10 @@ function openInlineEdit(line,page,x,{extend=false,drag=false}={}){
   const offset=context.surface.offsetAt(row,x);
   if(offset===null)return;
   const {surface}=context;
-  const head=Math.min(offset,surface.value.length);
-  const anchor=(extend&&document.activeElement===surface.element?surface.selection?.anchor:undefined)??head;
+  if(word&&context.composing)return;
+  const range=word?surface.wordAt(row,x):null;
+  const head=range?.end??Math.min(offset,surface.value.length);
+  const anchor=range?.start??(extend&&document.activeElement===surface.element?surface.selection?.anchor:undefined)??head;
   surface.select(head,row,anchor);
   surface.drawSelection();
   editorReadOnly();updateControls();
@@ -1092,6 +1096,7 @@ function inlineKeydown(event,context){
     const neighbor=entries[i+(backwards?-1:1)];
     if(!neighbor)return;
     const row=backwards?neighbor.rows.at(-1):neighbor.rows[0];
+    if(backwards?context.entry.rows[0].line.prefixLength:row.line.prefixLength)return;
     event.preventDefault();
     openInlineEdit(row.line,state.view.pages.find(p=>p.number===neighbor.page),row.line.x+(backwards?row.line.width:0));
   }
@@ -1119,7 +1124,8 @@ async function flushInlineEdit(context,format=null){
     context.error='The source changed. Your draft is still on the page.';updateControls();return false;
   }
   const line=entry.rows[0].line;
-  const policy={kind:'inline-text',file:entry.file,page:entry.page,line:line.originalLine||line,start:entry.start,text};
+  const policy={kind:'inline-text',file:entry.file,page:entry.page,
+    line:line.prefixLength?line:(line.originalLine||line),start:entry.start,text};
   context.inFlight=true;
   inlineTransaction=(async()=>{
     if(!await textOperation(entry,{content:format?undefined:text,plain:true,inlinePolicy:policy,inlineFormat:format})){

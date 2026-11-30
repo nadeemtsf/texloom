@@ -1,5 +1,5 @@
 import {paintInlineDraft} from './inline-draft.js';
-import {caretOffset,graphemeBoundaries} from './inline-text.js';
+import {caretOffset,graphemeBoundaries,wordRangeAt} from './inline-text.js';
 
 // Refresh already reads the browser's text. Check that this simple DOM
 // structure accounts for all of that text before caching any offsets.
@@ -128,6 +128,7 @@ export class InlineSurface {
   dispose() {
     this.element.removeEventListener('input',this.invalidateTextOffsets,true);
     this.element.removeEventListener('compositionstart',this.invalidateTextOffsets,true);
+    if(this.draftHit)this.draftHit.style.minWidth='';
     this.draft.remove();
     this.markers.remove();
     this.element.classList.remove('pdf-typing-draft');
@@ -141,16 +142,53 @@ export class InlineSurface {
     this.textOffsets=simpleTextOffsets(this.element,value);
     this.draftRows=changed?paintInlineDraft(this.draft,this.page,this.entry,value,this.scale,this.preferredRow):null;
     this.draft.hidden=!this.draftRows;
+    this.updateDraftHit();
     this.element.classList.toggle('pdf-typing-draft',changed&&!this.draftRows);
     this.drawSelection();
   }
+  updateDraftHit() {
+    if(this.draftHit)this.draftHit.style.minWidth='';
+    this.draftHit=null;
+    for(const row of this.draftRows||[]){
+      const line=row.line.originalLine||row.line;
+      const right=row.stops.at(-1);
+      const hit=this.page.inlineLineHits?.get(line);
+      if(hit&&right>line.x+line.width){
+        hit.style.minWidth=(right-line.x)*this.scale+'px';
+        this.draftHit=hit;
+        break;
+      }
+    }
+  }
+  mappedRow(row) {
+    return this.draftRows?.find(item=>item.line===row.line)||row;
+  }
+  caretColumnFilter(row) {
+    if(row.caretColumns===undefined)row.caretColumns=graphemeBoundaries(row.line.text);
+    const boundaries=this.caretBoundaries,columns=row.caretColumns;
+    return columns||boundaries?index=>(!columns||columns.has(index))&&(!boundaries||boundaries.has(row.offsets[index])):null;
+  }
   offsetAt(row,x) {
-    const mapped=this.draftRows?.find(item=>item.line===row.line)||row;
-    if(mapped.caretColumns===undefined)mapped.caretColumns=graphemeBoundaries(mapped.line.text);
-    const boundaries=this.caretBoundaries,columns=mapped.caretColumns;
-    const allowed=boundaries||columns?index=>(!columns||columns.has(index))&&(!boundaries||boundaries.has(mapped.offsets[index])):null;
-    const column=caretOffset(mapped.stops,x,allowed);
+    const mapped=this.mappedRow(row);
+    if(mapped.line.prefixLength&&x<mapped.stops[0])return null;
+    const column=caretOffset(mapped.stops,x,this.caretColumnFilter(mapped));
     return column===null?null:mapped.offsets[column];
+  }
+  wordAt(row,x) {
+    const mapped=this.mappedRow(row),{stops,offsets}=mapped;
+    if(mapped.line.prefixLength&&x<stops[0])return null;
+    const allowed=this.caretColumnFilter(mapped);
+    // Use the hit glyph interval. A nearest caret may already be beyond the
+    // word, and synthetic PDF spaces and hyphens have no authored interval.
+    let right=stops.findIndex(stop=>stop>x);
+    if(right<1)return null;
+    let left=right-1;
+    if(allowed){
+      while(left>=0&&!allowed(left))left--;
+      while(right<stops.length&&!allowed(right))right++;
+    }
+    if(left<0||right===stops.length||offsets[left]===offsets[right])return null;
+    return wordRangeAt(this.value,offsets[left],this.caretBoundaries);
   }
   clearSelection() { this.markers.replaceChildren(); }
   rowAt(offset,rows=this.draftRows||this.entry.rows) {
@@ -228,10 +266,14 @@ export class InlineSurface {
     const right=soft.length?Math.max(...soft,...lines.map(l=>l.x+l.width)):Math.max(rect.width/scale-left,...lines.map(l=>l.x+l.width));
     const next=page.lines.find(l=>l.y>last.y+1);
     const maxHeight=(next?next.y:rect.height/scale)-first.y;
+    const prefix=first.prefixLength?(first.x-left)*scale:0;
+    const firstRowHeight=Math.min(natural,lines[1]?.y-first.y||natural)*scale;
     Object.assign(node.style,{left:rect.left-viewport.left+scroller.scrollLeft+left*scale+'px',
       top:rect.top-viewport.top+scroller.scrollTop+first.y*scale+'px',
       width:Math.max(1,(right-left)*scale+1)+'px',minHeight:Math.min(maxHeight,last.y-first.y+natural)*scale+'px',maxHeight:Math.max(natural,maxHeight)*scale+'px',
-      fontSize:first.height*scale+'px',lineHeight:natural*scale+'px'});
+      fontSize:first.height*scale+'px',lineHeight:natural*scale+'px',
+      clipPath:prefix>0?'polygon('+prefix+'px 0,100% 0,100% 100%,0 100%,0 '+firstRowHeight+'px,'+
+        prefix+'px '+firstRowHeight+'px)':''});
     this.entry=entry;
     this.page=page;
     this.scale=scale;

@@ -596,7 +596,7 @@ fn inline_origin_rejects_overlapping_unrelated_occurrences() {
     other.target = false;
     other.bounds.y += 15.0;
     let mut glyphs = [first, other];
-    let origin = visual::InlineOrigin { page: 5, x: 11.5, y: 24.0 };
+    let origin = visual::InlineOrigin { page: 5, x: 11.5, y: 24.0, literal_punctuation: None };
     let evidence = InlineOriginEvidence::from_window(&glyphs, 4).unwrap();
     assert!(evidence.verify(&origin).is_ok());
     let wrong_line = visual::InlineOrigin { y: 39.0, ..origin.clone() };
@@ -651,8 +651,8 @@ fn inline_caret_real_engine_workflow() {
 
         request.action = "edit_plain_flow".into();
         let bounds = starts[0].bounds;
-        request.inline_origin = Some(visual::InlineOrigin { page: 1, x: bounds.x, y: bounds.y + bounds.height / 2.0 });
-        let wrong_row = visual::InlineOrigin { page: 1, x: bounds.x, y: starts[1].bounds.y };
+        request.inline_origin = Some(visual::InlineOrigin { page: 1, x: bounds.x, y: bounds.y + bounds.height / 2.0, literal_punctuation: None });
+        let wrong_row = visual::InlineOrigin { page: 1, x: bounds.x, y: starts[1].bounds.y, literal_punctuation: None };
         assert!(InlineOriginEvidence::from_window(&inspected.view.glyphs, 0).unwrap().verify(&wrong_row).is_err());
         request.id = "inline-caret-edit".into();
         let joined = format!("{line}\t{line}");
