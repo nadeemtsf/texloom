@@ -20,6 +20,18 @@ type Result<T> = std::result::Result<T, String>;
 pub const DLL_SHA256: &str = "71a3e63e6ab8f5746a0fc9de9bc3d0c0dc07eb60990dfd37d9db7fc891821943";
 pub const PDFIUM_VERSION: &str = "159.0.8138.0";
 pub const PROTOCOL: u32 = 3;
+pub fn is_underline_marker(marker: &str) -> bool {
+    marker.strip_prefix("TexloomUnderline_").is_some_and(|suffix|
+        !suffix.is_empty() && marker.len() <= 100
+            && suffix.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'))
+}
+/// Bound the checked rule count and disallow aliases of the one toggled rule.
+pub fn valid_existing_underlines(existing: &[&str], toggled: Option<&str>) -> bool {
+    existing.len() + usize::from(toggled.is_some()) <= 8
+        && existing.iter().enumerate().all(|(index, name)| {
+            is_underline_marker(name) && toggled != Some(*name) && !existing[..index].contains(name)
+        })
+}
 static NEXT: AtomicU64 = AtomicU64::new(0);
 fn fail(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -199,6 +211,10 @@ struct Request<'a> {
     pdf: &'a Path,
     pdf_sha256: &'a str,
     target_marker: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    underline_marker: Option<&'a str>,
+    #[serde(skip_serializing_if = "<[&str]>::is_empty")]
+    existing_underlines: &'a [&'a str],
     target_translation: Option<[f64;2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     page_window: Option<[usize; 2]>,
@@ -233,6 +249,8 @@ struct View {
     graphics: Vec<GraphicView>,
     rasters: Vec<RasterView>,
     target: Option<TargetView>,
+    underline: Option<UnderlineView>,
+    existing_underlines: Option<Vec<ExistingUnderlineView>>,
     #[serde(default)]
     translation: Option<[f64;2]>,
     #[serde(default)]
@@ -323,6 +341,19 @@ struct TargetView {
     instances: usize,
     glyphs: usize,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UnderlineView {
+    marker: String,
+    graphic_index: Option<usize>,
+    without_rule_sha256: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExistingUnderlineView {
+    marker: String,
+    graphic_index: Option<usize>,
+}
 pub struct Worker {
     program: PathBuf,
     program_sha256: String,
@@ -336,6 +367,9 @@ pub struct CheckedInspection<P = Vec<u8>> {
     pub page_total: usize,
     pub target_instances: usize,
     pub links: Vec<Vec<String>>,
+    pub underline_rule: Option<Graphic>,
+    pub underline_without_rule_sha256: Option<String>,
+    pub existing_underline_rules: Vec<Option<Graphic>>,
     _workspace: Workspace,
 }
 impl Worker {
@@ -364,14 +398,46 @@ impl Worker {
         marker: Option<&str>,
         cancel: &Cancellation,
     ) -> Result<CheckedInspection> {
-        self.inspect_request(pdf,pdf_sha256,marker,None,None,cancel)
+        self.inspect_request(pdf,pdf_sha256,marker,None,None,None,&[],cancel)
     }
     /// Inspect a bounded contiguous window. Page indices in the returned
     /// inspection are relative to the window and the document count is sealed.
     pub fn inspect_window(&self, pdf: &Path, sha: &str, marker: Option<&str>,
                           start: usize, count: usize, cancel: &Cancellation) -> Result<CheckedInspection> {
         require(start < 5000 && (1..=8).contains(&count), "Invalid inspection page window")?;
-        self.inspect_request(pdf,sha,marker,None,Some([start,count]),cancel)
+        self.inspect_request(pdf,sha,marker,None,Some([start,count]),None,&[],cancel)
+    }
+    /// Attribute a single nested underline rule and return the visible raster digests.
+    pub fn inspect_underline_window(
+        &self, pdf: &Path, sha: &str, flow_marker: &str, rule_marker: &str,
+        start: usize, count: usize, cancel: &Cancellation,
+    ) -> Result<CheckedInspection<RasterDigest>> {
+        self.inspect_decorated_window(pdf, sha, flow_marker, &[], Some(rule_marker), start, count, cancel)
+    }
+
+    /// Check the named existing decorations without removing them from the evidence.
+    /// Only the optional toggled rule has a counterfactual raster in the receipt.
+    pub fn inspect_decorated_window(
+        &self, pdf: &Path, sha: &str, flow_marker: &str, existing_underlines: &[&str],
+        toggled_rule: Option<&str>, start: usize, count: usize, cancel: &Cancellation,
+    ) -> Result<CheckedInspection<RasterDigest>> {
+        require(start < 5000 && (1..=8).contains(&count)
+            && toggled_rule.is_none_or(is_underline_marker)
+            && valid_existing_underlines(existing_underlines, toggled_rule),
+            "Invalid decorated inspection window")?;
+        self.inspect_request(pdf, sha, Some(flow_marker), None, Some([start, count]),
+            toggled_rule, existing_underlines, cancel)
+    }
+
+    pub fn inspect_decorated_raster_window(
+        &self, pdf: &Path, sha: &str, flow_marker: &str, existing_underlines: &[&str],
+        start: usize, count: usize, cancel: &Cancellation,
+    ) -> Result<CheckedInspection> {
+        require(start < 5000 && (1..=8).contains(&count)
+            && valid_existing_underlines(existing_underlines, None),
+            "Invalid decorated raster window")?;
+        self.inspect_request(pdf, sha, Some(flow_marker), None, Some([start, count]),
+            None, existing_underlines, cancel)
     }
     /// Inspect page geometry, text, links and exact raster digests for an inline proof.
     pub fn inspect_digest_window(
@@ -379,13 +445,13 @@ impl Worker {
         cancel: &Cancellation,
     ) -> Result<CheckedInspection<RasterDigest>> {
         require(start < 5000 && (1..=8).contains(&count), "Invalid inspection page window")?;
-        self.inspect_request(pdf, sha, marker, None, Some([start, count]), cancel)
+        self.inspect_request(pdf, sha, marker, None, Some([start, count]), None, &[], cancel)
     }
     pub fn predict_displacement(&self,pdf:&Path,pdf_sha256:&str,marker:&str,dx:f64,dy:f64,cancel:&Cancellation)->Result<CheckedInspection>{
         require(dx.is_finite()&&dy.is_finite()&&dx.abs()<=2000.0&&dy.abs()<=2000.0,"Invalid independent displacement")?;
-        self.inspect_request(pdf,pdf_sha256,Some(marker),Some([dx,dy]),None,cancel)
+        self.inspect_request(pdf,pdf_sha256,Some(marker),Some([dx,dy]),None,None,&[],cancel)
     }
-    fn inspect_request<P: RasterPayload>(&self,pdf:&Path,pdf_sha256:&str,marker:Option<&str>,translation:Option<[f64;2]>,window:Option<[usize;2]>,cancel:&Cancellation)->Result<CheckedInspection<P>>{
+    fn inspect_request<P: RasterPayload>(&self,pdf:&Path,pdf_sha256:&str,marker:Option<&str>,translation:Option<[f64;2]>,window:Option<[usize;2]>,underline_marker:Option<&str>,existing_underlines:&[&str],cancel:&Cancellation)->Result<CheckedInspection<P>>{
         cancel.check()?;
         let _program = pin(&self.program, &self.program_sha256, 50_000_000)?;
         let _library = pin(&self.library, DLL_SHA256, 30_000_000)?;
@@ -405,6 +471,8 @@ impl Worker {
             pdf: &pdf,
             pdf_sha256,
             target_marker: marker,
+            underline_marker,
+            existing_underlines,
             target_translation:translation,
             page_window:window,
             raster_digests_only: P::DIGESTS_ONLY,
@@ -458,7 +526,7 @@ impl Worker {
             });
         }
         let reply: Reply = serde_json::from_str(output.text.trim()).map_err(fail)?;
-        let (view,page_total,target_instances,links) = read_receipt_for_request(
+        let (view,page_total,target_instances,links,underline_rule,underline_without_rule_sha256,existing_underline_rules) = read_receipt_with_underline(
             &workspace,
             &reply,
             request_id,
@@ -467,6 +535,8 @@ impl Worker {
             marker,
             translation,
             window,
+            underline_marker,
+            existing_underlines,
             cancel,
         )?;
         // Recheck the input at completion; the native document gate must also
@@ -483,6 +553,9 @@ impl Worker {
             page_total,
             target_instances,
             links,
+            underline_rule,
+            underline_without_rule_sha256,
+            existing_underline_rules,
             _workspace: workspace,
         })
     }
@@ -499,7 +572,13 @@ fn read_receipt(
 ) -> Result<Inspection> {
     read_receipt_for_request(workspace,reply,id,request_sha,pdf_sha,marker,None,None,cancel).map(|result|result.0)
 }
+#[cfg(test)]
 fn read_receipt_for_request<P: RasterPayload>(workspace:&Workspace,reply:&Reply,id:&str,request_sha:&str,pdf_sha:&str,marker:Option<&str>,translation:Option<[f64;2]>,window:Option<[usize;2]>,cancel:&Cancellation)->Result<(Inspection<P>,usize,usize,Vec<Vec<String>>)>{
+    let (view,total,instances,links,_,_,_) = read_receipt_with_underline(workspace,reply,id,request_sha,pdf_sha,marker,translation,window,None,&[],cancel)?;
+    Ok((view,total,instances,links))
+}
+
+fn read_receipt_with_underline<P: RasterPayload>(workspace:&Workspace,reply:&Reply,id:&str,request_sha:&str,pdf_sha:&str,marker:Option<&str>,translation:Option<[f64;2]>,window:Option<[usize;2]>,underline_marker:Option<&str>,existing_underlines:&[&str],cancel:&Cancellation)->Result<(Inspection<P>,usize,usize,Vec<Vec<String>>,Option<Graphic>,Option<String>,Vec<Option<Graphic>>)>{
     cancel.check()?;
     require(
         reply.schema == PROTOCOL
@@ -564,6 +643,35 @@ fn read_receipt_for_request<P: RasterPayload>(workspace:&Workspace,reply:&Reply,
         _ => return Err("Independent target identity is missing or unexpected".into()),
     }
     let target_instances=raw.target.as_ref().map_or(0,|target|target.instances);
+    let (underline_index, underline_without_rule_sha256) = match (underline_marker, raw.underline) {
+        (None, None) => (None, None),
+        (Some(marker), Some(rule)) if rule.marker == marker && P::DIGESTS_ONLY => {
+            require(
+                rule.graphic_index.is_some() == rule.without_rule_sha256.is_some(),
+                "Independent underline raster prediction is incomplete",
+            )?;
+            if let (Some(index), Some(suppressed)) = (rule.graphic_index, &rule.without_rule_sha256) {
+                let page = raw.graphics.get(index)
+                    .and_then(|graphic| graphic.page.checked_sub(1))
+                    .and_then(|index| raw.rasters.get(index))
+                    .ok_or("Invalid underline raster page")?;
+                require(hash_string(suppressed) && *suppressed != page.sha256,
+                    "Invalid underline raster prediction")?;
+            }
+            (rule.graphic_index, rule.without_rule_sha256)
+        }
+        _ => return Err("Independent underline evidence is missing or unexpected".into()),
+    };
+    let existing = raw.existing_underlines.unwrap_or_default();
+    require(
+        existing.len() == existing_underlines.len()
+            && existing.iter().zip(existing_underlines).all(|(found, expected)| found.marker == *expected),
+        "Independent existing underline evidence is missing or unexpected",
+    )?;
+    let mut claimed = std::collections::BTreeSet::new();
+    for index in existing.iter().filter_map(|rule| rule.graphic_index).chain(underline_index) {
+        require(claimed.insert(index), "Independent underline evidence repeats a graphic")?;
+    }
     let links=if window.is_some(){
         raw.pages.iter().map(|page|{
             let links=page.links.as_ref().filter(|links|links.len()==page.annotations
@@ -646,7 +754,19 @@ fn read_receipt_for_request<P: RasterPayload>(workspace:&Workspace,reply:&Reply,
         rasters,
     };
     P::validate(&view)?;
-    Ok((view,page_total,target_instances,links))
+    let verified_rule = |index: usize| -> Result<Graphic> {
+        let graphic = view.graphics.get(index).ok_or("Invalid underline graphic index")?;
+        let Rect { width, height, .. } = graphic.bounds;
+        require(graphic.kind == 2 && height > 0.0 && height <= 1.0 && width >= 3.0 * height
+            && view.glyphs.iter().any(|glyph| glyph.target && glyph.page == graphic.page),
+            "Invalid underline graphic evidence")?;
+        Ok::<_, String>(graphic.clone())
+    };
+    let underline_rule = underline_index.map(verified_rule).transpose()?;
+    let existing_underline_rules = existing.into_iter()
+        .map(|rule| rule.graphic_index.map(verified_rule).transpose())
+        .collect::<Result<Vec<_>>>()?;
+    Ok((view,page_total,target_instances,links,underline_rule,underline_without_rule_sha256,existing_underline_rules))
 }
 
 #[cfg(test)]

@@ -47,8 +47,19 @@ enum Policy {
         before_probe: Sources,
         after_probe: Sources,
     },
+    Underline {
+        marker: String,
+        rule_marker: String,
+        retained_markers: Vec<String>,
+        before_probe: Sources,
+        after_probe: Sources,
+        reference_probe: Sources,
+        origin: visual::InlineOrigin,
+        added: bool,
+    },
     DirectText {
         marker: String,
+        retained_markers: Vec<String>,
         before_probe: Option<Sources>,
         after_probe: Option<Sources>,
         displacement: Option<(f64, f64)>,
@@ -158,15 +169,31 @@ impl Plan {
                         request.inline_origin.clone().ok_or("The edit needs a location in the displayed PDF")
                     }).transpose()?;
                     let plan = visual::plan_direct_text(&request)?;
-                    (plan.sources, Policy::DirectText {
+                    let retained_markers = (0..plan.retained_rules)
+                        .map(|index| format!("TexloomUnderline_{}-existing-{index}", request.id))
+                        .collect();
+                    let policy = if let Some(underline) = plan.underline {
+                        Policy::Underline {
+                            marker,
+                            rule_marker: format!("TexloomUnderline_{}", request.id),
+                            retained_markers,
+                            before_probe: plan.before_probe.ok_or("Missing underline source proof")?,
+                            after_probe: plan.after_probe.ok_or("Missing underline candidate proof")?,
+                            reference_probe: underline.reference,
+                            origin: origin.ok_or("Missing underline source location")?,
+                            added: underline.added,
+                        }
+                    } else { Policy::DirectText {
                         marker,
+                        retained_markers,
                         before_probe: plan.before_probe,
                         after_probe: plan.after_probe,
                         displacement: plan.displacement,
                         origin,
                         list_item: plan.list_item,
                         style_change: request.inline_format.is_some(),
-                    })
+                    }};
+                    (plan.sources, policy)
                 } else {
                     let planned = visual::plan_object_edit(request.clone())?;
                     let policy = match request.action.as_str() {
@@ -235,6 +262,31 @@ fn same_recipe(a: &Build, b: &Build) -> Result<()> {
     }
     Ok(())
 }
+fn remaining_underline_windows(
+    selected: usize, page_total: usize,
+) -> impl Iterator<Item = (usize, usize)> {
+    const BATCH: usize = 4;
+    let batch = |range: std::ops::Range<usize>| {
+        let end = range.end;
+        range.step_by(BATCH).map(move |start| (start, (end - start).min(BATCH)))
+    };
+    batch(0..selected).chain(batch((selected + 1)..page_total))
+}
+
+#[cfg(test)]
+#[test]
+fn underline_windows_cover_first_middle_last_and_batch_edges() {
+    for (selected, expected) in [
+        (0, vec![(1, 4), (5, 4), (9, 1)]),
+        (4, vec![(0, 4), (5, 4), (9, 1)]),
+        (5, vec![(0, 4), (4, 1), (6, 4)]),
+        (9, vec![(0, 4), (4, 4), (8, 1)]),
+    ] {
+        assert_eq!(remaining_underline_windows(selected, 10).collect::<Vec<_>>(), expected);
+    }
+    assert_eq!(remaining_underline_windows(0, 1).next(), None);
+}
+
 /// The checked first target glyph and the nearby glyphs that could make the
 /// same click ambiguous. Coordinates are on the absolute physical PDF page.
 struct InlineOriginEvidence {
@@ -333,10 +385,41 @@ fn verify_text_reflow(old: &Inspection, new: &Inspection, expect_target: bool) -
     Ok(())
 }
 
+type GraphicIdentity = (usize, i32, [u64; 4]);
+
+fn graphic_identity(graphic: &verification::Graphic, start: usize) -> GraphicIdentity {
+    let bounds = graphic.bounds;
+    (
+        start + graphic.page,
+        graphic.kind,
+        [bounds.x, bounds.y, bounds.width, bounds.height].map(f64::to_bits),
+    )
+}
+
+fn record_retained_underlines(witnesses: &[Option<verification::Graphic>], seen: &mut [bool]) -> Result<()> {
+    if witnesses.len() != seen.len() {
+        return Err("The existing underline verification is incomplete".into());
+    }
+    for (witness, seen) in witnesses.iter().zip(seen) {
+        if witness.is_some() && std::mem::replace(seen, true) {
+            return Err("An existing underline has more than one rendered occurrence".into());
+        }
+    }
+    Ok(())
+}
+
+fn require_retained_underlines(seen: &[bool]) -> Result<()> {
+    if seen.iter().any(|seen| !seen) {
+        return Err("An existing underline has no attributable visible stroke".into());
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct InlineEvidence {
     outside: BTreeMap<String,usize>,
     graphics: usize,
+    protected_graphics: Vec<GraphicIdentity>,
     targets: usize,
     origin: Option<InlineOriginEvidence>,
     target_page_raster: Option<(usize, verification::RasterDigest)>,
@@ -350,6 +433,7 @@ impl InlineEvidence {
         // Preserve the reusable TeX artifact for large documents even when
         // their inspection summary is too large to keep between edits.
         self.origin.as_ref().is_some_and(|origin| origin.overlapping.len() <= 128)
+            && self.protected_graphics.len() <= 128
             && self.outside.len() <= 2048
             && self.outside.keys().map(String::len).sum::<usize>() <= 16 * 1024
     }
@@ -516,7 +600,8 @@ impl Backend {
     /// visible raster digest and geometry of every tagged page with its own
     /// unmarked build before granting source authority.
     fn inline_evidence(&self,base:&Build,probe:Option<(&Build,&str)>,
-                       origin:Option<&visual::InlineOrigin>,list_item:bool,cancel:&Cancellation) -> Result<InlineEvidence> {
+                       origin:Option<&visual::InlineOrigin>,list_item:bool,
+                       retained_markers: &[&str],cancel:&Cancellation) -> Result<InlineEvidence> {
         const BATCH:usize=4;
         let verifier=self.verifier.as_ref().ok_or("Layout verification is unavailable in this build")?
             .as_ref().map_err(Clone::clone)?;
@@ -528,6 +613,7 @@ impl Backend {
         let (pdf,sha)=bind(base)?;
         let tagged=probe.map(|(build,marker)|bind(build).map(|(pdf,sha)|(pdf,sha,marker))).transpose()?;
         let mut evidence=InlineEvidence::default();
+        let mut retained_seen = vec![false; retained_markers.len()];
         let (mut start,mut total)=(0,None);
         loop {
             cancel.check()?;
@@ -538,7 +624,12 @@ impl Backend {
             total=Some(ordinary.page_total);
             let count=ordinary.view.pages.len();
             if let Some((pdf,sha,marker))=&tagged {
-                let mut marked=verifier.inspect_digest_window(pdf,sha,Some(marker),start,BATCH,cancel)?;
+                let mut marked = if retained_markers.is_empty() {
+                    verifier.inspect_digest_window(pdf, sha, Some(marker), start, BATCH, cancel)?
+                } else {
+                    verifier.inspect_decorated_window(pdf, sha, marker, retained_markers, None, start, BATCH, cancel)?
+                };
+                record_retained_underlines(&marked.existing_underline_rules, &mut retained_seen)?;
                 if marked.page_total!=ordinary.page_total || marked.links!=ordinary.links {
                     return Err("The inline probe changed the PDF page count or links".into());
                 }
@@ -557,6 +648,19 @@ impl Backend {
                     if let Some(origin) = origin { evidence.verify_origin(origin)?; }
                 }
                 evidence.graphics+=marked.view.graphics.len();
+                if !retained_markers.is_empty() {
+                    let rule_ids: Vec<_> = marked.existing_underline_rules.iter().flatten()
+                        .map(|graphic| graphic_identity(graphic, start)).collect();
+                    let non_rules = marked.view.graphics.iter().map(|graphic| graphic_identity(graphic, start))
+                        .filter(|graphic| !rule_ids.contains(graphic));
+                    evidence.protected_graphics.extend(non_rules);
+                    if evidence.protected_graphics.len() + rule_ids.len() > 50_000
+                        || rule_ids.iter().any(|id| marked.view.graphics.iter()
+                            .filter(|graphic| graphic_identity(graphic, start) == *id).count() != 1)
+                    {
+                        return Err("An existing underline has ambiguous painted bounds".into());
+                    }
+                }
                 for glyph in &mut marked.view.glyphs {
                     if !glyph.target {*evidence.outside.entry(glyph.text.clone()).or_default()+=1;}
                     glyph.target=false;
@@ -572,11 +676,156 @@ impl Backend {
             if Some(start)==total {break}
         }
         if tagged.is_some()&&evidence.targets!=1{return Err("The edit has no unique visible target".into())}
+        require_retained_underlines(&retained_seen)?;
+        evidence.protected_graphics.sort_unstable();
         Ok(evidence)
     }
     fn predict_layout(&self,build:&Build,marker:&str,dx:f64,dy:f64,cancel:&Cancellation)->Result<CheckedInspection>{
         let sha=&build.receipt.outputs.get(".out/preview.pdf").ok_or("PDF receipt is missing")?.sha256;
         self.verifier.as_ref().ok_or("Layout verification is unavailable in this build")?.as_ref().map_err(Clone::clone)?.predict_displacement(&build.directory.join(".out/preview.pdf"),sha,marker,dx,dy,cancel)
+    }
+    fn verify_underline(
+        &self, baseline: &Build, candidate: &Build, before: &Build, after: &Build,
+        marker: &str, rule_marker: &str, retained_markers: &[&str],
+        origin: &visual::InlineOrigin, added: bool,
+        request: &CompileRequest, reference_probe: &Sources, lease: &Lease,
+    ) -> Result<Option<Arc<Build>>> {
+        let cancel = &lease.cancel;
+        let page = origin.page.checked_sub(1).ok_or("The underline source page is invalid")?;
+        let verifier = self.verifier.as_ref().ok_or("Layout verification is unavailable in this build")?
+            .as_ref().map_err(Clone::clone)?;
+        let bind = |build: &Build| -> Result<(PathBuf, String)> {
+            build.receipt.verify()?;
+            let output = build.receipt.outputs.get(".out/preview.pdf").ok_or("PDF receipt is missing")?;
+            Ok((build.directory.join(".out/preview.pdf"), output.sha256.clone()))
+        };
+        let before = (bind(baseline)?, bind(before)?);
+        let after = (bind(candidate)?, bind(after)?);
+        // Determine whether a rule-free reference is needed before scanning the
+        // rest of the document. This lets each window reuse its styled evidence.
+        let (mut start, mut count) = (page, 1);
+        let mut total = None;
+        let (mut old_targets, mut new_targets, mut rules) = (0, 0, 0);
+        let mut remaining_windows = None;
+        let mut reference = None;
+        let mut reference_targets = 0;
+        let mut before_seen = vec![false; retained_markers.len()];
+        let mut after_seen = before_seen.clone();
+        let mut reference_seen = before_seen.clone();
+        loop {
+            cancel.check()?;
+            let inspect = |((pdf, sha), (probe, probe_sha)): &( (PathBuf, String), (PathBuf, String) )| -> Result<_> {
+                let ordinary = verifier.inspect_digest_window(pdf, sha, None, start, count, cancel)?;
+                let mut tagged = verifier.inspect_decorated_window(
+                    probe, probe_sha, marker, retained_markers, Some(rule_marker), start, count, cancel)?;
+                if ordinary.page_total != tagged.page_total || ordinary.links != tagged.links {
+                    return Err("The underline probe changed the PDF page count or links".into());
+                }
+                let targets: Vec<_> = tagged.view.glyphs.iter_mut().map(|glyph| std::mem::take(&mut glyph.target)).collect();
+                verification::compare_inline_probe(&ordinary.view, &tagged.view)
+                    .map_err(|error| format!("The underline verification probe changed the PDF. {error}"))?;
+                for (glyph, target) in tagged.view.glyphs.iter_mut().zip(targets) {
+                    glyph.target = target;
+                }
+                Ok(tagged)
+            };
+            let old = inspect(&before)?;
+            record_retained_underlines(&old.existing_underline_rules, &mut before_seen)?;
+            if old.target_instances > 0 {
+                InlineOriginEvidence::from_window(&old.view.glyphs, start)
+                    .ok_or("The underline source has no visible text")?.verify(origin)?;
+            }
+            let new = inspect(&after)?;
+            record_retained_underlines(&new.existing_underline_rules, &mut after_seen)?;
+            if old.page_total != new.page_total || old.links != new.links
+                || total.is_some_and(|count| count != old.page_total) {
+                return Err("The underline changed the PDF page count or links".into());
+            }
+            total = Some(old.page_total);
+            old_targets += old.target_instances;
+            new_targets += new.target_instances;
+            if old_targets > 1 || new_targets > 1 {
+                return Err("The selected source has more than one rendered occurrence".into());
+            }
+            let plain_page_total = old.page_total;
+            let (plain, styled) = if added { (old, new) } else { (new, old) };
+            if plain.underline_rule.is_some() {
+                return Err("Unexpected rule on the plain side of the underline edit".into());
+            }
+            match (
+                styled.underline_rule.as_ref(), styled.underline_without_rule_sha256.as_deref(),
+            ) {
+                (Some(rule), Some(digest)) => {
+                    if styled.target_instances != 1 || rule.page + start + 1 != origin.page {
+                        return Err("The underline is on a different page from the selected passage".into());
+                    }
+                    rules += 1;
+                    if verification::compare_inline_rule(&plain.view, styled.view.clone(), rule, digest).is_err() {
+                        if start != page || count != 1 || reference.is_some() {
+                            return Err("The underline could not be independently attributed to the selected page".into());
+                        }
+                        let reference_build = self.private_layout_build(request, reference_probe.clone(), lease)?;
+                        same_recipe(baseline, &reference_build)?;
+                        let bound = bind(&reference_build)?;
+                        let checked = verifier.inspect_decorated_window(
+                            &bound.0, &bound.1, marker, retained_markers, None, start, count, cancel,
+                        )?;
+                        record_retained_underlines(&checked.existing_underline_rules, &mut reference_seen)?;
+                        if checked.page_total != plain_page_total || checked.links != styled.links {
+                            return Err("The rule-free underline reference changed the PDF pages or links".into());
+                        }
+                        reference_targets += checked.target_instances;
+                        verification::compare_inline_rule(&checked.view, styled.view, rule, digest)
+                            .map_err(|error| format!("Removing the marked rule did not match the independent reference. {error}"))?;
+                        let plain_pdf = if added { &before.1 } else { &after.1 };
+                        let original = verifier.inspect_decorated_raster_window(
+                            &plain_pdf.0, &plain_pdf.1, marker, retained_markers, page, 1, cancel,
+                        )?;
+                        let boxed = verifier.inspect_decorated_raster_window(
+                            &bound.0, &bound.1, marker, retained_markers, page, 1, cancel,
+                        )?;
+                        if original.target_instances != 1 || boxed.target_instances != 1 || original.links != boxed.links {
+                            return Err("The rule-free reference changed the selected passage or links".into());
+                        }
+                        verification::compare_inline_underline_reference(&original.view, &boxed.view).map_err(fail)?;
+                        reference = Some((reference_build, bound));
+                    }
+                }
+                (None, None) if start == page => {
+                    return Err("The edit needs one visible underline for one source passage".into());
+                }
+                (None, None) => {
+                    verification::compare_inline_probe(&plain.view, &styled.view).map_err(fail)?;
+                    if let Some((_, (path, sha))) = &reference {
+                        let checked = verifier.inspect_decorated_window(
+                            path, sha, marker, retained_markers, None, start, count, cancel,
+                        )?;
+                        record_retained_underlines(&checked.existing_underline_rules, &mut reference_seen)?;
+                        if checked.page_total != plain_page_total || checked.links != styled.links {
+                            return Err("The rule-free underline reference changed the PDF pages or links".into());
+                        }
+                        reference_targets += checked.target_instances;
+                        verification::compare_inline_probe(&checked.view, &styled.view).map_err(fail)?;
+                    }
+                }
+                _ => return Err("The underline verification is incomplete".into()),
+            }
+            let windows = remaining_windows.get_or_insert_with(|| remaining_underline_windows(page, plain_page_total));
+            let Some(next) = windows.next() else { break };
+            (start, count) = next;
+        }
+        require_retained_underlines(&before_seen)?;
+        require_retained_underlines(&after_seen)?;
+        if reference.is_some() {
+            require_retained_underlines(&reference_seen)?;
+            if reference_targets != 1 {
+                return Err("The independent reference needs one visible source passage".into());
+            }
+        }
+        if old_targets != 1 || new_targets != 1 || rules != 1 {
+            return Err("The edit needs one visible underline for one source passage".into());
+        }
+        Ok(reference.map(|(build, _)| build))
     }
     pub(super) fn approve_layout(
         &self,
@@ -630,7 +879,21 @@ impl Backend {
                 verify_reorder_order(new_order.iter().map(|index| bounds[*index].1))?;
                 private_builds.extend([before, after]);
             }
-            Policy::DirectText { marker, before_probe, after_probe, origin: Some(origin), list_item, style_change, .. } => {
+            Policy::Underline { marker, rule_marker, retained_markers, before_probe, after_probe, reference_probe, origin, added } => {
+                let retained_markers: Vec<_> = retained_markers.iter().map(String::as_str).collect();
+                let before = self.private_layout_build(request, before_probe.clone(), lease)?;
+                let after = self.private_layout_build(request, after_probe.clone(), lease)?;
+                same_recipe(&plan.baseline, &before)?;
+                same_recipe(&build, &after)?;
+                let reference = self.verify_underline(
+                    &plan.baseline, &build, &before, &after, marker, rule_marker, &retained_markers,
+                    origin, *added, request, reference_probe, lease,
+                )?;
+                private_builds.extend([before, after]);
+                private_builds.extend(reference);
+            }
+            Policy::DirectText { marker, retained_markers, before_probe, after_probe, origin: Some(origin), list_item, style_change, .. } => {
+                let retained_markers: Vec<_> = retained_markers.iter().map(String::as_str).collect();
                 let sources = before_probe.as_ref().ok_or("The inline edit is missing its source proof")?;
                 let retained = plan.baseline.inline_probe.get().filter(|probe| {
                     probe.marker == *marker
@@ -651,7 +914,9 @@ impl Backend {
                         evidence.verify_origin(origin)?;
                         return Ok(Arc::clone(evidence));
                     }
-                    self.inline_evidence(&plan.baseline, Some((&probe, marker)), Some(origin), *list_item, &lease.cancel).map(Arc::new)
+                    self.inline_evidence(
+                        &plan.baseline, Some((&probe, marker)), Some(origin), *list_item, &retained_markers, &lease.cancel,
+                    ).map(Arc::new)
                 };
                 let (before, next) = if let Some(sources) = after_probe {
                     // Share the job's cancellation and keep the before PDFs
@@ -682,9 +947,11 @@ impl Backend {
                     same_recipe(&build, probe)?;
                 }
                 let after = self.inline_evidence(
-                    &build, next.as_ref().map(|probe| (probe.as_ref(), marker.as_str())), None, *list_item, &lease.cancel,
+                    &build, next.as_ref().map(|probe| (probe.as_ref(), marker.as_str())), None,
+                    *list_item, &retained_markers, &lease.cancel,
                 )?;
-                if before.outside != after.outside || before.graphics != after.graphics {
+                if before.outside != after.outside || before.graphics != after.graphics
+                    || before.protected_graphics != after.protected_graphics {
                     return Err("Text or graphics outside the edited passage changed".into());
                 }
                 if *style_change && (before.target_page_raster.is_none()

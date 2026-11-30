@@ -1,4 +1,4 @@
-//! Small explicitly declared ABI surface from the pinned PDFium 156 development binding.
+//! Small explicitly declared ABI surface from the pinned PDFium runtime.
 //! No PDFium code is loaded into the application process.
 use sha2::{Digest, Sha256};
 use std::{
@@ -20,6 +20,9 @@ pub type Handle = *mut c_void;
 #[repr(C)]
 #[derive(Default)]
 pub struct PageRect { pub left: f32, pub top: f32, pub right: f32, pub bottom: f32 }
+#[repr(C)]
+#[derive(Default)]
+pub struct Matrix { pub a: f32, pub b: f32, pub c: f32, pub d: f32, pub e: f32, pub f: f32 }
 pub type Result<T> = std::result::Result<T, String>;
 pub use texloom_build::inspection_worker::DLL_SHA256;
 struct Library {
@@ -129,6 +132,8 @@ api! {
     FPDFText_CountChars(Handle)->i32;
     FPDFText_GetUnicode(Handle,i32)->u32;
     FPDFText_GetCharBox(Handle,i32,*mut f64,*mut f64,*mut f64,*mut f64)->i32;
+    FPDFText_GetLooseCharBox(Handle,i32,*mut PageRect)->i32;
+    FPDFTextObj_GetTextRenderMode(Handle)->i32;
     FPDFText_GetCharOrigin(Handle,i32,*mut f64,*mut f64)->i32;
     FPDFText_GetTextObject(Handle,i32)->Handle;
     FPDFPage_CountObjects(Handle)->i32;
@@ -138,6 +143,20 @@ api! {
     FPDFPageObj_GetMark(Handle,u32)->Handle;
     FPDFPageObjMark_GetName(Handle,*mut c_void,u32,*mut u32)->i32;
     FPDFPageObj_GetBounds(Handle,*mut f32,*mut f32,*mut f32,*mut f32)->i32;
+    FPDFPageObj_GetFillColor(Handle,*mut u32,*mut u32,*mut u32,*mut u32)->i32;
+    FPDFPageObj_GetStrokeColor(Handle,*mut u32,*mut u32,*mut u32,*mut u32)->i32;
+    FPDFPageObj_HasTransparency(Handle)->i32;
+    FPDFPageObj_SetIsActive(Handle,i32)->i32;
+    FPDFPageObj_GetStrokeWidth(Handle,*mut f32)->i32;
+    FPDFPageObj_GetLineCap(Handle)->i32;
+    FPDFPageObj_GetDashCount(Handle)->i32;
+    FPDFPageObj_GetMatrix(Handle,*mut Matrix)->i32;
+    FPDFPath_GetDrawMode(Handle,*mut i32,*mut i32)->i32;
+    FPDFPath_CountSegments(Handle)->i32;
+    FPDFPath_GetPathSegment(Handle,i32)->Handle;
+    FPDFPathSegment_GetType(Handle)->i32;
+    FPDFPathSegment_GetPoint(Handle,*mut f32,*mut f32)->i32;
+    FPDFPathSegment_GetClose(Handle)->i32;
     FPDFPageObj_Transform(Handle,f64,f64,f64,f64,f64,f64)->();
     FPDFBitmap_CreateEx(i32,i32,i32,*mut c_void,i32)->Handle;
     FPDFBitmap_Destroy(Handle)->();

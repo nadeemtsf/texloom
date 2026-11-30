@@ -80,6 +80,7 @@ const state={
 };
 let inlineEditContext=null,inlineTransaction=null;
 const inlineSessions=new Set();
+const inlineStyleShortcuts=new Map([['b','bold'],['i','italic'],['u','underline']]);
 // Dedicated keys follow native history even when setValue clears Monaco's stack.
 const undoContext=editor.createContextKey('texloomCanUndo',false);
 const redoContext=editor.createContextKey('texloomCanRedo',false);
@@ -1050,7 +1051,8 @@ function inlineKeydown(event,context){
   if(event.isComposing||context.composing)return;
   const shortcut=(event.ctrlKey||event.metaKey)&&!event.altKey&&!event.shiftKey;
   const key=event.key.toLowerCase();
-  if(shortcut&&(key==='b'||key==='i')){
+  const style=shortcut?inlineStyleShortcuts.get(key):undefined;
+  if(style){
     event.preventDefault();
     const {surface}=context,selection=surface.selection;
     if(!selection||selection.anchor===selection.head)return toast('Select the PDF text to format.');
@@ -1059,7 +1061,7 @@ function inlineKeydown(event,context){
     if(surface.caretBoundaries&&(!surface.caretBoundaries.has(start)||!surface.caretBoundaries.has(end))){
       return toast('Select complete characters to format.');
     }
-    void flushInlineEdit(context,{start,end,style:key==='b'?'bold':'italic'});
+    void flushInlineEdit(context,{start,end,style});
     return;
   }
   if(event.key==='Enter'&&context.entry.listItem&&!event.ctrlKey&&!event.metaKey&&!event.altKey){

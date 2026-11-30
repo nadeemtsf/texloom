@@ -337,8 +337,15 @@ pub(super) struct DirectTextPlan {
     pub(super) sources: BTreeMap<String, String>,
     pub(super) before_probe: Option<BTreeMap<String, String>>,
     pub(super) after_probe: Option<BTreeMap<String, String>>,
+    pub(super) underline: Option<UnderlineProofSources>,
+    pub(super) retained_rules: usize,
     pub(super) displacement: Option<(f64, f64)>,
     pub(super) list_item: bool,
+}
+
+pub(super) struct UnderlineProofSources {
+    pub(super) added: bool,
+    pub(super) reference: BTreeMap<String, String>,
 }
 
 fn mark_text_range(
@@ -466,6 +473,16 @@ fn mark_inline_flow(
     mark_text_ranges(request, source, &[(range, &request.id)], true)
 }
 
+fn mark_underline_flow(
+    request: &ObjectEditRequest,
+    source: &str,
+    range: std::ops::Range<usize>,
+    rule: Option<std::ops::Range<usize>>,
+) -> Result<BTreeMap<String, String>> {
+    let marked = texloom_core::inline_flow::mark_inline_underline_probe(source, range, &request.id, rule)?;
+    prepare_text_probe(request, marked)
+}
+
 pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectTextPlan> {
     relative(&request.main)?;
     relative(&request.file)?;
@@ -485,6 +502,8 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
     let mut displacement = None;
     let mut heading = None;
     let mut list_item = false;
+    let mut underline = None;
+    let mut retained_rules = 0;
     let (updated, range, before_probe) = match request.action.as_str() {
         "append_paragraph" if request.file == request.main && request.plain
             && request.selection.is_none() && request.expected.is_none()
@@ -523,13 +542,28 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
                     let visible = EditorProjection::new(&flow.text);
                     let selection = visible.source_offset(format.start).map_err(fail)?
                         ..visible.source_offset(format.end).map_err(fail)?;
-                    texloom_core::inline_flow::format_inline_flow(source, &flow, selection, &format.style)?
+                    let (updated, updated_range, rule) =
+                        texloom_core::inline_flow::plan_inline_format(source, &flow, selection, &format.style)?;
+                    underline = rule.map(|rule| (rule, range.clone()));
+                    (updated, updated_range)
                 }
                 _ => return Err("Choose either a text edit or a style change.".into()),
             };
             heading = flow.heading;
             list_item = flow.list_item;
-            let before = mark_inline_flow(request, source, range, heading, list_item)?;
+            let current_rule = underline.as_ref().and_then(|(rule, _)| (!rule.added).then_some(&rule.range));
+            let before_rules = texloom_core::inline_flow::inline_underline_ranges(source, range.clone())?;
+            let after_rules = texloom_core::inline_flow::inline_underline_ranges(&updated, new_range.clone())?;
+            let new_rule = underline.as_ref().and_then(|(rule, _)| rule.added.then_some(&rule.range));
+            retained_rules = before_rules.iter().filter(|rule| Some(*rule) != current_rule).count();
+            if retained_rules != after_rules.iter().filter(|rule| Some(*rule) != new_rule).count() {
+                return Err("This edit would alter the existing underline commands.".into());
+            }
+            let before = if retained_rules > 0 || underline.is_some() {
+                mark_underline_flow(request, source, range, current_rule.cloned())?
+            } else {
+                mark_inline_flow(request, source, range, heading, list_item)?
+            };
             (updated, new_range, Some(before))
         }
         "replace_source" | "move_source" => {
@@ -584,20 +618,30 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
         }
         _ => return Err("Unsupported direct text operation".into()),
     };
-    let after_probe = if request.action == "edit_plain_flow" {
+    let after_probe = if retained_rules > 0 || underline.is_some() {
+        let new_rule = underline.as_ref().and_then(|(rule, _)| rule.added.then(|| rule.range.clone()));
+        Some(mark_underline_flow(request, &updated, range.clone(), new_rule)?)
+    } else if request.action == "edit_plain_flow" {
         if request.content.as_deref().is_some_and(|draft| draft.trim().is_empty())
             && !heading.is_some_and(|heading| heading.numbered)
         {
             None
         } else {
-            Some(mark_inline_flow(request, &updated, range, heading, list_item)?)
+            Some(mark_inline_flow(request, &updated, range.clone(), heading, list_item)?)
         }
     } else {
-        Some(mark_text_range(request, &updated, range)?)
+        Some(mark_text_range(request, &updated, range.clone())?)
     };
+    let underline = underline.map(|(rule, old_range)| -> Result<_> {
+        let (styled, passage) = if rule.added { (&updated, range) } else { (source, old_range) };
+        let marked = texloom_core::inline_flow::mark_inline_underline_reference(
+            styled, passage, &request.id, rule.range,
+        )?;
+        Ok(UnderlineProofSources { added: rule.added, reference: prepare_text_probe(request, marked)? })
+    }).transpose()?;
     let mut sources = request.sources.clone();
     sources.insert(request.file.clone(), updated);
-    Ok(DirectTextPlan { sources, before_probe, after_probe, displacement, list_item })
+    Ok(DirectTextPlan { sources, before_probe, after_probe, displacement, list_item, underline, retained_rules })
 }
 
 pub(super) struct ReorderPlan {

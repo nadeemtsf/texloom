@@ -1,11 +1,13 @@
 mod api;
 mod links;
 mod target;
+mod underline;
 use api::{Handle, Pdfium, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::windows::fs::OpenOptionsExt,
@@ -23,6 +25,10 @@ struct Request {
     pdf_sha256: String,
     #[serde(default)]
     target_marker: Option<String>,
+    #[serde(default)]
+    underline_marker: Option<String>,
+    #[serde(default)]
+    existing_underlines: Vec<String>,
     #[serde(default)]
     target_translation: Option<[f64;2]>,
     #[serde(default)]
@@ -164,6 +170,11 @@ fn inspect(request: &Request, prefix: &Path) -> Result<Value> {
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut total_pixels = 0usize;
     let mut instances = std::collections::BTreeSet::new();
+    let marker = request.underline_marker.as_deref();
+    let requested_rules: BTreeSet<_> = request.existing_underlines.iter().map(String::as_str)
+        .chain(marker).collect();
+    let mut proved_rules = BTreeMap::new();
+    let mut underline_without_rule_sha256 = None;
     let mut target_glyphs = 0usize;
     for index in start..end {
         let local_page=index-start+1;
@@ -209,17 +220,21 @@ fn inspect(request: &Request, prefix: &Path) -> Result<Value> {
         let record_start = records.len();
         let mut text_objects = Vec::new();
         let mut selected_objects = Vec::new();
+        let mut underline_marks = BTreeMap::new();
+        let mut underline_text = BTreeMap::<&str, BTreeSet<usize>>::new();
+        let mut underline_characters = Vec::new();
+        let mut underline_rules = BTreeMap::new();
         let chars = bounded(unsafe { (api.FPDFText_CountChars)(text.raw) }, 50_000)?;
-        let mut index = 0;
-        while index < chars {
-            let i = index;
-            index += 1;
+        let mut char_index = 0;
+        while char_index < chars {
+            let i = char_index;
+            char_index += 1;
             let code = unsafe { (api.FPDFText_GetUnicode)(text.raw, i) };
             let value = match char::from_u32(code) {
                 Some(value) => value,
                 None => {
                     let value = supplementary_character(&api, text.raw, i, chars, code)?;
-                    index += 1;
+                    char_index += 1;
                     value
                 }
             };
@@ -229,6 +244,7 @@ fn inspect(request: &Request, prefix: &Path) -> Result<Value> {
             check(code != 0, "PDF text has no Unicode mapping")?;
             let [left, bottom, right, top] = character_box(&api, text.raw, i)?;
             check(records.len() < 50_000, "Document exceeds glyph budget")?;
+            if !requested_rules.is_empty() { underline_characters.push(i); }
             records.push(json!({"text":value.to_string(),"page":local_page,"x":left,"y":height-top,"width":right-left,"height":top-bottom}));
         }
         let objects = bounded(unsafe { (api.FPDFPage_CountObjects)(page.raw) }, 10_000)?;
@@ -240,13 +256,20 @@ fn inspect(request: &Request, prefix: &Path) -> Result<Value> {
                 (1..=4).contains(&kind)||(kind==5&&request.target_marker.is_none()),
                 "Form XObjects or unknown paint require an inspection adapter",
             )?;
-            let selected = if let Some(name) = &request.target_marker {
-                target::marked(&api, object, name, index, &mut instances)?
+            let marks = if let Some(name) = &request.target_marker {
+                target::marked(&api, object, name, &requested_rules, index, &mut instances)?
             } else {
-                false
+                target::MarkMatch { selected: false, underline: None }
             };
-            check(!selected || kind == 1, "Target contains non-text paint")?;
-            if selected {selected_objects.push(object);}
+            let is_rule = kind == 2 && marks.underline.is_some();
+            check(!marks.selected || kind == 1 || is_rule, "Target contains non-text paint")?;
+            if marks.selected && kind == 1 { selected_objects.push(object); }
+            if let Some((id, mark)) = marks.underline {
+                check(
+                    underline_marks.insert(id, mark).is_none_or(|first| first == mark),
+                    "Underline marker has multiple rendered instances",
+                )?;
+            }
             if kind == 1 && request.target_marker.is_none() {
                 continue;
             }
@@ -263,13 +286,28 @@ fn inspect(request: &Request, prefix: &Path) -> Result<Value> {
                 } != 0,
                 "Missing non-text object geometry",
             )?;
-            rectangle([left as f64, bottom as f64, right as f64, top as f64])?;
+            let bounds = [left, bottom, right, top].map(f64::from);
+            rectangle(bounds)?;
             if kind == 1 {
+                if let Some((id, _)) = marks.underline {
+                    underline_text.entry(id).or_default().insert(object as usize);
+                }
                 text_objects.push(target::TextObject {
-                    bounds: [left as f64, bottom as f64, right as f64, top as f64],
-                    selected,
+                    bounds,
+                    selected: marks.selected,
                 });
                 continue;
+            }
+            if let Some((id, _)) = marks.underline.filter(|_| is_rule) {
+                check(!underline_rules.contains_key(id), "Underline marker contains multiple rules")?;
+                check(!proved_rules.contains_key(id), "Underline marker has multiple rendered instances")?;
+                let rule = underline::Rule::read(&api, object, [width, height])?;
+                check(
+                    !underline_rules.values().any(|existing| rule.overlaps(existing)),
+                    "Marked underline rules have overlapping paint",
+                )?;
+                underline_rules.insert(id, rule);
+                proved_rules.insert(id, graphics.len());
             }
             check(
                 graphics.len() < 10_000,
@@ -277,6 +315,11 @@ fn inspect(request: &Request, prefix: &Path) -> Result<Value> {
             )?;
             graphics.push(json!({"type":kind,"page":local_page,"x":left as f64,"y":height-top as f64,"width":right as f64-left as f64,"height":top as f64-bottom as f64}));
         }
+        for (id, rule) in &underline_rules {
+            let objects = underline_text.remove(id).ok_or("Underline marker contains no visible glyphs")?;
+            rule.verify_text(&api, text.raw, &underline_characters, &objects)?;
+        }
+        check(underline_text.is_empty(), "Underlined text has no attributable rule")?;
         if request.target_marker.is_some() {
             if request.page_window.is_some() && selected_objects.is_empty() {
                 for record in &mut records[record_start..]{record["target"]=json!(false);}
@@ -304,13 +347,17 @@ fn inspect(request: &Request, prefix: &Path) -> Result<Value> {
             unsafe { (api.FPDFBitmap_CreateEx)(w as i32, h as i32, 2, std::ptr::null_mut(), 0) },
             api.FPDFBitmap_Destroy,
         )?;
-        check(
-            unsafe { (api.FPDFBitmap_FillRect)(bitmap.raw, 0, 0, w as i32, h as i32, 0xffffffff) } != 0,
-            "PDFium could not initialize the raster background",
-        )?;
-        unsafe {
-            (api.FPDF_RenderPageBitmap)(bitmap.raw, page.raw, 0, 0, w as i32, h as i32, 0, 1);
-        }
+        let render = || -> Result<()> {
+            check(
+                unsafe { (api.FPDFBitmap_FillRect)(bitmap.raw, 0, 0, w as i32, h as i32, 0xffffffff) } != 0,
+                "PDFium could not initialize the raster background",
+            )?;
+            unsafe {
+                (api.FPDF_RenderPageBitmap)(bitmap.raw, page.raw, 0, 0, w as i32, h as i32, 0, 1);
+            }
+            Ok(())
+        };
+        render()?;
         let stride = usize::try_from(unsafe { (api.FPDFBitmap_GetStride)(bitmap.raw) })
             .map_err(|_| "Invalid bitmap stride")?;
         let length = stride.checked_mul(h).ok_or("Bitmap length overflow")?;
@@ -330,6 +377,30 @@ fn inspect(request: &Request, prefix: &Path) -> Result<Value> {
             write_temporary_raster(&path, pixels)?;
             (Some(path), digest(pixels))
         };
+        if !underline_rules.is_empty() {
+            // An attributed path must visibly contribute even if other paint
+            // overlaps it. Existing paths are restored before trying the next.
+            let visible = texloom_build::inspection_worker::visible_raster_sha256(pixels, stride, w * 3)?;
+            for (id, rule) in underline_rules {
+                total_pixels = total_pixels.checked_add(count).ok_or("Raster budget overflow")?;
+                check(total_pixels <= 64_000_000, "PDF exceeds raster budget")?;
+                check(
+                    unsafe { (api.FPDFPageObj_SetIsActive)(rule.object, 0) } != 0,
+                    "PDFium could not suppress the attributed underline",
+                )?;
+                render()?;
+                let pixels = unsafe { std::slice::from_raw_parts(buffer.cast::<u8>(), length) };
+                let suppressed = texloom_build::inspection_worker::visible_raster_sha256(pixels, stride, w * 3)?;
+                check(visible != suppressed, "The marked underline has no visible paint")?;
+                check(
+                    unsafe { (api.FPDFPageObj_SetIsActive)(rule.object, 1) } != 0,
+                    "PDFium could not restore the attributed underline",
+                )?;
+                if marker == Some(id) {
+                    underline_without_rule_sha256 = Some(suppressed);
+                }
+            }
+        }
         rasters.push(json!({"path":path,"width":w,"height":h,"stride":stride,"channels":3,"scale":2,"sha256":sha256}));
     }
     if request.target_marker.is_some() {
@@ -345,6 +416,14 @@ fn inspect(request: &Request, prefix: &Path) -> Result<Value> {
             "target":request.target_marker.as_ref().map(|name|json!({"marker":name,"instances":instances.len(),"glyphs":target_glyphs})),"translation":request.target_translation,
             "limitations":["Experimental Windows worker; broader marker attribution, UserUnit and native commit binding need acceptance.","Forms and nonzero page origins/rotation are refused."]});
     if request.page_window.is_some(){evidence["window"]=json!({"start":start,"total":page_count});}
+    if let Some(marker) = &request.underline_marker {
+        evidence["underline"] = json!({"marker":marker,"graphic_index":proved_rules.get(marker.as_str()),"without_rule_sha256":underline_without_rule_sha256});
+    }
+    if !request.existing_underlines.is_empty() {
+        evidence["existing_underlines"] = json!(request.existing_underlines.iter().map(|id| {
+            json!({"marker": id, "graphic_index": proved_rules.get(id.as_str())})
+        }).collect::<Vec<_>>());
+    }
     Ok(evidence)
 }
 pub fn run() -> Result<()> {
@@ -381,6 +460,28 @@ pub fn run() -> Result<()> {
         )?;
     }
     if let Some([dx,dy])=request.target_translation {check(request.target_marker.is_some()&&dx.is_finite()&&dy.is_finite()&&dx.abs()<=2000.0&&dy.abs()<=2000.0,"Invalid target raster prediction")?;}
+    if let Some(marker) = &request.underline_marker {
+        check(
+            texloom_build::inspection_worker::is_underline_marker(marker)
+                && request.target_marker.is_some()
+                && request.page_window.is_some()
+                && request.target_translation.is_none()
+                && request.raster_digests_only,
+            "Invalid underline inspection request",
+        )?;
+    }
+    if !request.existing_underlines.is_empty() {
+        check(
+            request.target_marker.is_some()
+                && request.page_window.is_some()
+                && request.target_translation.is_none()
+                && texloom_build::inspection_worker::valid_existing_underlines(
+                    &request.existing_underlines.iter().map(String::as_str).collect::<Vec<_>>(),
+                    request.underline_marker.as_deref(),
+                ),
+            "Invalid existing underline inspection request",
+        )?;
+    }
     check(
         !request.raster_digests_only || (request.page_window.is_some() && request.target_translation.is_none()),
         "Raster digests require an untranslated page window",
