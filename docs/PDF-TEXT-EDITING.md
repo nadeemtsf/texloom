@@ -8,6 +8,7 @@ Word’s documented file structure stores main-story paragraphs and text runs. I
 | --- | --- |
 | Click between letters | Project the caret into a known range of the current LaTeX source from the PDF already on screen. |
 | Arrow and Shift-arrow movement | Keep one text selection across consecutive paragraphs. Wrapped rows share offsets in the paragraph text. |
+| Shift+Home and Shift+End | Extend the selection to the start or end of the rendered row inside the active passage. |
 | Backspace at a paragraph start | Delete the paragraph separator and reflow the joined text. At a soft wrap, Backspace removes the preceding logical character. |
 | Tab and spaces | Keep focus inside the document and preserve the spacing in the LaTeX source. Word uses configurable paragraph tab stops. This Texloom implementation inserts a fixed four-space tab using standard LaTeX spacing commands. |
 | Continue typing during layout | Keep the draft and its caret while Texloom verifies a compiled update. A result for an older draft must preserve newer keystrokes. |
