@@ -1,6 +1,6 @@
 use crate::{
-    argument, command, document_bounds, escape_text, objects::simple_definitions, skip_literal,
-    skip_space, Result,
+    argument, command, document_bounds, escape_text, explicit_text_symbol, objects::simple_definitions,
+    skip_literal, skip_space, Result, NONBREAKING_SPACE,
 };
 use std::{collections::BTreeSet, ops::Range};
 
@@ -91,6 +91,7 @@ fn parse(
                 return None;
             }
             end = after;
+            let symbol = explicit_text_symbol(name);
             let text = match name {
                 "\\\\" => {
                     end = line_break(&source[..range.end], after)?;
@@ -126,20 +127,9 @@ fn parse(
                 "\\{" => "{",
                 "\\}" => "}",
                 "\\ " => " ",
-                "\\textbackslash" | "\\textasciitilde" | "\\textasciicircum" | "\\textless"
-                | "\\textgreater" | "\\textquotesingle" | "\\textasciigrave"
-                    if source[after..range.end].starts_with("{}") =>
-                {
+                _ if symbol.is_some() && source[after..range.end].starts_with("{}") => {
                     end += 2;
-                    match name {
-                        "\\textbackslash" => "\\",
-                        "\\textasciitilde" => "~",
-                        "\\textless" => "<",
-                        "\\textgreater" => ">",
-                        "\\textquotesingle" => "'",
-                        "\\textasciigrave" => "`",
-                        _ => "^",
-                    }
+                    symbol?
                 }
                 _ => {
                     let (_, body) = definitions.iter().rev().find(|(key, _)| key == name)?;
@@ -162,6 +152,8 @@ fn parse(
                 return None;
             }
             push(pieces, cursor..end, text);
+        } else if ch == '~' {
+            push(pieces, cursor..end, NONBREAKING_SPACE);
         } else if ch.is_ascii_whitespace() {
             end = range.end
                 - rest
@@ -1052,6 +1044,8 @@ pub fn format_inline_flow(
 fn literal_format_piece(source: &str, rendered: &str) -> bool {
     (source == rendered && rendered.chars().count() == 1)
         || (rendered == " " && source.bytes().all(|byte| byte.is_ascii_whitespace()))
+        || (rendered == NONBREAKING_SPACE && source == "~")
+        || source.strip_suffix("{}").and_then(explicit_text_symbol) == Some(rendered)
         || (rendered.chars().count() == 1 && source.starts_with('\\')
             && escape_text(rendered) == source)
 }
@@ -1163,6 +1157,19 @@ mod tests {
     use super::*;
 
     const EXAMPLE: &str = include_str!("../../../resources/main.tex");
+
+    #[test]
+    fn inline_typography_retains_nonbreaking_spaces_and_symbol_commands() {
+        let source = "\\begin{document}\r\nA 256~MiB limit and rows 2\\textendash{}4 need 64\\nobreakspace{}KiB.\r\n\\end{document}";
+        let flow = inline_flows(source).remove(0);
+        assert_eq!(flow.text, "A 256\u{a0}MiB limit and rows 2–4 need 64\u{a0}KiB.");
+        let draft = flow.text.replace("256", "512").replace("need", "use");
+        assert_eq!(edit_inline_flow(source, &flow, &draft).unwrap().0,
+            source.replace("256", "512").replace("need", "use"));
+        let start = flow.text.find("256").unwrap();
+        assert_eq!(format_inline_flow(source,&flow,start..start+"256\u{a0}MiB".len(),"bold").unwrap().0,
+            source.replace("256~MiB", "\\textbf{256~MiB}"));
+    }
 
     #[test]
     fn inline_format_preserves_exact_text_and_source_separators() {

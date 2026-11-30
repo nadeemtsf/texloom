@@ -207,6 +207,28 @@ pub fn byte_to_utf16(s: &str, byte: usize) -> Result<usize> {
     s.get(..byte).map(|p| p.encode_utf16().count()).ok_or_else(|| "Invalid character boundary".into())
 }
 
+pub(crate) const NONBREAKING_SPACE: &str = "\u{a0}";
+
+pub(crate) fn explicit_text_symbol(command: &str) -> Option<&'static str> {
+    Some(match command {
+        "\\textbackslash" => "\\",
+        "\\textasciitilde" => "~",
+        "\\textasciicircum" => "^",
+        "\\textless" => "<",
+        "\\textgreater" => ">",
+        "\\textquotesingle" => "'",
+        "\\textasciigrave" => "`",
+        "\\textendash" => "–",
+        "\\textemdash" => "—",
+        "\\textquotedblleft" => "“",
+        "\\textquotedblright" => "”",
+        "\\textquoteleft" => "‘",
+        "\\textquoteright" => "’",
+        "\\nobreakspace" => NONBREAKING_SPACE,
+        _ => return None,
+    })
+}
+
 pub fn escape_text(s: &str) -> String {
     let mut result = String::new();
     for ch in s.chars() {
