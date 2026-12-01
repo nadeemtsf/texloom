@@ -259,6 +259,7 @@ export interface BuildReplies {
 }
 
 export interface WorkspaceRequests {
+  startup_project_path: EmptyRequest;
   open_project: OpenProjectRequest;
   open_recent: PathRequest;
   recent_projects: EmptyRequest;
@@ -289,6 +290,7 @@ export interface WorkspaceRequests {
 }
 
 export interface WorkspaceReplies {
+  startup_project_path: string | null;
   open_project: { id: string, name: string, main: string, sources: { [key in string]?: string }, recoveries: Array<PendingSave>, recovery_error: string | null, restored: boolean, draft_warning: string | null, source_only: boolean, };
   open_recent: { id: string, name: string, main: string, sources: { [key in string]?: string }, recoveries: Array<PendingSave>, recovery_error: string | null, restored: boolean, draft_warning: string | null, source_only: boolean, };
   recent_projects: Array<{ path: string, name: string, main: string, engine: string, opened: number, }>;

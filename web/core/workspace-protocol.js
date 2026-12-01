@@ -90,7 +90,7 @@ function model(v) {
     }
 }
 const commands = new Set([
-    'open_project', 'open_recent', 'recent_projects', 'create_project', 'import_project_archive', 'export_project_archive', 'import_image',
+    'startup_project_path', 'open_project', 'open_recent', 'recent_projects', 'create_project', 'import_project_archive', 'export_project_archive', 'import_image',
     'review_encoding', 'preview_encoding', 'convert_encoding', 'copy_document', 'project_recoveries', 'recover_document',
     'discard_document_recovery', 'typing_drafts', 'open_typing_draft', 'discard_typing_draft', 'close_document', 'mark_clean_exit',
     'document_snapshot', 'document_prepare', 'describe_adapters', 'plan_adapter', 'plan_text_object', 'describe_text_edit', 'preview_text_edit', 'inline_flows',
@@ -99,6 +99,8 @@ export function acceptWorkspaceReply(name, args, value) {
     const a = args;
     if (['open_project', 'open_recent', 'open_typing_draft', 'recover_document'].includes(name))
         project(value);
+    else if (name === 'startup_project_path')
+        require(value === null || nonempty(value) && value.endsWith('.tex'));
     else if (name === 'document_snapshot')
         assertSnapshot(value);
     else if (name === 'document_prepare') {

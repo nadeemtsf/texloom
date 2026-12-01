@@ -8,7 +8,8 @@ import {DocumentClient,editorText,sameSources} from '../web/core/document-client
 import {TypingRecoveryController} from '../web/core/typing-recovery.js';
 import {CloseController} from '../web/core/close-controller.js';
 import {createWorkspaceInvoke} from '../web/core/workspace-protocol.js';
-import {ProjectControls} from '../web/core/project-controls.js';
+import {ProjectControls,renderProjectRecents} from '../web/core/project-controls.js';
+import {HomeLauncher} from '../web/core/home-launcher.js';
 import {PDFSearch} from '../web/core/pdf-search.js';
 import {bindPDFScrolling} from '../web/core/pdf-scroll.js';
 import {SetupHelp} from '../web/core/setup-help.js';
@@ -37,6 +38,52 @@ async function changeSource(t,transform){
  t.handlers.change({changes:[{rangeOffset:0,rangeLength:original.length,text:t.model.value}]});
  await t.context.shell.state.client.flush();
 }
+
+test('a normal launch shows Home and recent projects without starting TeX',async()=>{
+ const t=boot({example:false});await t.context.startup;
+ assert.deepEqual(t.calls.map(([name])=>name),['startup_project_path','recent_projects']);
+ assert.equal(t.context.shell.state.project,null);
+ assert.equal(t.context.shell.homeLauncher.onHome,true);
+ assert.equal(t.elements.get('workspace-editor').inert,true);
+ assert.equal(t.elements.get('home-recents').textContent,'Projects you open will appear here.');
+});
+
+test('a direct .tex launch opens the source and waits for Compile',async()=>{
+ const path='C:/Documents/Draft folder/main.tex';
+ const t=boot({example:false,startupPath:path});await t.context.startup;
+ assert.deepEqual(t.calls.map(([name])=>name),['startup_project_path','open_project','document_snapshot']);
+ assert.equal(t.calls[1][1].path,path);
+ assert.equal(t.context.shell.state.project.id,'opened-path');
+ assert.equal(t.context.shell.homeLauncher.onHome,false);
+ assert.equal(t.elements.get('workspace-editor').inert,false);
+ assert.equal(t.context.shell.state.compileApproved,false);
+});
+
+test('an unavailable startup path leaves Home ready for a different project',async()=>{
+ const t=boot({example:false,startupPath:'C:/missing/main.tex',pathFailure:'Project moved'});
+ await t.context.startup;
+ assert.deepEqual(t.calls.map(([name])=>name),['startup_project_path','open_project','recent_projects']);
+ assert.equal(t.context.shell.homeLauncher.onHome,true);
+ assert.equal(t.context.shell.state.project,null);
+ assert.equal(t.elements.get('toast').textContent,'Project moved');
+});
+
+test('a missing recent project leaves the previous project and view available',async()=>{
+ const recent={name:'Missing Article',path:'missing/main.tex',main:'main.tex',engine:'auto',opened:100};
+ const t=boot({recents:[recent],recentFailure:'Project moved'});await t.context.startup;
+ const {state}=t.context.shell,client=state.client;
+ await t.elements.get('home-tab').onclick();
+ assert.equal(t.elements.get('workspace-editor').inert,true);
+ const tools=t.elements.get('home-recents');
+ assert.equal(tools.children[0].textContent,'Missing Article · main.tex');
+ await tools.children[0].onclick();
+ assert.equal(t.elements.get('toast').textContent,'Project moved');
+ assert.equal(t.context.shell.homeLauncher.onHome,true);
+ assert.equal(state.client,client);
+ t.elements.get('editor-tab').onclick();
+ assert.equal(t.elements.get('workspace-editor').inert,false);
+ assert.equal(state.client,client);
+});
 
 test('the shipped shell requests and publishes only a settled PDF',async()=>{
  const t=boot({deferCompile:true});await tick();
@@ -133,7 +180,7 @@ test('a later compiler failure clears the preliminary view and retains the earli
 
 // Run the complete production shell. IDs come only from the shipped HTML;
 // looking up a missing control returns null, as it does in the actual WebView.
-function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,adapterFailure=null,deferCompile=false,enablePreliminary=false,pendingSave=null,badRecoverySnapshot=false,withChapter=false,preferences=new Map()}={}){
+function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,adapterFailure=null,deferCompile=false,enablePreliminary=false,pendingSave=null,badRecoverySnapshot=false,withChapter=false,example=true,startupPath=null,recents=[],recentFailure=null,preferences=new Map()}={}){
   const calls=[],compileStates=[],elements=new Map(),options={},handlers={};
   function element(id=''){
     const classes=new Set(),attributes=new Map();
@@ -162,7 +209,7 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
     setPosition(position){handlers.lastPosition=position},focus(){}};
   let nativeSource=source;
   const autoTimers=new Map();let nextTimer=0;
-  const context={buildInlineIndex,draftRecoveryEnabled:false,...transactions,bindPDFScrolling,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,DocumentClient,editorText,sameSources,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,PDFSearch,SetupHelp,installPerformanceDiagnostics,performanceOutcome,structuredClone,console,
+  const context={buildInlineIndex,draftRecoveryEnabled:false,...transactions,bindPDFScrolling,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,DocumentClient,editorText,sameSources,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,renderProjectRecents,HomeLauncher,PDFSearch,SetupHelp,installPerformanceDiagnostics,performanceOutcome,structuredClone,console,
     createCompileInvoke,startPDFWorker,PreliminaryPreview,PreliminaryPDFSurface,renderPreliminaryPDF,acceptUnverifiedPreview,
     capturePDFScrollAnchor:()=>null,
     Channel:class{constructor(callback){this.onmessage=callback}},
@@ -183,6 +230,12 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
     open:async()=>null,save:async()=>null,confirm:async()=>true,
     nativeInvoke:async(name,args)=>{
       calls.push([name,args]);
+      if(name==='startup_project_path')return startupPath;
+      if(name==='recent_projects')return recents;
+      if(name==='open_recent'){
+        if(recentFailure)throw Error(recentFailure);
+        return project;
+      }
       if(name==='open_project'){
         if(openFailure)throw Error(openFailure);
         if(args.path&&pathFailure)throw Error(pathFailure);
@@ -217,9 +270,10 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
     };
     context.publishPDFView=()=>{};
   }
-  let script=app.replace(/^import .*;\r?$/gm,'').replace(/openProject\(\);\s*$/,'globalThis.startup = openProject();');
+  const startup=example?"$('home-example').onclick()":'launchApp()';
+  let script=app.replace(/^import .*;\r?$/gm,'').replace(/void launchApp\(\);\s*$/,'globalThis.startup = '+startup+';');
   if(enablePreliminary)script=script.replace('const ENABLE_PRELIMINARY_PREVIEW = false;','const ENABLE_PRELIMINARY_PREVIEW = true;');
-  vm.runInNewContext(script+'\nglobalThis.shell={state,preliminary,updateControls,applyLayoutControl,showFailure,projectControls};',context,{filename:'web/app.js'});
+  vm.runInNewContext(script+'\nglobalThis.shell={state,preliminary,updateControls,applyLayoutControl,showFailure,projectControls,homeLauncher};',context,{filename:'web/app.js'});
   return {context,calls,compileStates,elements,options,model,handlers,autoTimers};
 }
 
@@ -243,7 +297,7 @@ test('disabling Auto compile survives relaunch and leaves typing and manual Comp
   assert.equal(relaunched.compileStates.length,1);
 });
 
-test('the complete shipped shell opens a project and enables source editing',async()=>{
+test('opening the example enables source editing',async()=>{
   const t=boot();await t.context.startup;
   assert.equal(t.calls[0][0],'open_project');assert.equal(t.calls[0][1].path,null);
   assert.equal(t.context.shell.state.project.name,'Fixture');
