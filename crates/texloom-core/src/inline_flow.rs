@@ -669,7 +669,9 @@ fn list_item_flow(
     let mut pieces = Vec::new();
     parse(source, range.clone(), definitions, &mut pieces, true, 0)?;
     let text: String = pieces.iter().map(|piece| piece.text.as_str()).collect();
-    if text.trim().is_empty() || text.contains('\n') {
+    let only_line_breaks = pieces.iter().filter(|piece| piece.text == "\n")
+        .all(|piece| source[piece.source.clone()].starts_with(r"\\"));
+    if !only_line_breaks || text.split('\n').any(|line| line.trim().is_empty()) {
         return None;
     }
     Some(InlineFlow { range, text, heading: None, list_item: true, partial_start: false, pieces, hard_lines: false })
@@ -1340,8 +1342,10 @@ pub fn edit_inline_flow(
     if flow.heading.is_some() && draft.contains(['\n', '\t']) {
         return Err("A PDF heading edit must stay on one source text line".into());
     }
-    if flow.list_item && draft.contains('\n') {
-        return Err("Edit the list structure in the source editor.".into());
+    if flow.list_item && draft.contains('\n')
+        && draft.split('\n').any(|line| line.trim().is_empty())
+    {
+        return Err("A line break needs text on both sides inside the list item.".into());
     }
     let edits = differences(&flow.text, draft);
     if ambiguous_protected_edit(source, flow, draft, &edits) {
@@ -1400,7 +1404,7 @@ pub fn edit_inline_flow(
             if starts_with_empty_line {
                 replacement.push_str(EMPTY_LINE);
             }
-            replacement.push_str(&encode(&value, flow.hard_lines, line_ending));
+            replacement.push_str(&encode(&value, flow.hard_lines || flow.list_item, line_ending));
             if ends_with_empty_line {
                 replacement.push_str(EMPTY_LINE);
             }
@@ -1672,7 +1676,7 @@ Before \Name{} and \textbf{important} notes.
         let (edited, range) = edit_inline_flow(source, &items[0], "First line extends.").unwrap();
         assert_eq!(edited, source.replace("continues", "extends"));
         assert_eq!(&edited[range], "First \\textbf{line}\r\n  extends.");
-        assert!(edit_inline_flow(source, &items[0], "First line\nSecond item").is_err());
+        assert!(edit_inline_flow(source, &items[0], "\nFirst line").is_err());
     }
 
     #[test]
@@ -1689,6 +1693,23 @@ Before \Name{} and \textbf{important} notes.
         assert_eq!(items[0].text, "Last supported item.");
     }
 
+
+    #[test]
+    fn list_line_breaks_preserve_labels_other_items_and_crlf() {
+        let source = "\\begin{document}\r\n\\begin{enumerate}\r\n\\item\\label{item:first} First line Second line.\r\n\\item Neighbour.\r\n\\end{enumerate}\r\n\\end{document}";
+        let first = |source: &str| inline_flows(source).into_iter()
+            .find(|flow| flow.list_item && flow.text.starts_with("First")).unwrap();
+        let flow = first(source);
+        let (changed, _) = edit_inline_flow(source, &flow, "First line\nSecond line.").unwrap();
+        assert_eq!(changed, source.replace("First line Second", "First line\\\\\r\nSecond"));
+        assert_eq!(first(&changed).text, "First line\nSecond line.");
+        assert_eq!(edit_inline_flow(&changed, &first(&changed), "First lineSecond line.").unwrap().0,
+            source.replace("First line Second", "First lineSecond"));
+        assert!(edit_inline_flow(source, &flow, "First line\n\nSecond line.").is_err());
+        assert!(edit_inline_flow(source, &flow, "First line Second line.\n").is_err());
+        let multi_paragraph = source.replace("First line Second", "First line\r\n\r\nSecond");
+        assert!(!inline_flows(&multi_paragraph).iter().any(|flow| flow.text.starts_with("First")));
+    }
     #[test]
     fn shipped_signature_is_one_flow_and_only_edited_macro_use_expands() {
         let flow = inline_flows(EXAMPLE)
