@@ -988,7 +988,13 @@ fn verified_reorder_real_engine_workflow() {
         let result = Command::new(find_program(engine).unwrap())
             .args(["-no-shell-escape", "-halt-on-error", "-interaction=nonstopmode", "main.tex"])
             .current_dir(f.root.join("project")).output().unwrap();
-        assert!(result.status.success(), "{engine}: {}", String::from_utf8_lossy(&result.stdout));
+        assert!(
+            result.status.success(),
+            "{engine} external compile exited with {}.\nstdout: {}\nstderr: {}",
+            result.status,
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
         let aux = fs::read_to_string(f.root.join("project/main.aux")).unwrap();
         assert!(aux.contains(r"\newlabel{sec:ordering}{"), "{engine}: section label missing");
         assert!(aux.contains("Order}"), "{engine}: short title missing from auxiliary output");
@@ -1750,5 +1756,52 @@ fn inline_heading_format_real_engine_workflow() {
             backend.save_document(id, undone.revision).unwrap();
             assert_eq!(fs::read_to_string(&path).unwrap(), expected);
         }
+    }
+}
+
+#[test]
+#[ignore = "requires installed TeX engines and the pinned Windows verifier"]
+fn inline_list_break_real_engine_workflow() {
+    let original = "\\documentclass{article}\r\n\\pagestyle{empty}\r\n\\begin{document}\r\n\\begin{enumerate}\r\n\\item\\label{it:proof} Quiet here begins the next sentence.\r\n\\item Other item.\r\n\\end{enumerate}\r\n\\end{document}\r\n";
+    let changed = original.replace("Quiet here", "Quiet\\\\\r\nhere");
+    for engine in ["pdflatex", "xelatex", "lualatex"] {
+        let mut fixture = Fixture::new(original);
+        prepare_test_verifier(&mut fixture);
+        let path = fixture.root.join("project/main.tex").to_string_lossy().into_owned();
+        let backend = &fixture.backend;
+        let project = backend.open_project_with_profile(Some(path.clone()), Some(ProjectProfile {
+            schema: 1, main: "main.tex".into(), engine: engine.into(),
+        })).unwrap();
+        let id = &project.id;
+        let baseline = backend.compile_document(id, 0, None, None, 1).unwrap();
+        let checked = backend.inspect_layout(&backend.layout_build(&baseline.build_id).unwrap(), None, &Cancellation::default()).unwrap();
+        let first = checked.view.glyphs.iter().find(|glyph| glyph.text == "Q").unwrap();
+        let item = visual::inline_flows(original).unwrap().into_iter()
+            .find(|flow| flow.list_item == Some(true) && flow.text.starts_with("Quiet")).unwrap();
+        let request: ObjectEditRequest = serde_json::from_value(json!({
+            "sources": project.sources, "main":"main.tex", "file":"main.tex",
+            "action":"edit_plain_flow", "id":"list-break", "selection":item.range,
+            "expected":item.expected, "content":"Quiet\nhere begins the next sentence.", "plain":true,
+            "inline_origin":{"page":first.page+1,"x":first.bounds.x,
+                "y":first.bounds.y+first.bounds.height/2.0},
+        })).unwrap();
+        let plan = visual::plan_object_edit(request.clone()).unwrap();
+        assert_eq!(plan.sources, sources(&changed));
+        let prepared = backend.document_prepare_visual(
+            id, 0, plan.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
+        ).unwrap();
+        let result = backend.compile_document(id, 0, Some(&prepared.token), None, 2)
+            .unwrap_or_else(|error| panic!("{engine} list line break: {error}"));
+        let checked = backend.inspect_layout(&backend.layout_build(&result.build_id).unwrap(), None, &Cancellation::default()).unwrap();
+        let quiet = checked.view.glyphs.iter().find(|glyph| glyph.text == "Q").unwrap();
+        let here = checked.view.glyphs.iter().find(|glyph| glyph.text == "h").unwrap();
+        assert!(here.bounds.y > quiet.bounds.y + 2.0);
+        assert!((quiet.bounds.x - here.bounds.x).abs() < 2.0);
+        let edited = backend.document_commit(id, &prepared.token, &result.build_id).unwrap();
+        backend.save_document(id, edited.revision).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+        let undone = backend.document_history(id, edited.revision, false).unwrap();
+        backend.save_document(id, undone.revision).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
     }
 }

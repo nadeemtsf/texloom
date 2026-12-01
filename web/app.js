@@ -208,7 +208,8 @@ function updateControls(){
   const label=Number.isFinite(seconds)&&seconds>=0?`Last compile ${seconds.toFixed(2)} s`:'';
   if(timing.textContent!==label)timing.textContent=label;
   $('pages').classList.toggle('stale',state.revision!==state.compiled||state.busy);
-  $('selection-hint').textContent=inlineEditContext?.error||(state.mode==='read'?'Drag over text to highlight and copy it.':
+  $('selection-hint').textContent=inlineEditContext?.error||(inlinePending&&!$('auto').checked&&!state.busy?
+    'PDF edits waiting for Compile or Save.':state.mode==='read'?'Drag over text to highlight and copy it.':
     state.mode==='inline'?'Click to type. Drag to select text.':
     state.result&&!state.result.objects?.length?
       'Click text to select it. Shift-click or draw a box for a group.':
@@ -389,10 +390,10 @@ async function openProject(path=null,supplied=null,{compileOnOpen=false}={}){
     state.opening=false;editorReadOnly();updateControls();
     if(client&&state.client===client)sendSelection();
   }
-  await compile();
+  await compile('auto');
 }
 async function saveProject(){
-  if(inlineEditContext&&!await finishInlineEdit())return;
+  if(inlineEditContext&&!await finishInlineEdit({verify:true}))return;
   if(!state.project||state.saving||state.opening||state.mutating||state.composing)return;
   if(state.busy)return toast('Wait for the current compilation before saving.');
   state.saving=true;editorReadOnly();updateControls();
@@ -578,8 +579,16 @@ function publishPrepared(prepared,result,{preserveAnchor=false}={}){
 }
 async function compile(reason='manual'){
   if(!state.project)return;clearTimeout(state.compileTimer);
-  if(state.composing||state.saving||state.opening||state.mutating||inlineEditContext)return;
+  if(state.composing||state.saving||state.opening||state.mutating)return;
   if(reason==='auto'&&!$('auto').checked)return;
+  if(inlineEditContext){
+    if(reason!=='manual')return;
+    if(hasInlineDrafts()){
+      await finishInlineEdit({verify:true,keepFocus:true});
+      return;
+    }
+    for(const context of inlineSessions)closeInlineEdit(context);
+  }
   if(!state.compileApproved&&reason!=='manual')return;
   if(reason==='manual')state.compileApproved=true;
   if(state.busy){if(reason==='manual'||!state.pending)state.pending=reason;return}
@@ -1066,12 +1075,27 @@ function inlineKeydown(event,context){
   }
   if(event.key==='Enter'&&context.entry.listItem&&!event.ctrlKey&&!event.metaKey&&!event.altKey){
     event.preventDefault();
-    return toast('Use the source editor to add or split list items.');
+    if(event.shiftKey){
+      const {surface}=context,{selection,value}=surface;
+      if(!selection)return;
+      let start=Math.min(selection.anchor,selection.head),end=Math.max(selection.anchor,selection.head);
+      while(start>0&&value[start-1]===' ')start--;
+      while(value[end]===' ')end++;
+      const before=value.slice(0,start).split('\n').at(-1),after=value.slice(end).split('\n')[0];
+      if(!before.trim()||!after.trim())return toast('A line break needs text on both sides.');
+      surface.select(end,surface.rowAt(end),start);
+      surface.insert('\n');
+      return;
+    }
+    return toast('Use Shift+Enter for a line break. Edit the source to add a list item.');
   }
   if(event.key==='Tab'&&!event.ctrlKey&&!event.metaKey&&!event.altKey){
     event.preventDefault();
     if(!event.shiftKey)context.surface.insert('\t');
     return;
+  }
+  if((event.ctrlKey||event.metaKey)&&event.key==='Enter'){
+    event.preventDefault();void compile();return;
   }
   if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='s'){
     event.preventDefault();void saveProject();return;
@@ -1108,12 +1132,18 @@ function queueInlineEdit(context){
   if(!inlineSessions.has(context))return;
   context.error='';updateControls();
   clearTimeout(context.timer);
+  context.timer=null;
   // Keep an empty insertion point available for replacement typing until the user leaves.
-  if(context.surface.value.trim()||document.activeElement!==context.surface.element)
-    context.timer=setTimeout(()=>flushInlineEdit(context),650);
+  if($('auto').checked&&(context.surface.value.trim()||document.activeElement!==context.surface.element)){
+    const timer=setTimeout(()=>{
+      if(context.timer===timer)return flushInlineEdit(context,null,{automatic:true});
+    },650);
+    context.timer=timer;
+  }
 }
-async function flushInlineEdit(context,format=null){
+async function flushInlineEdit(context,format=null,{automatic=false}={}){
   clearTimeout(context.timer);
+  context.timer=null;
   // Serialize source transactions. All active surfaces remain editable while
   // older drafts are being compiled and independently verified.
   while(inlineTransaction)await inlineTransaction;
@@ -1122,6 +1152,7 @@ async function flushInlineEdit(context,format=null){
   const entry=context.entry,text=context.surface.value;
   if(format&&text!==entry.text)return false;
   if(!format&&text===entry.text)return true;
+  if(automatic&&!$('auto').checked)return false;
   if(!fresh()||state.sources[entry.file]!==entry.expected_source){
     context.error='The source changed. Your draft is still on the page.';updateControls();return false;
   }
@@ -1178,11 +1209,18 @@ async function flushInlineEdit(context,format=null){
   return inlineTransaction;
 }
 
-async function finishInlineEdit(){
+async function finishInlineEdit({verify=false,keepFocus=false}={}){
+  if(!verify&&hasInlineDrafts()&&!$('auto').checked){
+    toast('Choose Compile or Save to apply the pending PDF edits.');
+    return false;
+  }
   for(const context of [...inlineSessions]){
     while(inlineSessions.has(context)){
-      if(!await flushInlineEdit(context))return false;
-      if(context.surface.value===context.entry.text){closeInlineEdit(context);break}
+      if(!await flushInlineEdit(context,null,{automatic:!verify}))return false;
+      if(context.surface.value===context.entry.text){
+        if(!keepFocus||document.activeElement!==context.surface.element)closeInlineEdit(context);
+        break;
+      }
     }
   }
   return true;
@@ -1317,7 +1355,25 @@ function changeBuildProfile(main,engine){
 }
 $('engine').onchange=()=>changeBuildProfile(state.project?.main,$('engine').value);
 $('main-file').onchange=()=>changeBuildProfile($('main-file').value,state.engine);
-$('auto').onchange=()=>{if($('auto').checked&&state.compiled!==state.revision)compile('auto')};
+const autoCompilePreference='texloom.autoCompile';
+try{
+  const saved=localStorage.getItem(autoCompilePreference);
+  if(saved==='on'||saved==='off')$('auto').checked=saved==='on';
+}catch{}
+$('auto').onchange=()=>{
+  const enabled=$('auto').checked;
+  try{localStorage.setItem(autoCompilePreference,enabled?'on':'off')}catch{}
+  if(!enabled){
+    clearTimeout(state.compileTimer);
+    if(state.pending==='auto')state.pending=false;
+    for(const context of inlineSessions){clearTimeout(context.timer);context.timer=null}
+  }else if(hasInlineDrafts()){
+    for(const context of inlineSessions){
+      if(context.surface.value!==context.entry.text)queueInlineEdit(context);
+    }
+  }else if(state.compiled!==state.revision)void compile('auto');
+  updateControls();
+};
 $('add-text').onclick=()=>{
   if(!fresh())return;
   state.dialog={kind:'paragraph',identity:sessionIdentity(state)};
@@ -1350,7 +1406,7 @@ function chooseUnsavedAction(){
     dialog.addEventListener('close',()=>resolve(dialog.returnValue),{once:true});
   });
 }
-const closeController=new CloseController({getState:()=>state,isDirty:dirty,confirm,invoke,notify:toast,
+const closeController=new CloseController({getState:()=>state,isDirty:()=>dirty()||hasInlineDrafts(),confirm,invoke,notify:toast,
   chooseUnsavedAction:draftRecoveryEnabled?null:chooseUnsavedAction,saveProject,
   closeWindow:()=>getCurrentWindow().close(),
   lock:()=>{state.saving=true;editorReadOnly();updateControls()},
@@ -1358,7 +1414,12 @@ const closeController=new CloseController({getState:()=>state,isDirty:dirty,conf
 getCurrentWindow().onCloseRequested(event=>{
   if(inlineEditContext){
     if(hasInlineDrafts()){
-      event.preventDefault();void finishInlineEdit();toast('Let the current PDF edit finish before closing.');return;
+      if(!$('auto').checked&&!inlineTransaction&&!draftRecoveryEnabled)return closeController.handle(event);
+      event.preventDefault();
+      if($('auto').checked)void finishInlineEdit();
+      toast(inlineTransaction?'Let the current PDF edit finish before closing.':
+        'Choose Compile or Save to apply the pending PDF edits before closing.');
+      return;
     }
     closeInlineEdit(inlineEditContext);
   }

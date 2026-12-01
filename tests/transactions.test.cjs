@@ -448,6 +448,23 @@ test('typing directly on a proved PDF line retains newer keystrokes across verif
  assert.equal(input.hidden,true);
 });
 
+test('Shift+Enter inserts a line break inside a PDF list item', async()=>{
+ const t=await setup(),inserted=[],ranges=[];
+ const context={entry:{listItem:true},surface:{
+   value:'Quiet here.',selection:{anchor:5,head:5},
+   rowAt(){return 0;},select(end,row,start){ranges.push([end,row,start]);},
+   insert(value){inserted.push(value);}
+ }};
+ const keydown=t.run('inlineKeydown');
+ let prevented=0;
+ for(const modifiers of [{shiftKey:true},{shiftKey:false}]){
+   keydown({key:'Enter',...modifiers,preventDefault(){prevented++}},context);
+ }
+ assert.equal(prevented,2);
+ assert.deepEqual(inserted,['\n']);
+ assert.deepEqual(ranges,[[6,0,5]]);
+});
+
 test('inline style shortcuts send complete selected ranges through the shared draft lane',async()=>{
  const t=await setup(),requests=[];
  const context={entry:{text:'Original source'},surface:{
@@ -901,4 +918,147 @@ test('compiler profile and history stay with the project while another project i
  engine.onchange();
  await t.run('state.client.flush()');
  assert.equal(t.run('state.client.snapshot.engine'),'xelatex');
+});
+
+async function pausedPDFDraft(){
+ const t=await probeSetup();
+ const original=t.native.sources['main.tex'];
+ const line={text:original,page:1,x:20,y:32,width:150,height:12,baseline:42,runs:[{size:12}]};
+ const shell={getBoundingClientRect:()=>({left:0,top:0,width:550,height:700})};
+ const page={number:1,shell,lines:[line]};
+ t.run('state.view').pages=[page];
+ const {buildInlineIndex}=await import('../web/core/inline-text.js');
+ t.control.flows=source=>[{range:[0,source.length],text:source,expected:source}];
+ t.run('state.view').inlineIndex=buildInlineIndex(t.run('state.view'),[inlineGroup(t.control.flows(original)[0])],{'main.tex':original});
+ const input=t.run("$('inline-text')");
+ input.hidden=true;
+ t.run('openInlineEdit')(line,page,50);
+ t.run("document.activeElement=$('inline-text');publishPrepared=(prepared,result)=>{state.pdf=prepared.pdf;state.result=result;state.view=prepared;state.compiled=state.revision}");
+ let candidateText,builds=0;
+ t.control.plan=async request=>{
+   candidateText=request.content;
+   return {sources:{...request.sources,'main.tex':candidateText},file:'main.tex'};
+ };
+ t.control.compile=async()=>{
+   builds++;
+   if(t.control.holdInline)await t.control.holdInline();
+   return {ok:true,build_id:'draft-'+builds};
+ };
+ t.control.prepare=async result=>({result,pdf:{destroy:async()=>{}},scale:1,pageCount:1,
+   pages:[{number:1,shell,lines:[{...line,text:candidateText}]}]});
+ t.run(`self.timers=[];
+   setTimeout=(fn,delay)=>{const timer={fn,delay,canceled:false};self.timers.push(timer);return timer};
+   clearTimeout=timer=>{if(timer)timer.canceled=true};`);
+ const timers=t.run('self.timers');
+ const auto=t.elements.get('auto');
+ const edit=text=>{input.value=text;input.oninput({})};
+ const nextInlineTimer=()=>timers.filter(timer=>timer.delay===650).at(-1);
+ return {t,input,auto,edit,timers,nextInlineTimer,builds:()=>builds,original};
+}
+
+test('Auto compile off keeps PDF typing and blur local until Compile',async()=>{
+ const f=await pausedPDFDraft();
+ f.auto.checked=false;
+ f.edit('Updated source');
+ assert.equal(f.nextInlineTimer(),undefined);
+ f.t.run('document.activeElement=null');
+ f.input.onblur();
+ const blur=f.timers.find(timer=>timer.delay===0);
+ blur.fn();
+ assert.equal(f.nextInlineTimer(),undefined);
+ assert.equal(await f.t.run('finishInlineEdit()'),false);
+ assert.equal(f.builds(),0);
+ assert.equal(f.t.native.sources['main.tex'],f.original);
+ assert.equal(f.input.value,'Updated source');
+ assert.match(f.t.elements.get('selection-hint').textContent,/waiting/i);
+ await f.t.elements.get('compile').onclick();
+ assert.equal(f.builds(),1);
+ assert.equal(f.t.native.sources['main.tex'],'Updated source');
+ assert.equal(f.t.native.history.length,1);
+});
+
+test('toggling Auto compile retires queued PDF edit callbacks and resumes the draft when enabled',async()=>{
+ const f=await pausedPDFDraft();
+ f.auto.checked=true;
+ f.edit('Updated source');
+ const stale=f.nextInlineTimer();
+ assert.ok(stale);
+ f.auto.checked=false;
+ f.auto.onchange();
+ assert.equal(stale.canceled,true);
+ await stale.fn();
+ assert.equal(f.builds(),0);
+ assert.equal(f.t.native.sources['main.tex'],f.original);
+ f.auto.checked=true;
+ f.auto.onchange();
+ const live=f.nextInlineTimer();
+ assert.notEqual(live,stale);
+ await stale.fn();
+ assert.equal(live.canceled,false);
+ await live.fn();
+ assert.equal(f.builds(),1);
+ assert.equal(f.t.native.sources['main.tex'],'Updated source');
+});
+
+test('Auto compile off stops a second PDF edit waiting behind in-flight verification',async()=>{
+ const f=await pausedPDFDraft();
+ f.auto.checked=true;
+ let started,release;
+ const pending=new Promise(resolve=>{started=resolve});
+ f.t.control.holdInline=()=>new Promise(resolve=>{release=resolve;started()});
+ f.edit('First update');
+ const first=f.nextInlineTimer().fn();
+ await pending;
+ f.edit('Second update');
+ const next=f.nextInlineTimer().fn();
+ f.auto.checked=false;
+ f.auto.onchange();
+ f.t.control.holdInline=null;
+ release();
+ assert.equal(await first,true);
+ assert.equal(await next,false);
+ assert.equal(f.builds(),1);
+ assert.equal(f.t.native.sources['main.tex'],'First update');
+ assert.equal(f.input.value,'Second update');
+ await f.t.elements.get('compile').onclick();
+ assert.equal(f.builds(),2);
+ assert.equal(f.t.native.sources['main.tex'],'Second update');
+ assert.equal(f.input.hidden,false);
+});
+
+test('closing with paused PDF typing uses the usual save or discard decision',async()=>{
+ const f=await pausedPDFDraft();
+ f.auto.checked=false;
+ f.edit('Pending history');
+ f.t.run('closeController.closeWindow=async()=>{self.closeApproved=true}');
+ let prevented=false;
+ const closing=f.t.control.onClose({preventDefault(){prevented=true}});
+ const dialog=f.t.elements.get('unsaved-close-dialog');
+ assert.equal(prevented,true);
+ assert.equal(dialog.open,true);
+ dialog.returnValue='discard';
+ dialog.listeners.get('close')();
+ await closing;
+ assert.equal(f.t.run('self.closeApproved'),true);
+ assert.equal(f.t.native.sources['main.tex'],f.original);
+ assert.equal(f.builds(),0);
+});
+
+test('Save with Auto compile off verifies the PDF edit before writing source',async()=>{
+ const f=await pausedPDFDraft();
+ f.auto.checked=false;
+ f.edit('Save this edit');
+ const invoke=f.t.native.invoke.bind(f.t.native);
+ let saved;
+ f.t.native.invoke=async(name,args)=>{
+   if(name!=='save_document')return invoke(name,args);
+   saved=f.t.native.snapshot();
+   assert.equal(args.revision,saved.revision);
+   return {revision:saved.revision,recovery:saved.recovery};
+ };
+ await f.t.elements.get('save').onclick();
+ assert.equal(f.builds(),1);
+ assert.equal(saved.sources['main.tex'],'Save this edit');
+ assert.equal(f.t.native.history.length,1);
+ assert.equal(f.input.hidden,true);
 });
