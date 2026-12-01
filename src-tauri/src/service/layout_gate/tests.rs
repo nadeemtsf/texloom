@@ -1608,3 +1608,76 @@ fn inline_underline_retained_strokes_real_engine_workflow() {
     backend.save_document(id, revision).unwrap();
     assert_eq!(fs::read_to_string(&path).unwrap(), source);
 }
+
+#[test]
+#[ignore = "requires three installed TeX engines and the pinned Windows verifier"]
+fn inline_list_underline_real_engine_workflow() {
+    for (engine, list) in [("pdflatex", "enumerate"), ("xelatex", "itemize"), ("lualatex", "enumerate")] {
+        let label = if list == "enumerate" { "\\label{it:target}" } else { "" };
+        let reference = if list == "enumerate" { " See item~\\ref{it:target}." } else { "" };
+        let original = format!(
+            "\\documentclass{{article}}\n\\usepackage{{lmodern,microtype,hyperref}}\n\\pagestyle{{empty}}\n\
+             \\begin{{document}}\n\\begin{{{list}}}\n\\item{label} Quiet draft text.\n\
+             \\item Neighbour content.\n\\end{{{list}}}\nBody after the list.{reference}\n\\end{{document}}\n"
+        );
+        let selected = if list == "enumerate" { "draft" } else { "Quiet" };
+        let with_underline = original.replace(selected, &format!(r"\underline{{{selected}}}"));
+        let with_replacement = with_underline.replace("Quiet", "Calm");
+        let plain = original.replace("Quiet", "Calm");
+        let mut fixture = Fixture::new(&original);
+        prepare_test_verifier(&mut fixture);
+        let path = fixture.root.join("project/main.tex").to_string_lossy().into_owned();
+        let backend = &fixture.backend;
+        let project = backend.open_project_with_profile(Some(path.clone()), Some(ProjectProfile {
+            schema: 1, main: "main.tex".into(), engine: engine.into(),
+        })).unwrap();
+        let id = &project.id;
+        let mut baseline = backend.compile_document(id, 0, None, None, 1).unwrap();
+        for (base, expected, formatting) in [(0, &with_underline, true), (1, &with_replacement, false), (2, &plain, true)] {
+            let snapshot = backend.document_snapshot(id).unwrap();
+            let source = &snapshot.sources["main.tex"];
+            let item = visual::inline_flows(source).unwrap().into_iter()
+                .find(|flow| flow.list_item == Some(true) && flow.text.contains("draft")).unwrap();
+            let artifact = backend.layout_build(&baseline.build_id).unwrap();
+            let checked = backend.inspect_layout(&artifact, None, &Cancellation::default()).unwrap();
+            let anchor = checked.view.glyphs.iter().find(|glyph| {
+                glyph.text == &item.text[..1]
+            }).unwrap();
+            let mut request = json!({
+                "sources": snapshot.sources, "main":"main.tex", "file":"main.tex",
+                "action":"edit_plain_flow", "id":"list-item", "selection":item.range,
+                "expected":item.expected, "plain":true,
+                "inline_origin":{"page":anchor.page+1,"x":anchor.bounds.x,
+                    "y":anchor.bounds.y+anchor.bounds.height/2.0},
+            });
+            if formatting {
+                let word = if base == 2 && selected == "Quiet" { "Calm" } else { selected };
+                let start = item.text.find(word).unwrap();
+                request["inline_format"] = json!({"start":start,"end":start+word.len(),"style":"underline"});
+            } else {
+                request["content"] = json!("Calm draft text.");
+            }
+            let request: ObjectEditRequest = serde_json::from_value(request).unwrap();
+            let plan = visual::plan_object_edit(request.clone()).unwrap();
+            assert_eq!(plan.sources, sources(expected), "{engine}: unexpected source at {base}");
+            let prepared = backend.document_prepare_visual(
+                id, base, plan.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
+            ).unwrap();
+            baseline = backend.compile_document(id, base, Some(&prepared.token), None, base+2)
+                .unwrap_or_else(|error| panic!("{engine} {list} at {base}: {error}"));
+            assert!(baseline.ok && baseline.verification_eligible, "{engine}: {}", baseline.log);
+            let accepted = backend.document_commit(id, &prepared.token, &baseline.build_id).unwrap();
+            assert_eq!(accepted.sources, sources(expected));
+        }
+        backend.save_document(id, 3).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), plain);
+        let mut revision = 3;
+        for expected in [&with_replacement, &with_underline, &original] {
+            let undone = backend.document_history(id, revision, false).unwrap();
+            revision = undone.revision;
+            assert_eq!(undone.sources, sources(expected));
+        }
+        backend.save_document(id, revision).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+}

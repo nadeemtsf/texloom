@@ -4,6 +4,44 @@ use super::{
 };
 use std::collections::BTreeSet;
 
+// A nested marker at the start of an item can include TeX's generated
+// label. Identify the prefix from the enclosing item's first glyphs.
+// Keep label glyphs in the receipt so the host checks their paint.
+pub fn list_label_chars(
+    api: &Pdfium, text: Handle, chars: &[i32], marked: &[Handle],
+) -> Result<Vec<i32>> {
+    let marked: BTreeSet<_> = marked.iter().map(|pointer| *pointer as usize).collect();
+    let mut glyphs = chars.iter().filter_map(|&index| {
+        let object = unsafe { (api.FPDFText_GetTextObject)(text, index) } as usize;
+        let value = char::from_u32(unsafe { (api.FPDFText_GetUnicode)(text, index) })?;
+        marked.contains(&object).then_some((index, value))
+    });
+    let (first, value) = glyphs.next().ok_or("List proof has no first glyph")?;
+    let mut label = vec![first];
+    let mut right = character_box(api, text, first)?[2];
+    if value.is_ascii_digit() {
+        let mut period = false;
+        for (index, value) in glyphs.by_ref().take(8) {
+            check(value.is_ascii_digit() || value == '.', "Unsupported numbered list label")?;
+            label.push(index);
+            right = right.max(character_box(api, text, index)?[2]);
+            if value == '.' {
+                period = true;
+                break;
+            }
+        }
+        check(period, "Unsupported numbered list label")?;
+    } else {
+        check(
+            matches!(value, '•' | '·' | '∙' | '‧' | '▪' | '◦' | '–' | '−' | '∗'),
+            "Unsupported bullet list label",
+        )?;
+    }
+    let (first_body, _) = glyphs.next().ok_or("List proof has no body")?;
+    check(character_box(api, text, first_body)?[0] > right, "List label overlaps its body")?;
+    Ok(label)
+}
+
 // A direct pdfTeX literal splits a text-showing operator without resetting
 // its text matrix. PDF font widths accumulated from the previous reset can
 // put the visible run slightly off TeX's rule coordinates. The real report
@@ -126,17 +164,23 @@ impl Rule {
         text: Handle,
         chars: &[i32],
         objects: &BTreeSet<usize>,
+        list_label: &[i32],
     ) -> Result<()> {
         let [left, _, right, top] = self.bounds;
         let mut baseline = None;
         let mut last = None;
         let mut bottom = f64::INFINITY;
         let mut seen = BTreeSet::new();
+        let mut label_objects = BTreeSet::new();
         let mut ended = false;
         for &index in chars {
             let object = unsafe { (api.FPDFText_GetTextObject)(text, index) };
             if !objects.contains(&(object as usize)) {
                 ended |= baseline.is_some();
+                continue;
+            }
+            if list_label.contains(&index) {
+                label_objects.insert(object as usize);
                 continue;
             }
             let [x, y] = character_origin(api, text, index)?;
@@ -182,7 +226,7 @@ impl Rule {
         // the LaTeX primitive places its rule beneath descenders.
         let gap = bottom - top;
         check(
-            &seen == objects
+            seen.union(&label_objects).eq(objects.iter())
                 && (right - end).abs() <= ENDPOINT_TOLERANCE_BP
                 && (0.05..=2.5).contains(&gap),
             "Underline rule does not follow its marked glyphs",

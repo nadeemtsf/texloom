@@ -380,13 +380,13 @@ pub fn inline_underline_ranges(source: &str, range: Range<usize>) -> Result<Vec<
 /// Mark the whole passage and each exact underline separately in a private build.
 
 pub fn mark_inline_underline_probe(
-    source: &str, range: Range<usize>, id: &str, rule: Option<Range<usize>>,
+    source: &str, range: Range<usize>, id: &str, rule: Option<Range<usize>>, list_item: bool,
 ) -> Result<String> {
     let mut nested = retained_underline_boxes(source, range.clone(), id, rule.as_ref())?;
     if let Some(rule) = rule {
         nested.push((rule, format!("TexloomUnderline_{id}")));
     }
-    mark_inline_underline_boxes(source, range, id, nested)
+    mark_inline_underline_boxes(source, range, id, nested, list_item)
 }
 
 fn retained_underline_boxes(
@@ -430,6 +430,7 @@ fn mark_inline_underline_boxes(
     range: Range<usize>,
     id: &str,
     mut nested: Vec<(Range<usize>, String)>,
+    list_item: bool,
 ) -> Result<String> {
     if !crate::objects::valid_id(id) || source.get(range.clone()).is_none_or(str::is_empty) {
         return Err("Invalid underline proof range or marker.".into());
@@ -450,7 +451,8 @@ fn mark_inline_underline_boxes(
         next = rule.start;
     }
     let outer = underline_probe_literal(&format!("/Texloom_{id} BMC"), false);
-    marked.insert_str(range.start, &format!("\\leavevmode {outer}"));
+    let opening = if list_item { outer } else { format!("\\leavevmode {outer}") };
+    marked.insert_str(range.start, &opening);
     Ok(marked)
 }
 
@@ -460,6 +462,7 @@ pub fn mark_inline_underline_reference(
     passage: Range<usize>,
     id: &str,
     rule: Range<usize>,
+    list_item: bool,
 ) -> Result<String> {
     if rule.start < passage.start || rule.end > passage.end || source.get(rule.clone()).is_none() {
         return Err("The underline source range changed.".into());
@@ -481,7 +484,7 @@ pub fn mark_inline_underline_reference(
     let boxed = rule.start..rule.start + replacement.len();
     let mut nested = retained_underline_boxes(&reference, passage.clone(), id, None)?;
     nested.push((boxed, "TexloomUnderlineReference".into()));
-    mark_inline_underline_boxes(&reference, passage, id, nested)
+    mark_inline_underline_boxes(&reference, passage, id, nested, list_item)
 }
 
 fn prose_with_tex_logo(mut line: &str) -> bool {
@@ -1254,7 +1257,7 @@ pub fn plan_inline_format(
     if flow.heading.is_some() {
         return Err("Format heading titles in the source editor.".into());
     }
-    if style == "underline" && (flow.list_item || flow.hard_lines) {
+    if style == "underline" && flow.hard_lines {
         return Err("Select ordinary text to underline.".into());
     }
     let mut offset = 0;
@@ -1438,16 +1441,16 @@ mod tests {
         assert!(rule.added);
         assert_eq!(styled, source.replace("café", "\\underline{café}"));
         assert_eq!(&styled[rule.range.clone()], "\\underline{café}");
-        let reference = mark_inline_underline_reference(&styled, range.clone(), "id", rule.range.clone()).unwrap();
+        let reference = mark_inline_underline_reference(&styled, range.clone(), "id", rule.range.clone(), false).unwrap();
         assert!(reference.contains(r"{\relax$\hbox{café}\mathsurround=0pt$\relax}"));
         assert!(reference.contains("/TexloomUnderlineReference BMC"));
         assert!(!reference.contains("TexloomUnderline_"));
-        let marked = mark_inline_underline_probe(&styled, range, "id", Some(rule.range)).unwrap();
+        let marked = mark_inline_underline_probe(&styled, range, "id", Some(rule.range), false).unwrap();
         assert!(marked.contains(r"\pdfliteral direct{/TexloomUnderline_id BMC}"));
         assert!(marked.contains(r"\special{pdf:code /Texloom_id BMC}"));
         assert!(marked.contains(r"\special{pdf:code /TexloomUnderline_id BMC}"));
         assert!(marked.contains(r"\fi\fi\fi{}\underline{café}\ifdefined\XeTeXversion\special{pdf:code EMC}"));
-        assert!(mark_inline_underline_probe(source, flow.range.clone(), "bad id", None).is_err());
+        assert!(mark_inline_underline_probe(source, flow.range.clone(), "bad id", None, false).is_err());
 
         let flow = &inline_flows(&styled)[0];
         assert!(plan_inline_format(&styled, flow, start..start + 1, "underline").is_err());
@@ -1484,7 +1487,7 @@ mod tests {
         let underlines = inline_underline_ranges(&updated, range.clone()).unwrap();
         assert_eq!(underlines.iter().map(|rule| &updated[rule.clone()]).collect::<Vec<_>>(),
             [r"\underline{targets}", r"\underline{another}"]);
-        let marked = mark_inline_underline_probe(&updated, range, "id", Some(underlines[0].clone())).unwrap();
+        let marked = mark_inline_underline_probe(&updated, range, "id", Some(underlines[0].clone()), false).unwrap();
         assert!(marked.contains("/TexloomUnderline_id BMC"));
         assert!(marked.contains("/TexloomUnderline_id-existing-0 BMC"));
         assert!(!marked.contains("/TexloomUnderline_id-existing-1 BMC"));

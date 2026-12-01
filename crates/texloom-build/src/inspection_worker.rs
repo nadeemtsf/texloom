@@ -219,6 +219,7 @@ struct Request<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     page_window: Option<[usize; 2]>,
     raster_digests_only: bool,
+    list_item: bool,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -398,46 +399,46 @@ impl Worker {
         marker: Option<&str>,
         cancel: &Cancellation,
     ) -> Result<CheckedInspection> {
-        self.inspect_request(pdf,pdf_sha256,marker,None,None,None,&[],cancel)
+        self.inspect_request(pdf,pdf_sha256,marker,None,None,None,&[],false,cancel)
     }
     /// Inspect a bounded contiguous window. Page indices in the returned
     /// inspection are relative to the window and the document count is sealed.
     pub fn inspect_window(&self, pdf: &Path, sha: &str, marker: Option<&str>,
                           start: usize, count: usize, cancel: &Cancellation) -> Result<CheckedInspection> {
         require(start < 5000 && (1..=8).contains(&count), "Invalid inspection page window")?;
-        self.inspect_request(pdf,sha,marker,None,Some([start,count]),None,&[],cancel)
+        self.inspect_request(pdf,sha,marker,None,Some([start,count]),None,&[],false,cancel)
     }
     /// Attribute a single nested underline rule and return the visible raster digests.
     pub fn inspect_underline_window(
         &self, pdf: &Path, sha: &str, flow_marker: &str, rule_marker: &str,
         start: usize, count: usize, cancel: &Cancellation,
     ) -> Result<CheckedInspection<RasterDigest>> {
-        self.inspect_decorated_window(pdf, sha, flow_marker, &[], Some(rule_marker), start, count, cancel)
+        self.inspect_decorated_window(pdf, sha, flow_marker, &[], Some(rule_marker), start, count, false, cancel)
     }
 
     /// Check the named existing decorations without removing them from the evidence.
     /// Only the optional toggled rule has a counterfactual raster in the receipt.
     pub fn inspect_decorated_window(
         &self, pdf: &Path, sha: &str, flow_marker: &str, existing_underlines: &[&str],
-        toggled_rule: Option<&str>, start: usize, count: usize, cancel: &Cancellation,
+        toggled_rule: Option<&str>, start: usize, count: usize, list_item: bool, cancel: &Cancellation,
     ) -> Result<CheckedInspection<RasterDigest>> {
         require(start < 5000 && (1..=8).contains(&count)
             && toggled_rule.is_none_or(is_underline_marker)
             && valid_existing_underlines(existing_underlines, toggled_rule),
             "Invalid decorated inspection window")?;
         self.inspect_request(pdf, sha, Some(flow_marker), None, Some([start, count]),
-            toggled_rule, existing_underlines, cancel)
+            toggled_rule, existing_underlines, list_item, cancel)
     }
 
     pub fn inspect_decorated_raster_window(
         &self, pdf: &Path, sha: &str, flow_marker: &str, existing_underlines: &[&str],
-        start: usize, count: usize, cancel: &Cancellation,
+        start: usize, count: usize, list_item: bool, cancel: &Cancellation,
     ) -> Result<CheckedInspection> {
         require(start < 5000 && (1..=8).contains(&count)
             && valid_existing_underlines(existing_underlines, None),
             "Invalid decorated raster window")?;
         self.inspect_request(pdf, sha, Some(flow_marker), None, Some([start, count]),
-            None, existing_underlines, cancel)
+            None, existing_underlines, list_item, cancel)
     }
     /// Inspect page geometry, text, links and exact raster digests for an inline proof.
     pub fn inspect_digest_window(
@@ -445,13 +446,13 @@ impl Worker {
         cancel: &Cancellation,
     ) -> Result<CheckedInspection<RasterDigest>> {
         require(start < 5000 && (1..=8).contains(&count), "Invalid inspection page window")?;
-        self.inspect_request(pdf, sha, marker, None, Some([start, count]), None, &[], cancel)
+        self.inspect_request(pdf, sha, marker, None, Some([start, count]), None, &[], false, cancel)
     }
     pub fn predict_displacement(&self,pdf:&Path,pdf_sha256:&str,marker:&str,dx:f64,dy:f64,cancel:&Cancellation)->Result<CheckedInspection>{
         require(dx.is_finite()&&dy.is_finite()&&dx.abs()<=2000.0&&dy.abs()<=2000.0,"Invalid independent displacement")?;
-        self.inspect_request(pdf,pdf_sha256,Some(marker),Some([dx,dy]),None,None,&[],cancel)
+        self.inspect_request(pdf,pdf_sha256,Some(marker),Some([dx,dy]),None,None,&[],false,cancel)
     }
-    fn inspect_request<P: RasterPayload>(&self,pdf:&Path,pdf_sha256:&str,marker:Option<&str>,translation:Option<[f64;2]>,window:Option<[usize;2]>,underline_marker:Option<&str>,existing_underlines:&[&str],cancel:&Cancellation)->Result<CheckedInspection<P>>{
+    fn inspect_request<P: RasterPayload>(&self,pdf:&Path,pdf_sha256:&str,marker:Option<&str>,translation:Option<[f64;2]>,window:Option<[usize;2]>,underline_marker:Option<&str>,existing_underlines:&[&str],list_item:bool,cancel:&Cancellation)->Result<CheckedInspection<P>>{
         cancel.check()?;
         let _program = pin(&self.program, &self.program_sha256, 50_000_000)?;
         let _library = pin(&self.library, DLL_SHA256, 30_000_000)?;
@@ -476,6 +477,7 @@ impl Worker {
             target_translation:translation,
             page_window:window,
             raster_digests_only: P::DIGESTS_ONLY,
+            list_item,
         };
         let bytes = serde_json::to_vec(&request).map_err(fail)?;
         let request_sha256 = digest(&bytes);

@@ -56,6 +56,7 @@ enum Policy {
         reference_probe: Sources,
         origin: visual::InlineOrigin,
         added: bool,
+        list_item: bool,
     },
     DirectText {
         marker: String,
@@ -199,6 +200,7 @@ impl Plan {
                             reference_probe: underline.reference,
                             origin: origin.ok_or("Missing underline source location")?,
                             added: underline.added,
+                            list_item: plan.list_item,
                         }
                     } else { Policy::DirectText {
                         marker,
@@ -373,6 +375,16 @@ fn exclude_list_label(glyphs: &mut [verification::Glyph]) -> Result<Rect> {
         return Err("The list label and editable text could not be separated".into());
     }
     Ok(label)
+}
+
+
+fn protect_underline_list_label<P>(
+    checked: &mut CheckedInspection<P>, list_item: bool,
+) -> Result<Option<Rect>> {
+    if list_item && checked.target_instances > 0 {
+        return exclude_list_label(&mut checked.view.glyphs).map(Some);
+    }
+    Ok(None)
 }
 
 
@@ -645,7 +657,7 @@ impl Backend {
                 let mut marked = if retained_markers.is_empty() {
                     verifier.inspect_digest_window(pdf, sha, Some(marker), start, BATCH, cancel)?
                 } else {
-                    verifier.inspect_decorated_window(pdf, sha, marker, retained_markers, None, start, BATCH, cancel)?
+                    verifier.inspect_decorated_window(pdf, sha, marker, retained_markers, None, start, BATCH, list_item, cancel)?
                 };
                 record_retained_underlines(&marked.existing_underline_rules, &mut retained_seen)?;
                 if marked.page_total!=ordinary.page_total || marked.links!=ordinary.links {
@@ -705,7 +717,7 @@ impl Backend {
     fn verify_underline(
         &self, original_build: &Build, candidate: &Build, before: &Build, after: &Build,
         marker: &str, rule_marker: &str, retained_markers: &[&str],
-        origin: &visual::InlineOrigin, added: bool,
+        origin: &visual::InlineOrigin, added: bool, list_item: bool,
         request: &CompileRequest, reference_probe: &Sources, lease: &Lease,
     ) -> Result<Option<Arc<Build>>> {
         let cancel = &lease.cancel;
@@ -735,7 +747,7 @@ impl Backend {
             let inspect = |((pdf, sha), (probe, probe_sha)): &( (PathBuf, String), (PathBuf, String) )| -> Result<_> {
                 let ordinary = verifier.inspect_digest_window(pdf, sha, None, start, count, cancel)?;
                 let mut tagged = verifier.inspect_decorated_window(
-                    probe, probe_sha, marker, retained_markers, Some(rule_marker), start, count, cancel)?;
+                    probe, probe_sha, marker, retained_markers, Some(rule_marker), start, count, list_item, cancel)?;
                 if ordinary.page_total != tagged.page_total || ordinary.links != tagged.links {
                     return Err("The underline probe changed the PDF page count or links".into());
                 }
@@ -747,13 +759,17 @@ impl Backend {
                 }
                 Ok(tagged)
             };
-            let old = inspect(&before)?;
+            let mut old = inspect(&before)?;
             record_retained_underlines(&old.existing_underline_rules, &mut before_seen)?;
+            let list_label = protect_underline_list_label(&mut old, list_item)?;
             if old.target_instances > 0 {
-                InlineOriginEvidence::from_window(&old.view.glyphs, start)
-                    .ok_or("The underline source has no visible text")?.verify(origin)?;
+                let mut evidence = InlineOriginEvidence::from_window(&old.view.glyphs, start)
+                    .ok_or("The underline source has no visible text")?;
+                evidence.list_label = list_label;
+                evidence.verify(origin)?;
             }
-            let new = inspect(&after)?;
+            let mut new = inspect(&after)?;
+            protect_underline_list_label(&mut new, list_item)?;
             record_retained_underlines(&new.existing_underline_rules, &mut after_seen)?;
             if old.page_total != new.page_total || old.links != new.links
                 || total.is_some_and(|count| count != old.page_total) {
@@ -792,9 +808,10 @@ impl Backend {
                         };
                         same_recipe(original_build, &reference_build)?;
                         let bound = bind(&reference_build)?;
-                        let checked = verifier.inspect_decorated_window(
-                            &bound.0, &bound.1, marker, retained_markers, None, start, count, cancel,
+                        let mut checked = verifier.inspect_decorated_window(
+                            &bound.0, &bound.1, marker, retained_markers, None, start, count, list_item, cancel,
                         )?;
+                        protect_underline_list_label(&mut checked, list_item)?;
                         record_retained_underlines(&checked.existing_underline_rules, &mut reference_seen)?;
                         if checked.page_total != plain_page_total || checked.links != styled.links {
                             return Err("The rule-free underline reference changed the PDF pages or links".into());
@@ -803,15 +820,17 @@ impl Backend {
                         verification::compare_inline_rule(&checked.view, styled.view, rule, digest)
                             .map_err(|error| format!("Removing the marked rule did not match the independent reference. {error}"))?;
                         let plain_pdf = if added { &before.1 } else { &after.1 };
-                        let original = verifier.inspect_decorated_raster_window(
-                            &plain_pdf.0, &plain_pdf.1, marker, retained_markers, page, 1, cancel,
+                        let mut original = verifier.inspect_decorated_raster_window(
+                            &plain_pdf.0, &plain_pdf.1, marker, retained_markers, page, 1, list_item, cancel,
                         )?;
-                        let boxed = verifier.inspect_decorated_raster_window(
-                            &bound.0, &bound.1, marker, retained_markers, page, 1, cancel,
+                        let mut boxed = verifier.inspect_decorated_raster_window(
+                            &bound.0, &bound.1, marker, retained_markers, page, 1, list_item, cancel,
                         )?;
                         if original.target_instances != 1 || boxed.target_instances != 1 || original.links != boxed.links {
                             return Err("The rule-free reference changed the selected passage or links".into());
                         }
+                        protect_underline_list_label(&mut original, list_item)?;
+                        protect_underline_list_label(&mut boxed, list_item)?;
                         verification::compare_inline_underline_reference(&original.view, &boxed.view).map_err(fail)?;
                         reference = Some((reference_build, bound));
                     }
@@ -822,9 +841,10 @@ impl Backend {
                 (None, None) => {
                     verification::compare_inline_probe(&plain.view, &styled.view).map_err(fail)?;
                     if let Some((_, (path, sha))) = &reference {
-                        let checked = verifier.inspect_decorated_window(
-                            path, sha, marker, retained_markers, None, start, count, cancel,
+                        let mut checked = verifier.inspect_decorated_window(
+                            path, sha, marker, retained_markers, None, start, count, list_item, cancel,
                         )?;
+                        protect_underline_list_label(&mut checked, list_item)?;
                         record_retained_underlines(&checked.existing_underline_rules, &mut reference_seen)?;
                         if checked.page_total != plain_page_total || checked.links != styled.links {
                             return Err("The rule-free underline reference changed the PDF pages or links".into());
@@ -904,7 +924,7 @@ impl Backend {
                 verify_reorder_order(new_order.iter().map(|index| bounds[*index].1))?;
                 private_builds.extend([before, after]);
             }
-            Policy::Underline { marker, rule_marker, retained_markers, before_probe, after_probe, reference_probe, origin, added } => {
+            Policy::Underline { marker, rule_marker, retained_markers, before_probe, after_probe, reference_probe, origin, added, list_item } => {
                 let retained_markers: Vec<_> = retained_markers.iter().map(String::as_str).collect();
                 let before = match matching_inline_probe(&plan.baseline, marker, before_probe, &request.main) {
                     Some(retained) => Arc::clone(&retained.build),
@@ -915,7 +935,7 @@ impl Backend {
                 same_recipe(&build, &after)?;
                 let reference = self.verify_underline(
                     &plan.baseline, &build, &before, &after, marker, rule_marker, &retained_markers,
-                    origin, *added, request, reference_probe, lease,
+                    origin, *added, *list_item, request, reference_probe, lease,
                 )?;
                 let underline_reference = if *added {
                     reference

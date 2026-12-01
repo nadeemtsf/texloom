@@ -38,7 +38,7 @@ A visual edit starts as a proposed source patch. Texloom builds it in a private 
 
 - Visual editing covers supported text on a single page and certain layout parameters. Use the source editor for math, TikZ and macros outside that scope.
 - **Type in PDF** edits the text of supported bullet and numbered list items. Use the source editor to add items, change labels or edit nested list structure.
-- Double-click a word, drag across text, or use **Shift+arrow** to select it. **Ctrl+B** toggles bold and **Ctrl+I** toggles italic. In ordinary prose, **Ctrl+U** underlines a selection that fits on one rendered line. Select the whole formatted run and press the same shortcut to remove the style.
+- Double-click a word, drag across text, or use **Shift+arrow** to select it. **Ctrl+B** toggles bold and **Ctrl+I** toggles italic. **Ctrl+U** underlines a selection that fits on one rendered line of ordinary prose or supported bullet and numbered item text. Select the whole formatted run and press the same shortcut to remove the style.
 - Current language coverage focuses on English, Arabic and Hebrew.
 - The [validation record](VALIDATION.md), [implementation status](docs/IMPLEMENTATION-STATUS.md) and [remaining work](docs/REMAINING-WORK.md) describe the tested workflows and open checks.
 - The [research workspace](research/README.md) contains the technical report draft, development experiments and evaluation plan. See the [roadmap](https://github.com/nadeemtsf/texloom/issues/44) for planned app work.
