@@ -952,6 +952,17 @@ on the same line was editable. Save changed only the intended word in
 the included file and kept the en dash shorthand. Undo and Save
 restored all 16 source and bibliography files byte for byte.
 
+\paragraph{Underlining selected prose.}
+PR~164 adds and removes a standard \verb|\underline| command around
+selected text within one rendered line. In the Windows replay, typing
+during verification, editing either side of an underline, and underlining
+a second word preserved the intended source. On page~23 of the 49-page
+report, applying the underline to \emph{Version} took 45.1~s and removing
+it took 39.9~s from key dispatch to the first observation of the updated
+PDF. Both Undo operations restored the reference page image. After the
+final Save, all 16 source and bibliography files matched their original
+bytes. The timings include compilation and PDF verification.
+
 \paragraph{Preamble reuse with dependency checks.}
 A separate MiKTeX pdf\LaTeX{} experiment included the cost of checking
 and copying a format created with \texttt{mylatexformat}. Three measured
