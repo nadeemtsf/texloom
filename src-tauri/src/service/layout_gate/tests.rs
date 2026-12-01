@@ -2,6 +2,18 @@ use super::*;
 use serde_json::json;
 use texloom_build::snapshot::Receipt;
 
+fn external_engine(engine: &str) -> Command {
+    let mut command = Command::new(find_program(engine).unwrap());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // Match the app's console policy while running directly in the saved project.
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 struct Fixture {
     root: PathBuf,
     backend: Backend,
@@ -756,7 +768,7 @@ fn direct_text_real_engine_workflow() {
         // app's private build snapshots and bundled files are outside this path.
         let saved_pdf = f.root.join("external");
         fs::create_dir(&saved_pdf).unwrap();
-        let checked = Command::new(find_program(engine).unwrap())
+        let checked = external_engine(engine)
             .args(["-no-shell-escape", "-halt-on-error", "-interaction=nonstopmode"])
             .arg(format!("-output-directory={}", saved_pdf.display()))
             .arg("main.tex").current_dir(f.root.join("project")).output().unwrap();
@@ -812,7 +824,7 @@ fn direct_drag_real_engine_workflow() {
         assert_eq!(redone.sources, sources(&expected));
         f.backend.save_document(id, redone.revision).unwrap();
         assert_eq!(f.backend.open_project(Some(path)).unwrap().sources, sources(&expected));
-        let checked = Command::new(find_program(engine).unwrap())
+        let checked = external_engine(engine)
             .args(["-no-shell-escape", "-halt-on-error", "-interaction=nonstopmode", "main.tex"])
             .current_dir(f.root.join("project")).output().unwrap();
         assert!(checked.status.success(), "{engine}: {}", String::from_utf8_lossy(&checked.stdout));
@@ -985,7 +997,7 @@ fn verified_reorder_real_engine_workflow() {
         f.backend.save_document(id, swapped_again.revision).unwrap();
         assert_eq!(f.backend.open_project(Some(path)).unwrap().sources, with_input(&swapped));
         assert_eq!(fs::read_to_string(f.root.join("project/parts/notes.tex")).unwrap(), included);
-        let result = Command::new(find_program(engine).unwrap())
+        let result = external_engine(engine)
             .args(["-no-shell-escape", "-halt-on-error", "-interaction=nonstopmode", "main.tex"])
             .current_dir(f.root.join("project")).output().unwrap();
         assert!(
