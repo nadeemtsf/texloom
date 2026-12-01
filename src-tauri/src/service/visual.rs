@@ -478,8 +478,9 @@ fn mark_underline_flow(
     source: &str,
     range: std::ops::Range<usize>,
     rule: Option<std::ops::Range<usize>>,
+    list_item: bool,
 ) -> Result<BTreeMap<String, String>> {
-    let marked = texloom_core::inline_flow::mark_inline_underline_probe(source, range, &request.id, rule)?;
+    let marked = texloom_core::inline_flow::mark_inline_underline_probe(source, range, &request.id, rule, list_item)?;
     prepare_text_probe(request, marked)
 }
 
@@ -560,7 +561,7 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
                 return Err("This edit would alter the existing underline commands.".into());
             }
             let before = if retained_rules > 0 || underline.is_some() {
-                mark_underline_flow(request, source, range, current_rule.cloned())?
+                mark_underline_flow(request, source, range, current_rule.cloned(), list_item)?
             } else {
                 mark_inline_flow(request, source, range, heading, list_item)?
             };
@@ -620,7 +621,7 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
     };
     let after_probe = if retained_rules > 0 || underline.is_some() {
         let new_rule = underline.as_ref().and_then(|(rule, _)| rule.added.then(|| rule.range.clone()));
-        Some(mark_underline_flow(request, &updated, range.clone(), new_rule)?)
+        Some(mark_underline_flow(request, &updated, range.clone(), new_rule, list_item)?)
     } else if request.action == "edit_plain_flow" {
         if request.content.as_deref().is_some_and(|draft| draft.trim().is_empty())
             && !heading.is_some_and(|heading| heading.numbered)
@@ -635,7 +636,7 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
     let underline = underline.map(|(rule, old_range)| -> Result<_> {
         let (styled, passage) = if rule.added { (&updated, range) } else { (source, old_range) };
         let marked = texloom_core::inline_flow::mark_inline_underline_reference(
-            styled, passage, &request.id, rule.range,
+            styled, passage, &request.id, rule.range, list_item,
         )?;
         Ok(UnderlineProofSources { added: rule.added, reference: prepare_text_probe(request, marked)? })
     }).transpose()?;

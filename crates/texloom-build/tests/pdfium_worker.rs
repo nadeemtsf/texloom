@@ -667,7 +667,7 @@ fn decorated_window_proves_existing_rules_and_suppresses_only_the_toggled_rule()
     };
     let inspect = |name: &str, stream: &str, retained: &[&str], optional: Option<&str>| {
         let (path, sha) = pdf(name, stream);
-        worker.inspect_decorated_window(&path, &sha, flow, retained, optional, 0, 1, &cancel)
+        worker.inspect_decorated_window(&path, &sha, flow, retained, optional, 0, 1, false, &cancel)
     };
     let one = marked(first, 20.0);
     let two = marked(second, 80.0);
@@ -678,14 +678,14 @@ fn decorated_window_proves_existing_rules_and_suppresses_only_the_toggled_rule()
     assert!(worker.inspect_digest_window(&plain, &sha, Some(flow), 0, 1, &cancel)
         .err().unwrap().contains("non-text paint"));
 
-    let reference = worker.inspect_decorated_window(&plain, &sha, flow, &[second, first], None, 0, 1, &cancel).unwrap();
+    let reference = worker.inspect_decorated_window(&plain, &sha, flow, &[second, first], None, 0, 1, false, &cancel).unwrap();
     assert_eq!(reference.view.graphics.len(), 2);
     assert!(reference.underline_rule.is_none());
     assert!(reference.underline_without_rule_sha256.is_none());
     assert_eq!(reference.existing_underline_rules.len(), 2);
     assert!(reference.existing_underline_rules[0].as_ref().unwrap().bounds.x > 70.0);
     assert!(reference.existing_underline_rules[1].as_ref().unwrap().bounds.x < 30.0);
-    let raw = worker.inspect_decorated_raster_window(&plain, &sha, flow, &[second, first], 0, 1, &cancel).unwrap();
+    let raw = worker.inspect_decorated_raster_window(&plain, &sha, flow, &[second, first], 0, 1, false, &cancel).unwrap();
     assert_eq!(raw.view.graphics.len(), 2);
     assert_eq!(raw.existing_underline_rules.iter().flatten().count(), 2);
 

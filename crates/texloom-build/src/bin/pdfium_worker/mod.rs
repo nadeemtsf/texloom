@@ -35,6 +35,8 @@ struct Request {
     page_window: Option<[i32; 2]>,
     #[serde(default)]
     raster_digests_only: bool,
+    #[serde(default)]
+    list_item: bool,
 }
 fn read(path: &Path, max: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -315,9 +317,14 @@ fn inspect(request: &Request, prefix: &Path) -> Result<Value> {
             )?;
             graphics.push(json!({"type":kind,"page":local_page,"x":left as f64,"y":height-top as f64,"width":right as f64-left as f64,"height":top as f64-bottom as f64}));
         }
+        let list_label = if request.list_item && !underline_rules.is_empty() {
+            underline::list_label_chars(&api, text.raw, &underline_characters, &selected_objects)?
+        } else {
+            Vec::new()
+        };
         for (id, rule) in &underline_rules {
             let objects = underline_text.remove(id).ok_or("Underline marker contains no visible glyphs")?;
-            rule.verify_text(&api, text.raw, &underline_characters, &objects)?;
+            rule.verify_text(&api, text.raw, &underline_characters, &objects, &list_label)?;
         }
         check(underline_text.is_empty(), "Underlined text has no attributable rule")?;
         if request.target_marker.is_some() {
@@ -460,6 +467,10 @@ pub fn run() -> Result<()> {
         )?;
     }
     if let Some([dx,dy])=request.target_translation {check(request.target_marker.is_some()&&dx.is_finite()&&dy.is_finite()&&dx.abs()<=2000.0&&dy.abs()<=2000.0,"Invalid target raster prediction")?;}
+    check(
+        !request.list_item || (request.target_marker.is_some() && request.page_window.is_some()),
+        "List-label attribution requires a marked page window",
+    )?;
     if let Some(marker) = &request.underline_marker {
         check(
             texloom_build::inspection_worker::is_underline_marker(marker)
