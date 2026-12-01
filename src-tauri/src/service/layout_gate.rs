@@ -134,6 +134,18 @@ fn source_receipt(build: &Build, sources: &Sources, main: &str) -> Result<()> {
     }
     Ok(())
 }
+fn matching_inline_probe<'a>(
+    baseline: &'a Build, marker: &str, sources: &Sources, main: &str,
+) -> Option<&'a RetainedInlineProbe> {
+    baseline.inline_probe.get().filter(|probe| {
+        probe.marker == marker
+            && probe.build.revision == baseline.revision
+            && same_recipe(baseline, &probe.build).is_ok()
+            && source_receipt(&probe.build, sources, main).is_ok()
+            && probe.build.receipt.verify().is_ok()
+    })
+}
+
 impl Plan {
     pub(super) fn prepare(
         baseline: Arc<Build>,
@@ -881,7 +893,10 @@ impl Backend {
             }
             Policy::Underline { marker, rule_marker, retained_markers, before_probe, after_probe, reference_probe, origin, added } => {
                 let retained_markers: Vec<_> = retained_markers.iter().map(String::as_str).collect();
-                let before = self.private_layout_build(request, before_probe.clone(), lease)?;
+                let before = match matching_inline_probe(&plan.baseline, marker, before_probe, &request.main) {
+                    Some(retained) => Arc::clone(&retained.build),
+                    None => self.private_layout_build(request, before_probe.clone(), lease)?,
+                };
                 let after = self.private_layout_build(request, after_probe.clone(), lease)?;
                 same_recipe(&plan.baseline, &before)?;
                 same_recipe(&build, &after)?;
@@ -889,19 +904,18 @@ impl Backend {
                     &plan.baseline, &build, &before, &after, marker, rule_marker, &retained_markers,
                     origin, *added, request, reference_probe, lease,
                 )?;
-                private_builds.extend([before, after]);
+                inline_probe = Some(RetainedInlineProbe {
+                    build: after,
+                    marker: marker.clone(),
+                    evidence: None,
+                });
+                private_builds.push(before);
                 private_builds.extend(reference);
             }
             Policy::DirectText { marker, retained_markers, before_probe, after_probe, origin: Some(origin), list_item, style_change, .. } => {
                 let retained_markers: Vec<_> = retained_markers.iter().map(String::as_str).collect();
                 let sources = before_probe.as_ref().ok_or("The inline edit is missing its source proof")?;
-                let retained = plan.baseline.inline_probe.get().filter(|probe| {
-                    probe.marker == *marker
-                        && probe.build.revision == plan.baseline.revision
-                        && same_recipe(&plan.baseline, &probe.build).is_ok()
-                        && source_receipt(&probe.build, sources, &request.main).is_ok()
-                        && probe.build.receipt.verify().is_ok()
-                });
+                let retained = matching_inline_probe(&plan.baseline, marker, sources, &request.main);
                 let probe = match retained {
                     Some(probe) => Arc::clone(&probe.build),
                     None => self.private_layout_build(request, sources.clone(), lease)?,

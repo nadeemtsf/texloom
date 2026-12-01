@@ -1430,12 +1430,26 @@ fn inline_underline_real_engine_workflow() {
                 backend.document_discard(id, &rejected.token).unwrap();
             }
 
+            let previous = backend.layout_build(&baseline.build_id).unwrap();
+            let retained = previous.inline_probe.get();
+            assert_eq!(retained.is_some(), base == 1);
+            let damaged = base == 1 && engine == "lualatex";
+            if damaged {
+                fs::write(retained.unwrap().build.directory.join(".out/preview.pdf"), b"damaged").unwrap();
+            }
             let approved = backend.document_prepare_visual(
                 id, base, planned.sources, &baseline.build_id,
                 Some(VisualOperation::Text { request }),
             ).unwrap();
             let result = backend.compile_document(id, base, Some(&approved.token), None, base + 3)
                 .unwrap_or_else(|error| panic!("{engine}: underline at revision {base}: {error}"));
+            if let Some(probe) = retained {
+                let rebuilt = backend.builds.lock().unwrap().values().any(|build| {
+                    build.sequence == result.job_id && build.purpose == "verification"
+                        && build.receipt.inputs == probe.build.receipt.inputs
+                });
+                assert_eq!(rebuilt, damaged, "{engine}: rebuild the previous marked PDF only on a cache miss");
+            }
             let committed = backend.document_commit(id, &approved.token, &result.build_id).unwrap();
             assert_eq!(&committed.sources, expected);
             assert_eq!(fs::read_to_string(&path).unwrap(), MAIN);
