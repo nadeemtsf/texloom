@@ -249,6 +249,7 @@ struct View {
     records: Vec<GlyphView>,
     graphics: Vec<GraphicView>,
     rasters: Vec<RasterView>,
+    outline_sha256: Option<String>,
     target: Option<TargetView>,
     underline: Option<UnderlineView>,
     existing_underlines: Option<Vec<ExistingUnderlineView>>,
@@ -368,6 +369,7 @@ pub struct CheckedInspection<P = Vec<u8>> {
     pub page_total: usize,
     pub target_instances: usize,
     pub links: Vec<Vec<String>>,
+    pub outline_sha256: Option<String>,
     pub underline_rule: Option<Graphic>,
     pub underline_without_rule_sha256: Option<String>,
     pub existing_underline_rules: Vec<Option<Graphic>>,
@@ -528,7 +530,7 @@ impl Worker {
             });
         }
         let reply: Reply = serde_json::from_str(output.text.trim()).map_err(fail)?;
-        let (view,page_total,target_instances,links,underline_rule,underline_without_rule_sha256,existing_underline_rules) = read_receipt_with_underline(
+        let (view,page_total,target_instances,links,underline_rule,underline_without_rule_sha256,existing_underline_rules,outline_sha256) = read_receipt_with_underline(
             &workspace,
             &reply,
             request_id,
@@ -558,6 +560,7 @@ impl Worker {
             underline_rule,
             underline_without_rule_sha256,
             existing_underline_rules,
+            outline_sha256,
             _workspace: workspace,
         })
     }
@@ -576,11 +579,11 @@ fn read_receipt(
 }
 #[cfg(test)]
 fn read_receipt_for_request<P: RasterPayload>(workspace:&Workspace,reply:&Reply,id:&str,request_sha:&str,pdf_sha:&str,marker:Option<&str>,translation:Option<[f64;2]>,window:Option<[usize;2]>,cancel:&Cancellation)->Result<(Inspection<P>,usize,usize,Vec<Vec<String>>)>{
-    let (view,total,instances,links,_,_,_) = read_receipt_with_underline(workspace,reply,id,request_sha,pdf_sha,marker,translation,window,None,&[],cancel)?;
+    let (view,total,instances,links,_,_,_,_) = read_receipt_with_underline(workspace,reply,id,request_sha,pdf_sha,marker,translation,window,None,&[],cancel)?;
     Ok((view,total,instances,links))
 }
 
-fn read_receipt_with_underline<P: RasterPayload>(workspace:&Workspace,reply:&Reply,id:&str,request_sha:&str,pdf_sha:&str,marker:Option<&str>,translation:Option<[f64;2]>,window:Option<[usize;2]>,underline_marker:Option<&str>,existing_underlines:&[&str],cancel:&Cancellation)->Result<(Inspection<P>,usize,usize,Vec<Vec<String>>,Option<Graphic>,Option<String>,Vec<Option<Graphic>>)>{
+fn read_receipt_with_underline<P: RasterPayload>(workspace:&Workspace,reply:&Reply,id:&str,request_sha:&str,pdf_sha:&str,marker:Option<&str>,translation:Option<[f64;2]>,window:Option<[usize;2]>,underline_marker:Option<&str>,existing_underlines:&[&str],cancel:&Cancellation)->Result<(Inspection<P>,usize,usize,Vec<Vec<String>>,Option<Graphic>,Option<String>,Vec<Option<Graphic>>,Option<String>)>{
     cancel.check()?;
     require(
         reply.schema == PROTOCOL
@@ -600,6 +603,11 @@ fn read_receipt_with_underline<P: RasterPayload>(workspace:&Workspace,reply:&Rep
         "Inspection result checksum mismatch",
     )?;
     let raw: View = serde_json::from_slice(&bytes).map_err(fail)?;
+    require(
+        raw.outline_sha256.as_ref().is_none_or(|hash|
+            hash_string(hash) && window.is_some_and(|[start, _]| start == 0)),
+        "Unexpected PDF bookmark signature",
+    )?;
     require(raw.translation==translation,"Independent raster prediction belongs to a different displacement")?;
     require(
         raw.schema == PROTOCOL
@@ -768,7 +776,7 @@ fn read_receipt_with_underline<P: RasterPayload>(workspace:&Workspace,reply:&Rep
     let existing_underline_rules = existing.into_iter()
         .map(|rule| rule.graphic_index.map(verified_rule).transpose())
         .collect::<Result<Vec<_>>>()?;
-    Ok((view,page_total,target_instances,links,underline_rule,underline_without_rule_sha256,existing_underline_rules))
+    Ok((view,page_total,target_instances,links,underline_rule,underline_without_rule_sha256,existing_underline_rules,raw.outline_sha256))
 }
 
 #[cfg(test)]

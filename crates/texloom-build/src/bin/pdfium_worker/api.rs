@@ -120,6 +120,12 @@ api! {
     FPDFAnnot_GetFlags(Handle)->i32;
     FPDFAnnot_CountAttachmentPoints(Handle)->usize;
     FPDFAnnot_GetLink(Handle)->Handle;
+    FPDFBookmark_GetFirstChild(Handle,Handle)->Handle;
+    FPDFBookmark_GetNextSibling(Handle,Handle)->Handle;
+    FPDFBookmark_GetTitle(Handle,*mut c_void,u32)->u32;
+    FPDFBookmark_GetCount(Handle)->i32;
+    FPDFBookmark_GetDest(Handle,Handle)->Handle;
+    FPDFBookmark_GetAction(Handle)->Handle;
     FPDFLink_GetDest(Handle,Handle)->Handle;
     FPDFLink_GetAction(Handle)->Handle;
     FPDFAction_GetType(Handle)->u32;

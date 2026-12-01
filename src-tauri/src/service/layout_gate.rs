@@ -67,6 +67,7 @@ enum Policy {
         origin: Option<visual::InlineOrigin>,
         list_item: bool,
         style_change: bool,
+        heading_format: Option<bool>,
     },
 }
 /// Retained only inside the pending native transaction. Artifacts are pinned
@@ -211,6 +212,7 @@ impl Plan {
                         origin,
                         list_item: plan.list_item,
                         style_change: request.inline_format.is_some(),
+                        heading_format: plan.heading_format,
                     }};
                     (plan.sources, policy)
                 } else {
@@ -378,6 +380,31 @@ fn exclude_list_label(glyphs: &mut [verification::Glyph]) -> Result<Rect> {
 }
 
 
+fn protect_heading_number(glyphs: &mut [verification::Glyph]) -> Result<Rect> {
+    let mut prefix = glyphs.iter_mut().filter(|glyph| glyph.target);
+    let first = prefix.next().ok_or("The heading has no visible number")?;
+    let digit = |glyph: &verification::Glyph| {
+        glyph.text.len() == 1 && glyph.text.as_bytes()[0].is_ascii_digit()
+    };
+    if !digit(first) {
+        return Err("This heading number needs a separate PDF formatting adapter".into());
+    }
+    let label = first.bounds;
+    let mut right = label.x + label.width;
+    first.target = false;
+    for glyph in prefix {
+        if glyph.bounds.x - right >= 4.0 {
+            return Ok(label);
+        }
+        if !digit(glyph) && glyph.text != "." {
+            break;
+        }
+        right = glyph.bounds.x + glyph.bounds.width;
+        glyph.target = false;
+    }
+    Err("The heading number could not be separated from its title".into())
+}
+
 fn protect_underline_list_label<P>(
     checked: &mut CheckedInspection<P>, list_item: bool,
 ) -> Result<Option<Rect>> {
@@ -452,7 +479,31 @@ struct InlineEvidence {
     targets: usize,
     origin: Option<InlineOriginEvidence>,
     target_page_raster: Option<(usize, verification::RasterDigest)>,
+    heading_format: Option<bool>,
+    heading_proof: Vec<Fingerprint>,
 }
+fn heading_window_fingerprint(
+    ordinary: &CheckedInspection<verification::RasterDigest>,
+    view: &Inspection<verification::RasterDigest>, start: usize,
+) -> Result<Fingerprint> {
+    let geometry = |bounds: Rect| [bounds.x, bounds.y, bounds.width, bounds.height];
+    let title: Vec<_> = view.glyphs.iter().filter(|glyph| glyph.target)
+        .map(|glyph| &glyph.text).collect();
+    let glyphs: Vec<_> = view.glyphs.iter().filter(|glyph| !glyph.target)
+        .map(|glyph| (glyph.page, &glyph.text, geometry(glyph.bounds))).collect();
+    let graphics: Vec<_> = view.graphics.iter()
+        .map(|graphic| (graphic.page, graphic.kind, geometry(graphic.bounds))).collect();
+    let pages: Vec<_> = view.pages.iter()
+        .map(|page| (page.width, page.height, page.crop, page.rotation, page.annotations)).collect();
+    if start == 0 && ordinary.outline_sha256.is_none() {
+        return Err("This PDF bookmark outline could not be checked for heading formatting".into());
+    }
+    let json = serde_json::to_vec(&(
+        ordinary.page_total, &ordinary.links, &ordinary.outline_sha256, pages, title, glyphs, graphics,
+    )).map_err(fail)?;
+    Ok(Fingerprint::bytes(&json))
+}
+
 impl InlineEvidence {
     fn verify_origin(&self, origin: &visual::InlineOrigin) -> Result<()> {
         self.origin.as_ref().ok_or("The edit did not match the clicked text in the compiled PDF")?.verify(origin)
@@ -631,7 +682,7 @@ impl Backend {
     /// unmarked build before granting source authority.
     fn inline_evidence(&self,base:&Build,probe:Option<(&Build,&str)>,
                        origin:Option<&visual::InlineOrigin>,list_item:bool,
-                       retained_markers: &[&str],cancel:&Cancellation) -> Result<InlineEvidence> {
+                       heading_format: Option<bool>, retained_markers: &[&str],cancel:&Cancellation) -> Result<InlineEvidence> {
         const BATCH:usize=4;
         let verifier=self.verifier.as_ref().ok_or("Layout verification is unavailable in this build")?
             .as_ref().map_err(Clone::clone)?;
@@ -642,7 +693,7 @@ impl Backend {
         };
         let (pdf,sha)=bind(base)?;
         let tagged=probe.map(|(build,marker)|bind(build).map(|(pdf,sha)|(pdf,sha,marker))).transpose()?;
-        let mut evidence=InlineEvidence::default();
+        let mut evidence = InlineEvidence { heading_format, ..InlineEvidence::default() };
         let mut retained_seen = vec![false; retained_markers.len()];
         let (mut start,mut total)=(0,None);
         loop {
@@ -666,7 +717,11 @@ impl Backend {
                 evidence.targets+=marked.target_instances;
                 if evidence.targets>1 {return Err("The selected source has more than one rendered occurrence".into())}
                 if marked.target_instances == 1 {
-                    let label = list_item.then(|| exclude_list_label(&mut marked.view.glyphs)).transpose()?;
+                    let label = if heading_format == Some(true) {
+                        Some(protect_heading_number(&mut marked.view.glyphs)?)
+                    } else {
+                        list_item.then(|| exclude_list_label(&mut marked.view.glyphs)).transpose()?
+                    };
                     evidence.origin = InlineOriginEvidence::from_window(&marked.view.glyphs, start);
                     if let Some(origin_evidence) = &mut evidence.origin {
                         origin_evidence.list_label = label;
@@ -691,12 +746,21 @@ impl Backend {
                         return Err("An existing underline has ambiguous painted bounds".into());
                     }
                 }
+                if heading_format.is_some() {
+                    if ordinary.outline_sha256 != marked.outline_sha256 {
+                        return Err("The heading probe changed PDF bookmarks".into());
+                    }
+                    evidence.heading_proof.push(heading_window_fingerprint(&ordinary, &marked.view, start)?);
+                }
                 for glyph in &mut marked.view.glyphs {
                     if !glyph.target {*evidence.outside.entry(glyph.text.clone()).or_default()+=1;}
                     glyph.target=false;
                 }
                 verification::compare_inline_probe(&ordinary.view,&marked.view).map_err(fail)?;
             }else{
+                if heading_format.is_some() {
+                    return Err("Missing marked heading proof".into());
+                }
                 evidence.graphics+=ordinary.view.graphics.len();
                 for glyph in ordinary.view.glyphs {
                     *evidence.outside.entry(glyph.text).or_default()+=1;
@@ -951,7 +1015,7 @@ impl Backend {
                 });
                 private_builds.push(before);
             }
-            Policy::DirectText { marker, retained_markers, before_probe, after_probe, origin: Some(origin), list_item, style_change, .. } => {
+            Policy::DirectText { marker, retained_markers, before_probe, after_probe, origin: Some(origin), list_item, style_change, heading_format, .. } => {
                 let retained_markers: Vec<_> = retained_markers.iter().map(String::as_str).collect();
                 let sources = before_probe.as_ref().ok_or("The inline edit is missing its source proof")?;
                 let retained = matching_inline_probe(&plan.baseline, marker, sources, &request.main);
@@ -961,14 +1025,14 @@ impl Backend {
                 };
                 same_recipe(&plan.baseline, &probe)?;
                 let verify_before = || -> Result<Arc<InlineEvidence>> {
-                    if let Some(evidence) = retained.and_then(|probe| probe.evidence.as_ref()) {
+                    if let Some(evidence) = retained.and_then(|probe| probe.evidence.as_ref()).filter(|evidence| evidence.heading_format == *heading_format) {
                         lease.cancel.check()?;
                         plan.baseline.receipt.verify()?;
                         evidence.verify_origin(origin)?;
                         return Ok(Arc::clone(evidence));
                     }
                     self.inline_evidence(
-                        &plan.baseline, Some((&probe, marker)), Some(origin), *list_item, &retained_markers, &lease.cancel,
+                        &plan.baseline, Some((&probe, marker)), Some(origin), *list_item, *heading_format, &retained_markers, &lease.cancel,
                     ).map(Arc::new)
                 };
                 let (before, next) = if let Some(sources) = after_probe {
@@ -1001,11 +1065,14 @@ impl Backend {
                 }
                 let after = self.inline_evidence(
                     &build, next.as_ref().map(|probe| (probe.as_ref(), marker.as_str())), None,
-                    *list_item, &retained_markers, &lease.cancel,
+                    *list_item, *heading_format, &retained_markers, &lease.cancel,
                 )?;
                 if before.outside != after.outside || before.graphics != after.graphics
                     || before.protected_graphics != after.protected_graphics {
                     return Err("Text or graphics outside the edited passage changed".into());
+                }
+                if before.heading_proof != after.heading_proof {
+                    return Err("The heading style changed surrounding layout or PDF bookmarks".into());
                 }
                 if *style_change && (before.target_page_raster.is_none()
                     || after.target_page_raster.is_none()

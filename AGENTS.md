@@ -18,6 +18,6 @@ While CI is running, continue independent app work. Keep the local candidate tre
 
 ## Technical report
 
-Keep brief notes on implementation decisions and test results during development. Update the technical report when saving a development checkpoint, using verified results accumulated since the previous checkpoint. Edit the canonical LaTeX project in `research/report/`. Put generated PDFs, logs, extracted text and any page renders in the Git-ignored `artifacts/research-report/` directory.
+Use development time for the application. When the owner says to continue, resume application work and use CI wait time for another application task. Keep brief evidence notes during development. Update the technical report only when preparing to stop near the requested usage limit, or when the owner explicitly asks for a report edit. Edit the canonical LaTeX project in `research/report/`. Put generated PDFs, logs, extracted text and any page renders in the Git-ignored `artifacts/research-report/` directory.
 
 For prose edits, run `pwsh -NoProfile -File ./research/report/Check-Report.ps1 -ExpectedText 'A phrase from the changed passage'` from the repository root. It compiles `main.tex`, checks the final log, and verifies the changed passage in extracted PDF text. Inspect the affected page renders when the change affects layout, tables, figures or pagination, when checks reveal a layout concern, or when preparing a milestone PDF. Never compile `.text` files.

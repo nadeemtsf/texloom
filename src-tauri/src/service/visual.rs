@@ -341,6 +341,7 @@ pub(super) struct DirectTextPlan {
     pub(super) retained_rules: usize,
     pub(super) displacement: Option<(f64, f64)>,
     pub(super) list_item: bool,
+    pub(super) heading_format: Option<bool>,
 }
 
 pub(super) struct UnderlineProofSources {
@@ -642,7 +643,8 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
     }).transpose()?;
     let mut sources = request.sources.clone();
     sources.insert(request.file.clone(), updated);
-    Ok(DirectTextPlan { sources, before_probe, after_probe, displacement, list_item, underline, retained_rules })
+    let heading_format = heading.filter(|_| request.inline_format.is_some()).map(|heading| heading.numbered);
+    Ok(DirectTextPlan { sources, before_probe, after_probe, displacement, list_item, underline, retained_rules, heading_format })
 }
 
 pub(super) struct ReorderPlan {
