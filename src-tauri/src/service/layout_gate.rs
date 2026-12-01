@@ -99,7 +99,9 @@ impl Approval {
         self.build.cancel.check()?;
         for build in std::iter::once(&self.baseline)
             .chain(&self.private_builds)
-            .chain(self.inline_probe.iter().map(|probe| &probe.build))
+            .chain(self.inline_probe.iter().flat_map(|probe| {
+                std::iter::once(&probe.build).chain(&probe.underline_reference)
+            }))
             .chain(std::iter::once(&self.build))
         {
             build.receipt.verify()?;
@@ -138,12 +140,15 @@ fn matching_inline_probe<'a>(
     baseline: &'a Build, marker: &str, sources: &Sources, main: &str,
 ) -> Option<&'a RetainedInlineProbe> {
     baseline.inline_probe.get().filter(|probe| {
-        probe.marker == marker
-            && probe.build.revision == baseline.revision
-            && same_recipe(baseline, &probe.build).is_ok()
-            && source_receipt(&probe.build, sources, main).is_ok()
-            && probe.build.receipt.verify().is_ok()
+        probe.marker == marker && matching_probe_artifact(baseline, &probe.build, sources, main)
     })
+}
+
+fn matching_probe_artifact(baseline: &Build, probe: &Build, sources: &Sources, main: &str) -> bool {
+    probe.revision == baseline.revision
+        && same_recipe(baseline, probe).is_ok()
+        && source_receipt(probe, sources, main).is_ok()
+        && probe.receipt.verify().is_ok()
 }
 
 impl Plan {
@@ -456,6 +461,7 @@ pub(super) struct RetainedInlineProbe {
     build: Arc<Build>,
     marker: String,
     evidence: Option<Arc<InlineEvidence>>,
+    underline_reference: Option<Arc<Build>>,
 }
 
 // Compare the two independently marked occurrences. Counts retain repeated
@@ -697,7 +703,7 @@ impl Backend {
         self.verifier.as_ref().ok_or("Layout verification is unavailable in this build")?.as_ref().map_err(Clone::clone)?.predict_displacement(&build.directory.join(".out/preview.pdf"),sha,marker,dx,dy,cancel)
     }
     fn verify_underline(
-        &self, baseline: &Build, candidate: &Build, before: &Build, after: &Build,
+        &self, original_build: &Build, candidate: &Build, before: &Build, after: &Build,
         marker: &str, rule_marker: &str, retained_markers: &[&str],
         origin: &visual::InlineOrigin, added: bool,
         request: &CompileRequest, reference_probe: &Sources, lease: &Lease,
@@ -711,7 +717,7 @@ impl Backend {
             let output = build.receipt.outputs.get(".out/preview.pdf").ok_or("PDF receipt is missing")?;
             Ok((build.directory.join(".out/preview.pdf"), output.sha256.clone()))
         };
-        let before = (bind(baseline)?, bind(before)?);
+        let before = (bind(original_build)?, bind(before)?);
         let after = (bind(candidate)?, bind(after)?);
         // Determine whether a rule-free reference is needed before scanning the
         // rest of the document. This lets each window reuse its styled evidence.
@@ -776,8 +782,15 @@ impl Backend {
                         if start != page || count != 1 || reference.is_some() {
                             return Err("The underline could not be independently attributed to the selected page".into());
                         }
-                        let reference_build = self.private_layout_build(request, reference_probe.clone(), lease)?;
-                        same_recipe(baseline, &reference_build)?;
+                        let retained = original_build.inline_probe.get()
+                            .filter(|probe| probe.marker == marker)
+                            .and_then(|probe| probe.underline_reference.as_ref())
+                            .filter(|probe| matching_probe_artifact(original_build, probe, reference_probe, &request.main));
+                        let reference_build = match retained {
+                            Some(probe) => Arc::clone(probe),
+                            None => self.private_layout_build(request, reference_probe.clone(), lease)?,
+                        };
+                        same_recipe(original_build, &reference_build)?;
                         let bound = bind(&reference_build)?;
                         let checked = verifier.inspect_decorated_window(
                             &bound.0, &bound.1, marker, retained_markers, None, start, count, cancel,
@@ -904,13 +917,19 @@ impl Backend {
                     &plan.baseline, &build, &before, &after, marker, rule_marker, &retained_markers,
                     origin, *added, request, reference_probe, lease,
                 )?;
+                let underline_reference = if *added {
+                    reference
+                } else {
+                    private_builds.extend(reference);
+                    None
+                };
                 inline_probe = Some(RetainedInlineProbe {
                     build: after,
                     marker: marker.clone(),
                     evidence: None,
+                    underline_reference,
                 });
                 private_builds.push(before);
-                private_builds.extend(reference);
             }
             Policy::DirectText { marker, retained_markers, before_probe, after_probe, origin: Some(origin), list_item, style_change, .. } => {
                 let retained_markers: Vec<_> = retained_markers.iter().map(String::as_str).collect();
@@ -978,6 +997,7 @@ impl Backend {
                     build,
                     marker: marker.clone(),
                     evidence: after.can_retain().then(|| Arc::new(after)),
+                    underline_reference: None,
                 });
             }
             Policy::DirectText { marker, before_probe, after_probe, displacement, origin:None, .. } => {

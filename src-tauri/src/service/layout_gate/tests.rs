@@ -1354,7 +1354,7 @@ fn inline_underline_real_engine_workflow() {
                         Another paragraph stays here.\n\\end{document}\n";
     const INCLUDED: &str = "Mark this target word today.\n";
     const FILE: &str = "parts/notes.tex";
-    for engine in ["pdflatex", "xelatex", "lualatex"] {
+    for (engine, damage_reference) in [("pdflatex", false), ("pdflatex", true), ("xelatex", false), ("lualatex", false)] {
         let mut fixture = Fixture::new(MAIN);
         prepare_test_verifier(&mut fixture);
         let path = fixture.root.join("project/main.tex");
@@ -1433,6 +1433,15 @@ fn inline_underline_real_engine_workflow() {
             let previous = backend.layout_build(&baseline.build_id).unwrap();
             let retained = previous.inline_probe.get();
             assert_eq!(retained.is_some(), base == 1);
+            let reference_artifact = retained.and_then(|probe| probe.underline_reference.as_ref());
+            if engine == "pdflatex" && base == 1 {
+                assert!(reference_artifact.is_some(), "This passage needs a boxed comparison");
+            }
+            let damaged_reference = base == 1 && damage_reference;
+            if damaged_reference {
+                let path = reference_artifact.unwrap().directory.join(".out/preview.pdf");
+                fs::write(path, b"damaged reference").unwrap();
+            }
             let damaged = base == 1 && engine == "lualatex";
             if damaged {
                 fs::write(retained.unwrap().build.directory.join(".out/preview.pdf"), b"damaged").unwrap();
@@ -1449,6 +1458,15 @@ fn inline_underline_real_engine_workflow() {
                         && build.receipt.inputs == probe.build.receipt.inputs
                 });
                 assert_eq!(rebuilt, damaged, "{engine}: rebuild the previous marked PDF only on a cache miss");
+            }
+            if let Some(artifact) = reference_artifact {
+                let rebuilt = backend.builds.lock().unwrap().values().any(|build| {
+                    build.sequence == result.job_id && build.purpose == "verification"
+                        && build.receipt.inputs == artifact.receipt.inputs
+                });
+                assert_eq!(rebuilt, damaged_reference, "{engine}: rebuild only an invalid reference PDF");
+                println!("{engine}: boxed reference {} after the reverse toggle",
+                    if rebuilt { "rebuilt" } else { "reused" });
             }
             let committed = backend.document_commit(id, &approved.token, &result.build_id).unwrap();
             assert_eq!(&committed.sources, expected);
