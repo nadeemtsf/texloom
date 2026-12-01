@@ -29,7 +29,8 @@ import {validateSelectionProbe} from './core/selection-proof.js';
 import {buildInlineIndex} from './core/inline-text.js';
 import {InlineSurface} from './core/inline-surface.js';
 import {createWorkspaceInvoke} from './core/workspace-protocol.js';
-import {ProjectControls} from './core/project-controls.js';
+import {ProjectControls,renderProjectRecents} from './core/project-controls.js';
+import {HomeLauncher} from './core/home-launcher.js';
 import {PDFSearch} from './core/pdf-search.js';
 import {SetupHelp} from './core/setup-help.js';
 import {installPerformanceDiagnostics,performanceOutcome} from './core/performance-diagnostics.js';
@@ -130,6 +131,22 @@ const projectControls=new ProjectControls({document,invoke,getState:()=>state,fl
   insertImage:async(context,asset)=>{const request={sources:clone(state.sources),main:state.project.main,file:context.file,expected_source:context.source,control:null,selection:context.selection,key:'insert_image',value:asset};
     const identity=sessionIdentity(state),plan=await invoke('plan_adapter',{request});if(identity!==sessionIdentity(state))throw new StaleCandidate();
     if(!await commitSources(plan.sources,{file:context.file,operation:{kind:'adapter',request},expectedIdentity:identity}))toast('The image file is available at '+asset+'. Its source insertion was not accepted.');}});
+
+const homeLauncher=new HomeLauncher({
+  home:$('home-page'),editor:$('workspace-editor'),toolbar:$('workspace-toolbar'),
+  homeButton:$('home-tab'),editorButton:$('editor-tab'),recentList:$('home-recents'),
+  hasProject:()=>!!state.project,readRecents:()=>invoke('recent_projects',{}),
+  renderRecents:(list,entries,openRecent)=>renderProjectRecents(document,list,entries,openRecent),
+  openRecent:entry=>projectControls.run(()=>projectControls.openRecent(entry)),
+  focusEditor:()=>editor.focus(),focusHome:()=>$('home-title').focus(),notify:toast
+});
+$('home-open').onclick=()=>projectControls.run(()=>projectControls.browse(false));
+$('home-new').onclick=()=>projectControls.run(async()=>{
+  const opening=projectControls.show();
+  if($('project-dialog').open)$('project-new-name').focus();
+  await opening;
+});
+$('home-example').onclick=()=>openProject();
 
 function toast(text){
   $('toast').textContent=text;$('toast').classList.remove('hidden');clearTimeout(toast.timer);
@@ -350,7 +367,7 @@ async function openProject(path=null,supplied=null,{compileOnOpen=false}={}){
       revision:snapshot.revision,compiled:-1,result:null,pdf:null,view:null,lastHistory:0,canUndo:false,canRedo:false,
       recovery:snapshot.recovery,restoredDirty:!!project.restored});
     state.savedProfile={main:snapshot.main,engine:snapshot.engine};state.compileApproved=!path&&!supplied;
-    state.client=client;acceptDocument(snapshot);
+    state.client=client;acceptDocument(snapshot);homeLauncher.showEditor();
     setupHelp.update(null);
     $('project-name').textContent=project.name;$('pages').replaceChildren();$('empty').classList.remove('hidden');$('page-count').textContent='Not compiled';
     $('banner').classList.add('hidden');$('log-panel').classList.add('hidden');$('log').textContent='';
@@ -1513,7 +1530,7 @@ getCurrentWindow().onCloseRequested(event=>{
   return closeController.handle(event);
 });
 document.addEventListener('keydown',event=>{
-  if(editor.hasTextFocus()||document.querySelectorAll('dialog[open]').length||event.target.closest('input,textarea,select,[contenteditable]'))return;
+  if(homeLauncher.onHome||editor.hasTextFocus()||document.querySelectorAll('dialog[open]').length||event.target.closest('input,textarea,select,[contenteditable]'))return;
   if(event.ctrlKey||event.metaKey){
     if(event.key.toLowerCase()==='s'){event.preventDefault();saveProject()}
     else if(event.key==='Enter'){event.preventDefault();compile()}
@@ -1532,4 +1549,14 @@ $('recovery-discard').onclick=discardSaveRecovery;
 $('recovery-close').onclick=()=>{if(!state.saving)$('recovery-dialog').close()};
 $('recovery-dialog').addEventListener('cancel',event=>{if(state.saving)event.preventDefault()});
 setMode('inline');
-openProject();
+async function launchApp() {
+  try {
+    const path=await invoke('startup_project_path',{});
+    if(path)await openProject(path);
+  }catch(error){toast(message(error))}
+  finally {
+    for(const id of ['home-open','home-new','home-example'])$(id).disabled=false;
+  }
+  if(!state.project)await homeLauncher.show();
+}
+void launchApp();

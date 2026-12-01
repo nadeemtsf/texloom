@@ -1,3 +1,16 @@
+export function renderProjectRecents(document,list,recent,openRecent) {
+  list.replaceChildren();
+  for(const entry of recent){
+    const button=document.createElement('button');
+    button.type='button';
+    button.textContent=entry.name+' · '+entry.main;
+    button.title=entry.path;
+    button.onclick=()=>openRecent(entry);
+    list.append(button);
+  }
+  if(!recent.length)list.textContent='Projects you open will appear here.';
+}
+
 /** Project tools. Native services own path, byte, revision and disk checks. */
 export class ProjectControls {
   constructor({document,invoke,getState,flush,isDirty,lock,unlock,confirm,open,save,adopt,compile,notify,cursor,insertImage}) {
@@ -22,11 +35,10 @@ export class ProjectControls {
     this.ready();this.$('project-export').disabled=!this.getState().project;
     this.$('project-dialog').showModal();const serial=++this.serial;
     const recent=await this.invoke('recent_projects',{});if(serial!==this.serial)return;
-    const list=this.$('project-recents');list.replaceChildren();
-    for(const entry of recent){const button=this.document.createElement('button');button.type='button';
-      button.textContent=entry.name+' · '+entry.main;button.title=entry.path;
-      button.onclick=()=>this.run(()=>this.switchProject(()=>this.invoke('open_recent',{path:entry.path}),{compileOnOpen:true}));list.append(button)}
-    if(!recent.length)list.textContent='Projects you open will appear here.';
+    renderProjectRecents(this.document,this.$('project-recents'),recent,entry=>this.run(()=>this.openRecent(entry)));
+  }
+  openRecent(entry) {
+    return this.switchProject(()=>this.invoke('open_recent',{path:entry.path}),{compileOnOpen:true});
   }
   path(){const path=this.$('project-path').value.trim().replace(/^"(.*)"$/u,'$1');if(!path)throw Error('Enter a project file or folder path.');return path;}
   canCompileOpened(project){return !!project&&!project.source_only&&!project.restored&&!project.recovery_error&&!project.recoveries?.length&&typeof project.main==='string'&&project.main.endsWith('.tex');}

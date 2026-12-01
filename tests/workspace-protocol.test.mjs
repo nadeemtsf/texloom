@@ -45,6 +45,12 @@ test('unit acknowledgements are exact and native errors propagate without becomi
   assert.equal(await createWorkspaceInvoke(async()=>null)('mark_clean_exit',{}),null);
 });
 
+test('the launch path is either absent or a supported LaTeX source',()=>{
+ assert.equal(acceptWorkspaceReply('startup_project_path',{},null),null);
+ assert.equal(acceptWorkspaceReply('startup_project_path',{},'Draft folder/main.tex'),'Draft folder/main.tex');
+ for(const value of [undefined,'','main.text',{}])assert.throws(()=>acceptWorkspaceReply('startup_project_path',{},value),WorkspaceProtocolError);
+});
+
 test('direct PDF text plans can change only the selected source file',()=>{
   const args={request:{sources:{'main.tex':'Main','part.tex':'Old'},main:'main.tex',file:'part.tex',id:'target',action:'replace_source'}};
   const plan={sources:{...args.request.sources,'part.tex':'New'},file:'part.tex',object_id:'target',operation:'replace_source'};
