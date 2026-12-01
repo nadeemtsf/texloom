@@ -1681,3 +1681,74 @@ fn inline_list_underline_real_engine_workflow() {
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
     }
 }
+
+#[test]
+#[ignore = "requires installed TeX engines and the pinned Windows verifier"]
+fn inline_heading_format_real_engine_workflow() {
+    let common = r"\documentclass{article}
+\usepackage{lmodern,microtype,hyperref}
+\makeatletter
+\renewcommand{\subsection}{\@startsection{subsection}{2}{\z@}{-2.5ex}{1.2ex}{\normalfont\large}}
+\makeatother
+";
+    for (engine, style, command, star, altered_bookmark) in [
+        ("pdflatex", "italic", r"\textit", "", false),
+        ("xelatex", "bold", r"\textbf", "*", false),
+        ("lualatex", "italic", r"\textit", "", false),
+        ("pdflatex", "italic", r"\textit", "", true),
+    ] {
+        let override_bookmark = if altered_bookmark {
+            r"\pdfstringdefDisableCommands{\def\textit#1{Altered #1}}"
+        } else { "" };
+        let original = format!(
+            "{common}{override_bookmark}\n\\begin{{document}}\n\\section{{Opening}}\n             Preceding prose stays here.\n\\subsection{star}{{A quiet heading}}\\label{{sec:heading}}\n             Following prose stays here.\n\\section{{Later}}\nFinal paragraph.\n\\end{{document}}\n",
+        );
+        let expected = original.replace("quiet", &format!("{command}{{quiet}}"));
+        let mut fixture = Fixture::new(&original);
+        prepare_test_verifier(&mut fixture);
+        let path = fixture.root.join("project/main.tex").to_string_lossy().into_owned();
+        let backend = &fixture.backend;
+        let project = backend.open_project_with_profile(Some(path.clone()), Some(ProjectProfile {
+            schema: 1, main: "main.tex".into(), engine: engine.into(),
+        })).unwrap();
+        let id = &project.id;
+        let mut baseline = backend.compile_document(id, 0, None, None, 1).unwrap();
+        for (base, expected) in [(0, &expected), (1, &original)] {
+            let snapshot = backend.document_snapshot(id).unwrap();
+            let flow = visual::inline_flows(&snapshot.sources["main.tex"]).unwrap()
+                .into_iter().find(|flow| flow.text == "A quiet heading").unwrap();
+            let inspected = backend.inspect_layout(&backend.layout_build(&baseline.build_id).unwrap(), None, &Cancellation::default()).unwrap();
+            let first = inspected.view.glyphs.iter().find(|g| g.text == "A").unwrap();
+            let request: ObjectEditRequest = serde_json::from_value(json!({
+                "sources": snapshot.sources, "main": "main.tex", "file": "main.tex",
+                "action": "edit_plain_flow", "id": "heading-style", "selection": flow.range,
+                "expected": flow.expected, "plain": true,
+                "inline_origin": {"page":first.page+1,"x":first.bounds.x,
+                    "y":first.bounds.y+first.bounds.height/2.0},
+                "inline_format": {"start":2,"end":7,"style":style},
+            })).unwrap();
+            let plan = visual::plan_object_edit(request.clone()).unwrap();
+            assert_eq!(plan.sources, sources(expected));
+            let prepared = backend.document_prepare_visual(
+                id, base, plan.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
+            ).unwrap();
+            let result = backend.compile_document(id, base, Some(&prepared.token), None, base+2);
+            if altered_bookmark {
+                let message = result.err().expect("Changed bookmarks must prevent approval");
+                assert!(message.contains("PDF bookmarks"), "{message}");
+                assert_eq!(backend.document_snapshot(id).unwrap().sources, sources(&original));
+                break;
+            }
+            baseline = result.unwrap_or_else(|message| panic!("{engine} {style} at {base}: {message}"));
+            let committed = backend.document_commit(id, &prepared.token, &baseline.build_id).unwrap();
+            assert_eq!(committed.sources, sources(expected));
+            backend.save_document(id, committed.revision).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), *expected);
+        }
+        if !altered_bookmark {
+            let undone = backend.document_history(id, 2, false).unwrap();
+            backend.save_document(id, undone.revision).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+        }
+    }
+}

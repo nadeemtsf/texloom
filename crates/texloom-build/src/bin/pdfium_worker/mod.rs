@@ -423,6 +423,10 @@ fn inspect(request: &Request, prefix: &Path) -> Result<Value> {
             "target":request.target_marker.as_ref().map(|name|json!({"marker":name,"instances":instances.len(),"glyphs":target_glyphs})),"translation":request.target_translation,
             "limitations":["Experimental Windows worker; broader marker attribution, UserUnit and native commit binding need acceptance.","Forms and nonzero page origins/rotation are refused."]});
     if request.page_window.is_some(){evidence["window"]=json!({"start":start,"total":page_count});}
+    if request.page_window.is_some() && start == 0 {
+        // Other edit policies can still work when a bookmark is unsupported.
+        evidence["outline_sha256"] = json!(links::outline_signature(&api, document.raw).ok());
+    }
     if let Some(marker) = &request.underline_marker {
         evidence["underline"] = json!({"marker":marker,"graphic_index":proved_rules.get(marker.as_str()),"without_rule_sha256":underline_without_rule_sha256});
     }

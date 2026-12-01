@@ -1254,8 +1254,8 @@ pub fn plan_inline_format(
     flow.text.get(selection.clone())
         .filter(|text| !text.trim().is_empty() && !text.contains(['\n', '\t']))
         .ok_or("Select text within one paragraph to format.")?;
-    if flow.heading.is_some() {
-        return Err("Format heading titles in the source editor.".into());
+    if style == "underline" && flow.heading.is_some() {
+        return Err("Underline heading titles in the source editor.".into());
     }
     if style == "underline" && flow.hard_lines {
         return Err("Select ordinary text to underline.".into());

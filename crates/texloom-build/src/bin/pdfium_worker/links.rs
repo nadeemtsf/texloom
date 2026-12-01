@@ -3,6 +3,46 @@ use super::{
     check, digest, rectangle,
 };
 use serde_json::{json, Value};
+use std::{collections::BTreeSet, ptr::null_mut};
+
+pub(super) fn outline_signature(api: &Pdfium, document: Handle) -> Result<String> {
+    let mut pending = vec![(unsafe { (api.FPDFBookmark_GetFirstChild)(document, null_mut()) }, 0)];
+    let mut seen = BTreeSet::new();
+    let mut signatures = Vec::new();
+    while let Some((bookmark, depth)) = pending.pop() {
+        if bookmark.is_null() {
+            continue;
+        }
+        check(
+            depth < 64 && seen.len() < 4096 && seen.insert(bookmark as usize),
+            "PDF bookmarks exceed the outline budget or contain a cycle",
+        )?;
+        let len = unsafe { (api.FPDFBookmark_GetTitle)(bookmark, null_mut(), 0) };
+        check((2..=4096).contains(&len) && len % 2 == 0, "Invalid PDF bookmark title length")?;
+        let mut title = vec![0u16; (len / 2) as usize];
+        let read = unsafe { (api.FPDFBookmark_GetTitle)(bookmark, title.as_mut_ptr().cast(), len) };
+        check(read == len && title.pop() == Some(0), "Invalid PDF bookmark title")?;
+        let action = unsafe { (api.FPDFBookmark_GetAction)(bookmark) };
+        check(
+            action.is_null() || unsafe { (api.FPDFAction_GetType)(action) } == 1,
+            "This PDF bookmark action needs a separate editing adapter",
+        )?;
+        let dest = unsafe { (api.FPDFBookmark_GetDest)(document, bookmark) };
+        let destination = if dest.is_null() && action.is_null() {
+            Value::Null
+        } else {
+            check(!dest.is_null(), "Missing local bookmark destination")?;
+            local_destination(api, document, dest)?
+        };
+        let child_count = unsafe { (api.FPDFBookmark_GetCount)(bookmark) };
+        signatures.push(json!([depth, child_count, title, destination]));
+        pending.push((unsafe { (api.FPDFBookmark_GetNextSibling)(document, bookmark) }, depth));
+        pending.push((unsafe { (api.FPDFBookmark_GetFirstChild)(document, bookmark) }, depth + 1));
+    }
+    let payload = serde_json::to_vec(&signatures).map_err(|error| error.to_string())?;
+    Ok(digest(&payload))
+}
+
 
 pub(super) fn signatures(
     api: &Pdfium,
