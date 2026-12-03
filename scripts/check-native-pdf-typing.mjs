@@ -3,15 +3,20 @@
 import assert from 'node:assert/strict';
 import {spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {cp,mkdir,mkdtemp,readFile,readdir,writeFile} from 'node:fs/promises';
+import {cp,lstat,mkdir,mkdtemp,readFile,readdir,writeFile} from 'node:fs/promises';
 import {createServer} from 'node:net';
-import {basename,dirname,join,resolve} from 'node:path';
+import {basename,dirname,extname,join,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {setTimeout as sleep} from 'node:timers/promises';
 
 if(process.platform!=='win32'||!process.argv[2])throw Error('Supply the Windows portable executable path.');
 const repo=fileURLToPath(new URL('../',import.meta.url));
 const executable=resolve(process.argv[2]);
+const fullReportOption=process.argv.indexOf('--full-report');
+const reportArgument=fullReportOption<0?null:process.argv[fullReportOption+1];
+if(fullReportOption>=0&&(!reportArgument||basename(reportArgument)!=='main.tex'))
+  throw Error('Supply the path to the private main.tex after --full-report.');
+const privateReport=reportArgument?resolve(reportArgument):null;
 const artifacts=join(repo,'artifacts','native-pdf-typing');
 await mkdir(artifacts,{recursive:true});
 const work=await mkdtemp(join(artifacts,'run-'));
@@ -133,16 +138,42 @@ async function openProject(file,name){
   await until('document.querySelector(".line-hit")!==null && !'+control('compile')+'.disabled','initial PDF');
 }
 
-async function fullReport(){
-  const name='Full technical report',directory=join(work,name),main=join(directory,'main.tex');
-  await cp(join(repo,'research','report'),directory,{recursive:true,filter:path=>!path.endsWith('.ps1')});
+const typingPreamble=String.raw`\documentclass[11pt]{article}
+\pagestyle{empty}
+\setlength{\textwidth}{285pt}
+\begin{document}
+`;
+const trialParagraph='The reference paragraph begins here. The equipment room contains labelled shelves for paper, notebooks, spare cables, and other supplies. Each morning someone compares the inventory with the sign out sheet and records missing items in a separate book. The next person checks the entries before moving any equipment to a different room.';
+
+async function longProject(report){
+  const name=report?'Private report copy':'Long included project';
+  const directory=join(work,name),main=join(directory,'main.tex');
+  if(report){
+    const permitted=new Set(['.tex','.bib','.sty','.cls','.png','.jpg','.jpeg','.pdf','.eps','.svg']);
+    await cp(dirname(report),directory,{recursive:true,filter:async source=>{
+      const entry=await lstat(source);
+      return entry.isDirectory()||entry.isFile()&&permitted.has(extname(source).toLowerCase());
+    }});
+  }else{
+    await mkdir(join(directory,'sections'),{recursive:true});
+    const filler=Array.from({length:18},(_,index)=>String.raw`\clearpage`+'\nInventory divider '+(index+3)+'.\n').join('');
+    const sources={
+      'main.tex':typingPreamble+'Inventory notes.\n'+String.raw`\clearpage
+\input{sections/01-scope}`+'\n'+
+        filler+String.raw`\clearpage
+\input{sections/02-later}
+\end{document}`+'\n',
+      'sections/01-scope.tex':trialParagraph+'\n',
+      'sections/02-later.tex':'The final inspection records the replacement parts ordered for the largest warehouse and confirms when the next shipment arrives.\n'
+    };
+    await Promise.all(Object.entries(sources).map(([file,source])=>writeFile(join(directory,file),source)));
+  }
   const paths=(await readdir(directory,{recursive:true,withFileTypes:true}))
     .filter(entry=>entry.isFile()).map(entry=>join(entry.parentPath,entry.name));
-  const snapshots=new Map();
-  for(const path of paths)snapshots.set(path,await readFile(path,'utf8'));
+  const snapshots=new Map(await Promise.all(paths.map(async path=>[path,await readFile(path)])));
   await openProject(main,name);
   const count=await evaluate("document.querySelectorAll('#pages > [data-page]').length");
-  assert.ok(count>20,'The real report must exceed the previous edit limit');
+  assert.ok(count>20,'The included project must exceed the earlier edit limit');
   assert.equal(await evaluate(`!!document.querySelector('[data-page="${count}"] .line-hit')`),false,
     'The last page is still painted on demand');
   const observations=[];
@@ -153,7 +184,7 @@ async function fullReport(){
       ({page:${page},file:hit.dataset.inlineSource,line:hit.ariaLabel.slice(13)}))`);
   }
   const early=(await visibleTargets(2)).find(item=>item.file==='sections/01-scope.tex'&&item.line.length>=50);
-  assert.ok(early,'The early report page has mapped prose in its first included section');
+  assert.ok(early,'An early page has mapped prose from its first included file');
   let late;
   for(let page=21;page<=count&&!late;page++)
     late=(await visibleTargets(page)).find(item=>item.file.startsWith('sections/')&&item.line.length>=50);
@@ -179,8 +210,8 @@ async function fullReport(){
     const verifyMs=Math.round(performance.now()-started);
     const file=join(directory,partial),saved=await save(file);
     assert.equal(saved.split(badge).length,2,'One insertion was saved');
-    assert.equal(saved.replace(badge,''),snapshots.get(file),'Save preserves all other source text');
-    for(const [path,original] of snapshots)if(path!==file)assert.equal(await readFile(path,'utf8'),original,path+' stays untouched');
+    assert.deepEqual(Buffer.from(saved.replace(badge,'')),snapshots.get(file),'Save preserves all other source text');
+    for(const [path,original] of snapshots)if(path!==file)assert.deepEqual(await readFile(path),original,path+' stays untouched');
     const editedPage=await evaluate(`[...document.querySelectorAll('.line-hit')]
       .find(hit=>hit.ariaLabel.includes(${JSON.stringify(badge)})&&hit.dataset.inlineSource===${JSON.stringify(partial)})
       .closest('[data-page]').dataset.page`);
@@ -202,14 +233,14 @@ async function fullReport(){
     await evaluate(`document.querySelector('[data-page="${page}"]').scrollIntoView({block:'start'})`);
     await waitFor(()=>evaluate(`[...document.querySelectorAll('[data-page="${page}"] .line-hit')]
       .some(hit=>hit.ariaLabel===${JSON.stringify('Select text: '+line)})`),'Undo refreshes page '+page,120000);
-    assert.equal(await save(file),snapshots.get(file));
+    assert.deepEqual(Buffer.from(await save(file)),snapshots.get(file));
     observations.push({page,file:partial,line,caretKeepsPixels:true,saveAndUndo:true,cleanCompile:true,verifyMs});
     console.log('Verified editing, Save and Undo in '+partial+' from page '+page);
   }
   await openProject(main,name);
-  for(const [path,original] of snapshots)assert.equal(await readFile(path,'utf8'),original);
-  await writeFile(join(work,'long-report-result.json'),JSON.stringify({executable,pages:count,observations},null,2));
-  console.log('Passed Windows editing checks on the complete report. Results in '+work);
+  for(const [path,original] of snapshots)assert.deepEqual(await readFile(path),original);
+  await writeFile(join(work,'long-project-result.json'),JSON.stringify({executable,pages:count,observations},null,2));
+  console.log('Passed Windows editing checks on the long included project. Results in '+work);
 }
 
 async function verifyPageReflow(){
@@ -303,8 +334,8 @@ try{
   await until('document.querySelector(".line-hit")!==null','example PDF');
   if(process.argv.includes('--line-boundaries')){
     await checkLineBoundaries();
-  }else if(process.argv.includes('--full-report')){
-    await fullReport();
+  }else if(process.argv.includes('--long-project')||privateReport){
+    await longProject(privateReport);
     await verifyPageReflow();
   }else{
   await checkLineBoundaries();
@@ -365,21 +396,14 @@ try{
   assert.ok(source.includes('\\textbf{Dr. Example Research\\mbox{\\ \\ \\ \\ }A}'));
   await until("Array.from(document.querySelectorAll('.line-hit'),e=>e.ariaLabel.slice(13)).join(' ').replace(/\\s+/gu,' ').includes('Dr. Example Research A')",'typeset tab and following letter');
 
-  const report=await readFile(join(repo,'research','report','main.tex'),'utf8');
-  const section=await readFile(join(repo,'research','report','sections','01-scope.tex'),'utf8');
-  const documentStart='\\begin{document}';
-  const preamble=report.slice(0,report.indexOf(documentStart)+documentStart.length);
-  const first=section.slice(0,section.indexOf('\\begin{quote}'));
-  const second=section.slice(section.indexOf('Three boundaries must be distinguished.'),
-    section.indexOf('\\subsection{Purpose of this report}'));
-  const excerpt=preamble+'\n'+first+'\n\\clearpage\n'+second+'\n\\end{document}\n';
-  const reportFile=await setup(excerpt,'Technical report excerpt');
+  const excerpt=typingPreamble+String.raw`Inventory notes.\clearpage`+'\n'+trialParagraph+'\n'+String.raw`\end{document}`+'\n';
+  const reportFile=await setup(excerpt,'Wrapped prose');
   const wrapping=await evaluate(`(()=>{
     const rows=[...document.querySelectorAll('[data-page="2"] .line-hit')].map(node=>node.ariaLabel.slice(13));
-    const start=rows.findIndex(text=>text.startsWith('Three boundaries must be distinguished.'));
+    const start=rows.findIndex(text=>text.startsWith('The reference paragraph begins here.'));
     return start<0?[]:rows.slice(start,start+3);
   })()`);
-  assert.equal(wrapping.length,3,'A wrapped report paragraph is visible on page two');
+  assert.equal(wrapping.length,3,'A wrapped prose paragraph is visible on page two');
   await checkDraftLine(wrapping[1],[wrapping[0],wrapping[2]]);
   assert.equal(await readFile(reportFile,'utf8'),excerpt);
 
@@ -388,7 +412,7 @@ try{
   const result={executable,fixtures:[basename(dirname(file)),basename(dirname(literal)),basename(dirname(reportFile))],
     tests:['type into macro use','switch passages during verification','join hard line','join paragraphs','Undo and Save',
       'unchanged Windows raster on signature click','unchanged neighboring lines while typing',
-      'literal bold name and Tab','unchanged wrapped report lines on page two'],
+      'literal bold name and Tab','unchanged wrapped prose on page two'],
     pointerDownToFocusMs:timings};
   await writeFile(join(work,'result.json'),JSON.stringify(result,null,2));
   console.log('Passed Windows typing checks. Results in '+work);

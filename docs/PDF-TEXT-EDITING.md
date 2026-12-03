@@ -33,10 +33,12 @@ Run the packaged Windows pointer, typing, join, Undo and Save regression with No
 
 ```powershell
 node scripts/check-native-pdf-typing.mjs "C:\path\to\Texloom.exe"
-node scripts/check-native-pdf-typing.mjs "C:\path\to\Texloom.exe" --full-report
+node scripts/check-native-pdf-typing.mjs "C:\path\to\Texloom.exe" --long-project
 ```
 
-The editor updates the affected draft on screen and batches edits before verification. A verification build still typesets the complete project. Page breaks, labels, generated lists, counters, and package code can affect later output after a local edit. A fragment compile would need evidence that the downstream output stays valid. Texloom’s existing repeated-build work reuses compiler identification and narrows dependency-check costs while preserving full build verification. [Technical report source](../research/report/sections/compile-cost.tex)
+The long-project test uses a generated LaTeX project with included files. To replay the same checks on a local copy of the Texloom report, pass `--full-report` followed by its private `main.tex` path.
+
+The editor updates the affected draft on screen and batches edits before verification. A verification build still typesets the complete project. Page breaks, labels, generated lists, counters, and package code can affect later output after a local edit. A fragment compile would need evidence that the downstream output stays valid. Texloom’s existing repeated-build work reuses compiler identification and narrows dependency-check costs while preserving full build verification.
 
 A future incremental experiment should compare full and incremental PDFs and SyncTeX mappings on the same inputs. Include paragraph reflow, page breaks, tables, floats, cross-references, and bibliography changes. Measure click-to-caret, keystroke-to-visible-text, and time to verified publication separately. An unchanged command and dependency inventory can identify some safe reuse opportunities. It cannot establish that two different TeX documents produce equivalent later pages.
 

@@ -30,7 +30,7 @@ The desktop can reuse version identification from the preceding successful
 build with the same canonical project, compiler path, executable bytes and
 probe environment. Every TeX pass still runs in a new snapshot and checks
 the runtime and loaded format. A failed repeat build makes the next build
-probe the compiler again. See the [compile cost diagnostic](../research/COMPILE-PERFORMANCE-2026-11-15.md).
+probe the compiler again.
 
 Logs retain bounded head/tail data while pipes continue draining. Truncated or interrupted logs prevent verification eligibility. Diagnostics include code, severity, message and a project source location when available. Unresolved references/citations and missing glyphs prevent visual edits and clean export; ordinary box warnings are shown. A converged PDF with unresolved diagnostics remains readable.
 
