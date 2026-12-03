@@ -85,6 +85,43 @@ test('opening a recent project uses the same automatic compile route',async()=>{
  await t.controls.show();await t.elements.get('project-recents').children[0].onclick();assert.equal(t.state.project.id,'recent');assert.equal(t.calls.filter(c=>c==='compile').length,1);
 });
 
+test('reopening a moved recent can be canceled without changing or compiling the project',async()=>{
+ const t=setup();
+ let pickers=0;
+ t.controls.invoke=async name=>{
+   assert.equal(name,'open_recent');
+   throw Error('The main file for this recent project was moved or deleted.');
+ };
+ t.controls.open=async options=>{assert.equal(options.directory,false);pickers++;return null};
+ await t.controls.openRecent({path:'C:/moved'});
+ assert.equal(pickers,1);
+ assert.equal(t.state.project.id,'p');
+ assert.equal(t.calls.includes('compile'),false);
+ assert.equal(t.locked(),false);
+ assert.match(t.notices[0],/new location/);
+
+ t.controls.invoke=async()=>{throw Error('Permission denied')};
+ await assert.rejects(t.controls.openRecent({path:'C:/locked'}),/Permission denied/);
+ assert.equal(pickers,1);
+});
+
+test('choosing a moved recent main adopts and compiles only the picked project',async()=>{
+ const t=setup(),moved='C:/relocated/paper.tex';
+ t.controls.invoke=async(name,args)=>{
+   t.calls.push({name,args});
+   if(name==='open_recent')throw 'The main file for this recent project was moved or deleted.';
+   assert.equal(name,'open_project');
+   assert.equal(args.path,moved);
+   return {id:'moved',main:'paper.tex',recoveries:[],recovery_error:null};
+ };
+ t.controls.open=async options=>{assert.equal(t.locked(),false);assert.equal(options.directory,false);return moved};
+ await t.controls.openRecent({path:'C:/old'});
+ assert.equal(t.state.project.id,'moved');
+ assert.equal(t.state.project.main,'paper.tex');
+ assert.equal(t.calls.filter(call=>call==='compile').length,1);
+ assert.equal(t.locked(),false);
+});
+
 test('compilation failure retains the adopted project and leaves switching unlocked',async()=>{
  const t=setup();t.controls.compile=async()=>{throw Error('Compiler failed')};t.elements.get('project-path').value='C:/fixture';
  await assert.rejects(t.controls.openPath(),/Compiler failed/);assert.equal(t.state.project.id,'new');assert.equal(t.locked(),false);
