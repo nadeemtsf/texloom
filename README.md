@@ -4,9 +4,11 @@ Texloom is a Windows LaTeX editor with a live PDF canvas. Compile a project loca
 
 **v0.3 · Active development**
 
-## Quick setup on Windows
+## Developer setup on Windows
 
-1. Clone or download this repository. Install the prerequisites under [Build and test on Windows](#build-and-test-on-windows).
+These steps are for developers with permission to build and run Texloom. See [LICENSE](LICENSE).
+
+1. Install the prerequisites under [Build and test on Windows](#build-and-test-on-windows).
 2. Install MiKTeX or TeX Live and make sure the `geometry` package is available.
 3. Run `Build-Portable.cmd` from the repository folder. Extract the ZIP it creates and launch `Texloom.exe` from the extracted folder.
 4. Click **Compile** to try the bundled example.
@@ -41,7 +43,7 @@ A visual edit starts as a proposed source patch. Texloom builds it in a private 
 - Double-click a word, drag across text, or use **Shift+arrow** to select it. **Ctrl+B** toggles bold and **Ctrl+I** toggles italic in supported text and headings. A heading edit preserves its number and PDF bookmarks. **Ctrl+U** underlines a selection that fits on one rendered line of ordinary prose or supported bullet and numbered item text. Select the whole formatted run and press the same shortcut to remove the style. Use **Shift+Enter** to break a line within a supported bullet or numbered item.
 - Current language coverage focuses on English, Arabic and Hebrew.
 - The [validation record](VALIDATION.md), [implementation status](docs/IMPLEMENTATION-STATUS.md) and [remaining work](docs/REMAINING-WORK.md) describe the tested workflows and open checks.
-- The [research workspace](research/README.md) contains the technical report draft, development experiments and evaluation plan. See the [roadmap](https://github.com/nadeemtsf/texloom/issues/44) for planned app work.
+- See the [roadmap](https://github.com/nadeemtsf/texloom/issues/44) for planned app work.
 
 ## Build and test on Windows
 
@@ -69,7 +71,6 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\Build-Desktop.ps1 -CoreOnl
 | `src-tauri/` | Windows app, Rust desktop service and native commands |
 | `web/` | Monaco editor, PDF canvas and interface |
 | `tests/` | Frontend regressions and fixtures |
-| `research/` | Technical report, experimental methods and evidence |
 
 ## License
 

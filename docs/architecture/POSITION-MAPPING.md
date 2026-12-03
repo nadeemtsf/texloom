@@ -35,7 +35,7 @@ Three new pre-fix regressions reproduced wrong retained offsets after a prefix i
 
 The domain tests include a separate tagged-character splice oracle: original-character tags distinguish equal bytes from replacement text, and expected preserved ranges are derived without coordinate-delta formulas. Tests enumerate forward/reversed ranges over mixed Unicode and structural characters, plus explicit affinity, inverse-deletion, typed-conversion, history and checkpoint cases. These are development regressions, not independent final-document trials.
 
-The dated engineering receipt records completed checks and exact hashes. Actual Windows selection/caret/input behavior remains owner-pending. The initial coordinate fix was included in the later r9 binary; its [navigation receipt](../evidence/pdf-navigation-2026-11-10.json) records the distinct source/artifact and pending owner checks. No engine/PDF, latency, usability or final-evaluation result follows from source-coordinate tests.
+The dated engineering receipt records completed checks and exact hashes. Actual Windows selection/caret/input behavior remains owner-pending. The initial coordinate fix was included in the later r9 binary; its navigation receipt records the distinct source/artifact and pending owner checks. No engine/PDF, latency, usability or final-evaluation result follows from source-coordinate tests.
 
 ## Later 10 November: snapshot-bound source anchors
 

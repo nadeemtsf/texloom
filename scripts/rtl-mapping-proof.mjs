@@ -1,4 +1,4 @@
-// Execute research/RTL-MAPPING-PILOT.md on a fresh synthetic native workspace.
+// Run the RTL source-mapping proof in a fresh synthetic native workspace.
 import {spawn} from 'node:child_process';
 import {createWriteStream} from 'node:fs';
 import {access,mkdir,writeFile} from 'node:fs/promises';

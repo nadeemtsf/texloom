@@ -22,7 +22,7 @@ Status: planning decisions and proposals, 7 November 2026. "Retain" means the cu
 | D16 | Open for release | Compile trust model and any untrusted-project isolation claim | Existing process supervision is not OS sandboxing. Review actual boundaries before advertising safety; #35/QUALITY-02 |
 | D17 | Retain | English/Arabic/Hebrew current scope, language/composition extension points | Pin actual algorithms/runtime behavior; no added Windows languages or CJK acceptance now |
 | D18 | Scope boundary | No CRDT/collaboration, DOCX fidelity, track changes, arbitrary TeX/TikZ/math editing or universal Word parity implied | Separate owner requirements and feasibility work before adding these to a release promise |
-| D19 | Owner decision | Repository remains private now and in the future; no public distribution or Store release planned | Retain internal packaging/Windows acceptance and dependency notices; remove project license/contribution files and own MIT declarations |
+| D19 | Superseded | The source is public for inspection under the repository license | Keep distribution and release decisions separate from source visibility |
 
 8 November contract adoption: the owner's implementation request activates the staged foundation work. [Foundation contract v1](FOUNDATION-CONTRACT.md) makes D06/D08 concrete: no new saved Texloom macros/support package for source-native operations, ordinary LaTeX constructs permitted under the declared contract, and explicit reorder versus spacing intentions. No new command is enabled by this policy alone. D07 source-native proof strategy and D09 input host still require their planned investigations.
 

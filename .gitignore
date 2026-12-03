@@ -16,3 +16,23 @@
 *.pfx
 *.p12
 *.key
+
+# Local development records and unpublished research
+/research/
+/docs/evidence/
+/docs/FINAL-NATIVE-ACCEPTANCE.md
+/docs/MANUAL-ACCEPTANCE-2026-11-06.md
+/docs/MANUAL-DIRECT-DRAG-2026-11-22.md
+/docs/MANUAL-DIRECT-SOURCE-2026-11-22.md
+/docs/MANUAL-FOLLOWUP-R7-2026-11-06.md
+/docs/MANUAL-FOLLOWUP-R8-2026-11-07.md
+/docs/MANUAL-PARAGRAPH-REORDER-2026-11-22.md
+/docs/MANUAL-PRELIMINARY-PREVIEW-2026-11-16.md
+/docs/OWNER-FOLLOWUP-2026-11-06.md
+/docs/PROOF-CHECKPOINT.md
+/docs/REPOSITORY-STATUS.md
+/docs/RESUMED-VALIDATION-2026-11-05.md
+/docs/WORK-CHECKPOINT.md
+/docs/architecture/VALIDATION.md
+/docs/architecture/foundation-continuation-validation-2026-11-10.json
+/docs/architecture/source-intent-portability-2026-11-10.json
