@@ -1,5 +1,6 @@
+import {bidiCaretAtOffset,bidiCaretAtX,bidiSelectionSegments} from './bidi-geometry.js';
 import {paintInlineDraft} from './inline-draft.js';
-import {caretOffset,graphemeBoundaries,wordRangeAt} from './inline-text.js';
+import {caretInterval,caretOffset,graphemeBoundaries,isRTLLine,wordRangeAt} from './inline-text.js';
 
 // Refresh already reads the browser's text. Check that this simple DOM
 // structure accounts for all of that text before caching any offsets.
@@ -22,6 +23,28 @@ function simpleTextOffsets(element,value) {
     }
   }
   return offset===value.length?offsets:null;
+}
+
+export function inlineSelectionMark(document,row,from,to,scale,caret=false,affinity=null) {
+  if(row.clusters){
+    const fragment=document.createDocumentFragment();
+    const position=caret&&bidiCaretAtOffset(row.clusters,from,affinity);
+    const spans=caret?(position?[{left:position.x,right:position.x}]:[]):bidiSelectionSegments(row.clusters,from,to);
+    for(const {left,right} of spans)fragment.append(selectionMarker(document,row,left,right,scale,caret));
+    return fragment;
+  }
+  const x=offset=>{
+    const column=row.offsets.findIndex(boundary=>boundary>=offset);
+    return column<0?row.stops.at(-1):row.stops[column];
+  };
+  return selectionMarker(document,row,x(from),x(to),scale,caret);
+}
+function selectionMarker(document,row,fromX,toX,scale,caret){
+  const marker=document.createElement('span'),left=Math.min(fromX,toX);
+  marker.className=caret?'pdf-typing-caret':'pdf-typing-range';
+  Object.assign(marker.style,{left:left*scale+'px',top:row.line.y*scale+'px',
+    height:row.line.height*scale+'px',width:caret?'1px':Math.max(1,Math.abs(toX-fromX)*scale)+'px'});
+    return marker;
 }
 
 // The browser owns the caret, IME, selection and keyboard editing. Keep each
@@ -80,8 +103,9 @@ export class InlineSurface {
     }
     return [node,node.childNodes.length];
   }
-  select(offset,row,anchor=offset,verticalX=null) {
+  select(offset,row,anchor=offset,verticalX=null,affinity=null) {
     this.verticalX=verticalX;
+    this.affinity=affinity;
     const node=this.element,selection=node.ownerDocument.getSelection();
     this.preferredRow=row;
     node.focus({preventScroll:true});
@@ -91,6 +115,9 @@ export class InlineSurface {
   initialize(entry,scale) {
     const node=this.element,fragment=document.createDocumentFragment(),rows=entry.rows;
     const left=Math.min(...rows.map(r=>r.line.x));
+    const rtl=rows.every(row=>isRTLLine(row.line));
+    const right=rtl?Math.max(...rows.map(r=>r.line.x+r.line.width)):0;
+    node.dir=rtl?'rtl':'ltr';
     const newBlock=()=>{const block=document.createElement('div');fragment.append(block);return block};
     let block=newBlock(),cursor=0;
     const literal=end=>{
@@ -101,10 +128,11 @@ export class InlineSurface {
       }
       cursor=end;
     };
-    for(const [i,row] of rows.entries()){
+    for(const [i,row] of (entry.multiPage||entry.readOnly?[]:rows).entries()){
       literal(row.start);
       if(!block.hasChildNodes()){
-        block.style.textIndent=(row.line.x-left)*scale+'px';
+        const indent=rtl?right-row.line.x-row.line.width:row.line.x-left;
+        block.style.textIndent=indent*scale+'px';
         if(i){
           const previous=rows[i-1].line;
           block.style.paddingTop=Math.max(0,(row.line.y-previous.y-previous.height*1.2)*scale)+'px';
@@ -129,7 +157,7 @@ export class InlineSurface {
   dispose() {
     this.element.removeEventListener('input',this.invalidateTextOffsets,true);
     this.element.removeEventListener('compositionstart',this.invalidateTextOffsets,true);
-    if(this.draftHit)this.draftHit.style.minWidth='';
+    this.clearDraftHit();
     this.draft.remove();
     this.markers.remove();
     this.element.classList.remove('pdf-typing-draft');
@@ -147,15 +175,23 @@ export class InlineSurface {
     this.element.classList.toggle('pdf-typing-draft',changed&&!this.draftRows);
     this.drawSelection();
   }
+  clearDraftHit() {
+    if(this.draftHit){
+      this.draftHit.style.minWidth='';
+      this.draftHit.style.marginLeft='';
+      this.draftHit=null;
+    }
+  }
   updateDraftHit() {
-    if(this.draftHit)this.draftHit.style.minWidth='';
-    this.draftHit=null;
+    this.clearDraftHit();
     for(const row of this.draftRows||[]){
       const line=row.line.originalLine||row.line;
-      const right=row.stops.at(-1);
+      const [begin,end]=[row.stops[0],row.stops.at(-1)];
+      const left=Math.min(line.x,begin,end),right=Math.max(line.x+line.width,begin,end);
       const hit=this.page.inlineLineHits?.get(line);
-      if(hit&&right>line.x+line.width){
-        hit.style.minWidth=(right-line.x)*this.scale+'px';
+      if(hit&&(left<line.x||right>line.x+line.width)){
+        hit.style.marginLeft=(left-line.x)*this.scale+'px';
+        hit.style.minWidth=(right-left)*this.scale+'px';
         this.draftHit=hit;
         break;
       }
@@ -171,25 +207,22 @@ export class InlineSurface {
   }
   offsetAt(row,x) {
     const mapped=this.mappedRow(row);
+    if(mapped.clusters)return bidiCaretAtX(mapped.clusters,x)?.offset??null;
     if(mapped.line.prefixLength&&x<mapped.stops[0])return null;
     const column=caretOffset(mapped.stops,x,this.caretColumnFilter(mapped));
     return column===null?null:mapped.offsets[column];
   }
   wordAt(row,x) {
     const mapped=this.mappedRow(row),{stops,offsets}=mapped;
+    if(mapped.clusters){
+      const cluster=mapped.clusters.find(({left,right})=>left<=x&&x<right);
+      return cluster?wordRangeAt(this.value,cluster.start,this.caretBoundaries):null;
+    }
     if(mapped.line.prefixLength&&x<stops[0])return null;
     const allowed=this.caretColumnFilter(mapped);
-    // Use the hit glyph interval. A nearest caret may already be beyond the
-    // word, and synthetic PDF spaces and hyphens have no authored interval.
-    let right=stops.findIndex(stop=>stop>x);
-    if(right<1)return null;
-    let left=right-1;
-    if(allowed){
-      while(left>=0&&!allowed(left))left--;
-      while(right<stops.length&&!allowed(right))right++;
-    }
-    if(left<0||right===stops.length||offsets[left]===offsets[right])return null;
-    return wordRangeAt(this.value,offsets[left],this.caretBoundaries);
+    // Synthetic PDF spaces and hyphens have no authored interval.
+    const offset=caretInterval(stops,offsets,x,allowed);
+    return offset===null?null:wordRangeAt(this.value,offset,this.caretBoundaries);
   }
   clearSelection() { this.markers.replaceChildren(); }
   rowAt(offset,rows=this.draftRows||this.entry.rows) {
@@ -205,12 +238,19 @@ export class InlineSurface {
     const rows=this.draftRows||this.entry.rows,row=this.rowAt(selection.head,rows);
     if(edge){
       const home=key==='Home';
+      if(row.clusters){
+        const point=bidiCaretAtX(row.clusters,home?row.clusters[0].left:row.clusters.at(-1).right);
+        this.select(point.offset,row,extend?selection.anchor:point.offset,null,point.affinity);
+        this.drawSelection();
+        return true;
+      }
       let offset=home?row.start:row.end;
       if(this.caretBoundaries&&!this.caretBoundaries.has(offset))
         offset=this.offsetAt(row,home?row.stops[0]:row.stops.at(-1));
       if(offset===null)return false;
       this.select(offset,row,extend?selection.anchor:offset);
     }else{
+      if(row.clusters)return false;
       const target=rows[rows.indexOf(row)+(key==='ArrowUp'?-1:1)];
       const col=row.offsets.findIndex(offset=>offset>=selection.head);
       const x=this.verticalX??(col<0?row.stops.at(-1):row.stops[col]);
@@ -232,24 +272,18 @@ export class InlineSurface {
     const selection=this.selection;
     if(!selection){this.clearSelection();return}
     const rows=this.draftRows||this.entry.rows;
+    const onPage=row=>!this.entry.multiPage||row.line.page===this.page.number;
     const {anchor,head}=selection, start=Math.min(anchor,head), end=Math.max(anchor,head);
     const fragment=node.ownerDocument.createDocumentFragment();
     const draw=(row,from,to,caret=false)=>{
-      const x=offset=>{
-        const column=row.offsets.findIndex(boundary=>boundary>=offset);
-        return column<0?row.stops.at(-1):row.stops[column];
-      };
-      const marker=node.ownerDocument.createElement('span'), left=x(from);
-      marker.className=caret?'pdf-typing-caret':'pdf-typing-range';
-      Object.assign(marker.style,{left:left*this.scale+'px',top:row.line.y*this.scale+'px',
-        height:row.line.height*this.scale+'px',width:caret?'1px':Math.max(1,(x(to)-left)*this.scale)+'px'});
-      fragment.append(marker);
+      fragment.append(inlineSelectionMark(node.ownerDocument,row,from,to,this.scale,caret,this.affinity));
     };
     if(start===end){
       const row=this.rowAt(head,rows);
-      if(row)draw(row,head,head,true);
+      if(row&&onPage(row))draw(row,head,head,true);
     }else{
       for(const row of rows){
+        if(!onPage(row))continue;
         const from=Math.max(row.start,start),to=Math.min(row.end,end);
         if(to>from)draw(row,from,to);
       }
@@ -287,17 +321,20 @@ export class InlineSurface {
     if(!selection)return null;
     const row=this.rowAt(selection.head);
     if(reset){
-      this.select(selection.head,row,selection.anchor,this.verticalX);
+      this.select(selection.head,row,selection.anchor,this.verticalX,this.affinity);
       this.drawSelection();
     }
     return row;
   }
   position(page,entry,scale,scroller) {
-    const node=this.element,rows=entry.rows,lines=rows.map(r=>r.line);
+    const node=this.element;
+    const rows=entry.rowsByPage?.get(page.number)??entry.rows;
+    const lines=rows.map(row=>row.line);
     const first=lines[0],last=lines.at(-1),rect=page.shell.getBoundingClientRect(),viewport=scroller.getBoundingClientRect();
     const left=Math.min(...lines.map(l=>l.x)),natural=first.height*1.2;
     const soft=rows.filter(r=>entry.text[r.end]===' ').map(r=>r.line.x+r.line.width);
-    const right=soft.length?Math.max(...soft,...lines.map(l=>l.x+l.width)):Math.max(rect.width/scale-left,...lines.map(l=>l.x+l.width));
+    const lineRight=Math.max(...lines.map(l=>l.x+l.width));
+    const right=node.dir==='rtl'||soft.length?lineRight:Math.max(rect.width/scale-left,lineRight);
     const next=page.lines.find(l=>l.y>last.y+1);
     const maxHeight=(next?next.y:rect.height/scale)-first.y;
     const prefix=first.prefixLength?(first.x-left)*scale:0;

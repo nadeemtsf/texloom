@@ -80,7 +80,7 @@ const commands = new Set<keyof WorkspaceRequests>([
   'startup_project_path', 'open_project', 'open_recent', 'recent_projects', 'create_project', 'import_project_archive', 'export_project_archive', 'import_image',
   'review_encoding', 'preview_encoding', 'convert_encoding', 'copy_document', 'project_recoveries', 'recover_document',
   'discard_document_recovery', 'typing_drafts', 'open_typing_draft', 'discard_typing_draft', 'close_document', 'mark_clean_exit',
-  'document_snapshot', 'document_prepare', 'describe_adapters', 'plan_adapter', 'plan_text_object', 'describe_text_edit', 'preview_text_edit', 'inline_flows',
+  'document_snapshot', 'document_prepare', 'describe_adapters', 'plan_adapter', 'plan_text_object', 'describe_text_edit', 'preview_text_edit', 'inline_flows', 'inline_glyphs',
 ]);
 export function acceptWorkspaceReply<C extends keyof WorkspaceRequests>(name: C, args: WorkspaceRequests[C], value: unknown): WorkspaceReplies[C] {
   const a = args as unknown as Record<string, unknown>;
@@ -109,6 +109,19 @@ export function acceptWorkspaceReply<C extends keyof WorkspaceRequests>(name: C,
       require(nonempty(f.file) && !files.has(f.file) && nullable(f.detected) && integer(f.bytes) && hash(f.sha256)); files.add(f.file);
     }
   } else if (name === 'describe_adapters') controls(value, a.source);
+  else if (name === 'inline_glyphs') {
+    const request=a;
+    record(value, ['build_id', 'page', 'glyphs']);
+    require(nonempty(request.buildId) && integer(request.page, 1) && request.page <= 5000 &&
+      request.buildId === value.build_id && request.page === value.page &&
+      Array.isArray(value.glyphs) && value.glyphs.length <= 8192);
+    for (const glyph of value.glyphs) {
+      record(glyph, ['text', 'x', 'y', 'width', 'height']);
+      require(nonempty(glyph.text) && Array.from(glyph.text).length === 1 &&
+        [glyph.x, glyph.y, glyph.width, glyph.height].every(n => typeof n === 'number' && Number.isFinite(n)) &&
+        typeof glyph.width === 'number' && glyph.width >= 0 && typeof glyph.height === 'number' && glyph.height >= 0);
+    }
+  }
   else if (name === 'inline_flows') {
     buffers(a.sources);require(nonempty(a.main)&&Object.hasOwn(a.sources,a.main)&&Array.isArray(value));
     const ends = new Map<string, number>();

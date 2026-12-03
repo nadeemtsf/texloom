@@ -139,6 +139,7 @@ fn parse(
     definitions: &[(String, String)],
     pieces: &mut Vec<Piece>,
     punctuation_ligatures: bool,
+    polyglossia: bool,
     depth: usize,
 ) -> Option<()> {
     if depth > 16 {
@@ -166,7 +167,8 @@ fn parse(
                     "\n"
                 }
                 "\\textbf" | "\\textit" | "\\textsl" | "\\textsc" | "\\textsf" | "\\textrm"
-                | "\\texttt" | "\\emph" | "\\underline" => {
+                | "\\texttt" | "\\emph" | "\\underline" | "\\textarabic" | "\\texthebrew"
+                    if polyglossia || !matches!(name, "\\textarabic" | "\\texthebrew") => {
                     let (inner, after_arg) = argument(source, after).ok()?;
                     if after_arg > range.end || source[after..inner.start].contains('%') {
                         return None;
@@ -177,7 +179,7 @@ fn parse(
                         "\\textsf" | "\\textrm" => true,
                         _ => punctuation_ligatures,
                     };
-                    parse(source, inner, definitions, pieces, ligatures, depth + 1)?;
+                    parse(source, inner, definitions, pieces, ligatures, polyglossia, depth + 1)?;
                     for piece in &mut pieces[first_piece..] {
                         piece.style.get_or_insert(cursor);
                     }
@@ -314,7 +316,7 @@ fn heading_flow(
         tail = skip_space(source, argument(source, at).ok()?.1);
     }
     let mut pieces = Vec::new();
-    parse(source, range.clone(), defs, &mut pieces, true, 0)?;
+    parse(source, range.clone(), defs, &mut pieces, true, false, 0)?;
     let text: String = pieces.iter().map(|part| part.text.as_str()).collect();
     if text.trim().is_empty() || text.contains(['\n', '\t']) {
         return None;
@@ -510,6 +512,7 @@ fn append_scope(
     range: Range<usize>,
     defs: &[(String, String)],
     hard_lines: bool,
+    polyglossia: bool,
     flows: &mut Vec<InlineFlow>,
 ) {
     let mut run: Option<InlineFlow> = None;
@@ -557,7 +560,7 @@ fn append_scope(
             }
         }
         let mut pieces = Vec::new();
-        if parse(source, start..end, defs, &mut pieces, true, 0).is_none() || pieces.is_empty() {
+        if parse(source, start..end, defs, &mut pieces, true, polyglossia, 0).is_none() || pieces.is_empty() {
             flows.extend(run.take());
             // TeX logos can split into raised PDF runs. Authorize an exact
             // match for the following prose while keeping the logo outside it.
@@ -670,7 +673,7 @@ fn list_item_flow(
     }
     let range = start..end;
     let mut pieces = Vec::new();
-    parse(source, range.clone(), definitions, &mut pieces, true, 0)?;
+    parse(source, range.clone(), definitions, &mut pieces, true, false, 0)?;
     let text: String = pieces.iter().map(|piece| piece.text.as_str()).collect();
     let only_line_breaks = pieces.iter().filter(|piece| piece.text == "\n")
         .all(|piece| source[piece.source.clone()].starts_with(r"\\"));
@@ -746,18 +749,31 @@ fn append_list(
 }
 
 pub fn inline_flows(source: &str) -> Vec<InlineFlow> {
-    let Ok((_, start, end)) = document_bounds(source) else {
+    let Ok((preamble_end, start, end)) = document_bounds(source) else {
         return Vec::new();
     };
-    flows_in(source,start..end,&simple_definitions(source))
+    let polyglossia = crate::has_package(&source[..preamble_end], "polyglossia");
+    flows_in(source, start..end, &simple_definitions(source), polyglossia)
 }
 
-fn flows_in(source: &str, range: Range<usize>, definitions: &[(String,String)]) -> Vec<InlineFlow> {
+fn standalone_environment_delimiter(source: &str, start: usize, end: usize) -> bool {
+    let before = source[..start].rsplit('\n').next().unwrap_or("");
+    let after = source[end..].split('\n').next().unwrap_or("").trim();
+    before.trim().is_empty() && (after.is_empty() || after.starts_with('%'))
+}
+
+fn flows_in(
+    source: &str,
+    range: Range<usize>,
+    definitions: &[(String, String)],
+    polyglossia: bool,
+) -> Vec<InlineFlow> {
     let Range { start, end }=range;
     let mut flows = Vec::new();
     let mut scope = start;
     let mut cursor = start;
     let mut group_depth = 0usize;
+    let mut condition_depth = 0usize;
     // Skip unsupported environments as a unit, including text on internal lines.
     while cursor < end {
         let rest = &source[cursor..end];
@@ -777,6 +793,11 @@ fn flows_in(source: &str, range: Range<usize>, definitions: &[(String,String)]) 
         }
         let (name, next) = command(source, cursor);
         if name != "\\begin" {
+            if name.starts_with("\\if") {
+                condition_depth += 1;
+            } else if name == "\\fi" {
+                condition_depth = condition_depth.saturating_sub(1);
+            }
             cursor = skip_literal(&source[..end], name, next).unwrap_or(next);
             continue;
         }
@@ -794,9 +815,17 @@ fn flows_in(source: &str, range: Range<usize>, definitions: &[(String,String)]) 
         let before = prelude
             .strip_suffix(r"\noindent")
             .map_or(cursor, |prefix| scope + prefix.len());
-        append_scope(source, scope..before, definitions, false, &mut flows);
+        append_scope(source, scope..before, definitions, false, polyglossia, &mut flows);
         if group_depth == 0 && matches!(env, "itemize" | "enumerate") {
             let _ = append_list(source, body..close, definitions, &mut flows, env == "itemize");
+        } else if polyglossia && group_depth == 0 && condition_depth == 0
+            && matches!(env, "Arabic" | "hebrew")
+            && standalone_environment_delimiter(source, cursor, body)
+            && standalone_environment_delimiter(source, close, after)
+        {
+            // Reuse the ordinary body scanner so text inside a nested opaque
+            // environment stays unavailable and the delimiters stay intact.
+            flows.extend(flows_in(source, body..close, definitions, false));
         } else if env == "minipage" {
             let args = source[body..close].trim_start();
             let mut width = close - args.len();
@@ -814,7 +843,7 @@ fn flows_in(source: &str, range: Range<usize>, definitions: &[(String,String)]) 
             if valid {
                 if let Ok((_, inner)) = argument(source, width) {
                     if inner <= close {
-                        append_scope(source, inner..close, definitions, true, &mut flows);
+                        append_scope(source, inner..close, definitions, true, polyglossia, &mut flows);
                     }
                 }
             }
@@ -823,7 +852,7 @@ fn flows_in(source: &str, range: Range<usize>, definitions: &[(String,String)]) 
         scope = cursor;
     }
     if cursor == end {
-        append_scope(source, scope..end, definitions, false, &mut flows);
+        append_scope(source, scope..end, definitions, false, polyglossia, &mut flows);
     }
     let fits=|flow: &InlineFlow| !flow.text.trim().is_empty()
         && flow.text.len()<=4096 && flow.text.split('\n').count()<=24;
@@ -919,25 +948,29 @@ fn literal_inputs<'a>(source: &str, range: Range<usize>, sources: &'a crate::doc
 /// Literal project-local includes contribute their own byte ranges in document
 /// order. A reused input and its descendants have no single editable occurrence.
 pub fn project_inline_flows<'a>(sources: &'a crate::document::Sources, main: &str) -> Vec<(&'a str,InlineFlow)> {
-    fn walk<'a>(file:&'a str,range:Range<usize>,sources:&'a crate::document::Sources,defs:&[(String,String)],
-                seen:&mut BTreeSet<&'a str>,reused:&mut BTreeSet<&'a str>,out:&mut Vec<(&'a str,InlineFlow)>) {
+    fn walk<'a>(
+        file: &'a str, range: Range<usize>, sources: &'a crate::document::Sources,
+        defs: &[(String, String)], polyglossia: bool, seen: &mut BTreeSet<&'a str>,
+        reused: &mut BTreeSet<&'a str>, out: &mut Vec<(&'a str, InlineFlow)>,
+    ) {
         if !seen.insert(file) {reused.insert(file);return}
         let source=&sources[file];
-        let mut flows=flows_in(source,range.clone(),defs).into_iter().peekable();
+        let mut flows=flows_in(source, range.clone(), defs, polyglossia).into_iter().peekable();
         for (position,input) in literal_inputs(source,range,sources) {
             while flows.peek().is_some_and(|flow|flow.range.start<position) {
                 out.push((file,flows.next().unwrap()));
             }
-            walk(input,0..sources[input].len(),sources,defs,seen,reused,out);
+            walk(input, 0..sources[input].len(), sources, defs, polyglossia, seen, reused, out);
         }
         out.extend(flows.map(|flow|(file,flow)));
     }
     let Some((main,document))=sources.get_key_value(main) else {return Vec::new()};
-    let Ok((_,start,end))=document_bounds(document) else {return Vec::new()};
+    let Ok((preamble_end, start, end)) = document_bounds(document) else { return Vec::new() };
+    let polyglossia = crate::has_package(&document[..preamble_end], "polyglossia");
     let mut seen=BTreeSet::new();
     let mut reused=BTreeSet::new();
     let mut out=Vec::new();
-    walk(main,start..end,sources,&simple_definitions(document),&mut seen,&mut reused,&mut out);
+    walk(main, start..end, sources, &simple_definitions(document), polyglossia, &mut seen, &mut reused, &mut out);
     let mut pending:Vec<_>=reused.iter().copied().collect();
     while let Some(file)=pending.pop() {
         for (_,child) in literal_inputs(&sources[file],0..sources[file].len(),sources) {
@@ -946,6 +979,70 @@ pub fn project_inline_flows<'a>(sources: &'a crate::document::Sources, main: &st
     }
     out.retain(|(file,_)|!reused.contains(file));
     out
+}
+
+#[test]
+fn polyglossia_project_flows_keep_language_delimiters_and_relative_file_ranges() {
+    let main = concat!(
+        "\\usepackage{fontspec, polyglossia}\r\n\\begin{document}\r\nBefore.\r\n",
+        "\\input{lang}\r\nAfter.\r\n\\end{document}\r\n",
+    );
+    let language_file = concat!(
+        "  \\begin{Arabic} % preserve this line\r\n",
+        "  مرحبا \\textbf{بالعالم}.\r\n",
+        "  \\end{Arabic}\r\n\r\n",
+        "\\begin{hebrew}\r\nשלום עולם.\r\n\\end{hebrew}\r\n",
+    );
+    let sources = crate::document::Sources::from([
+        ("main.tex".into(), main.into()),
+        ("lang.tex".into(), language_file.into()),
+    ]);
+    let flows = project_inline_flows(&sources, "main.tex");
+    let observed: Vec<_> = flows.iter().map(|(file, flow)| (*file, flow.text.as_str())).collect();
+    assert_eq!(observed, [
+        ("main.tex", "Before."), ("lang.tex", "مرحبا بالعالم."),
+        ("lang.tex", "שלום עולם."), ("main.tex", "After."),
+    ]);
+    let (_, flow) = &flows[1];
+    assert_eq!(&language_file[flow.range.clone()], "مرحبا \\textbf{بالعالم}.");
+    let (edited, _) = edit_inline_flow(language_file, flow, "أهلا بالعالم.").unwrap();
+    assert_eq!(edited, language_file.replace("مرحبا", "أهلا"));
+}
+
+#[test]
+fn language_commands_project_logical_text_and_protect_wrapper_boundaries() {
+    let source = concat!(
+        "\\usepackage{polyglossia}\n\\begin{document}\n",
+        "Left \\texthebrew{שלום \\textbf{עולם}} right.\n\\end{document}",
+    );
+    let flows = inline_flows(source);
+    let flow = &flows[0];
+    assert_eq!(flow.text, "Left שלום עולם right.");
+    let (edited, _) = edit_inline_flow(source, flow, "Left שלום חברים right.").unwrap();
+    assert_eq!(edited, source.replace("עולם", "חברים"));
+    let removed = source.replacen("\\usepackage", "%\\usepackage", 1);
+    assert!(inline_flows(&removed).is_empty());
+    let spans = flow.text.find("שלום").unwrap()..flow.text.find("right").unwrap()+5;
+    assert!(format_inline_flow(source, flow, spans, "bold").is_err());
+}
+
+#[test]
+fn language_flows_require_explicit_standalone_supported_scopes() {
+    let body = concat!(
+        "\\begin{Arabic}\nمرحبا بالعالم.\n\n",
+        "\\begin{quote}\nOpaque paragraph.\n\\end{quote}\n\n",
+        "وداعا الآن.\n\\end{Arabic}\n",
+        "\\begin{hebrew}[variant]\nשלום עולם.\n\\end{hebrew}\n",
+        "{\\begin{hebrew}\nGrouped paragraph.\n\\end{hebrew}}\n",
+        "\\iffalse\n\\begin{Arabic}\nConditional paragraph.\n\\end{Arabic}\n\\fi\n",
+        "\\begin{RTL}\nUnknown environment.\n\\end{RTL}\n",
+    );
+    let with_package = format!("\\usepackage{{polyglossia}}\n\\begin{{document}}\n{body}\\end{{document}}");
+    let without = with_package.replacen("\\usepackage", "%\\usepackage", 1);
+    assert!(inline_flows(&without).is_empty());
+    let flows = inline_flows(&with_package);
+    let observed: Vec<_> = flows.iter().map(|flow| flow.text.as_str()).collect();
+    assert_eq!(observed, ["مرحبا بالعالم.", "وداعا الآن."]);
 }
 
 #[test]

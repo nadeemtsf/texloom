@@ -74,3 +74,8 @@ void invalidRefusalReason;
 // @ts-expect-error A refusal must bind the observed source revision.
 const incompleteRefusal: import('../../web/generated/document-ipc.js').SourceDraftOutcome = {status:'source_draft_refused',requested_revision:0,reason:'empty_literal'};
 void incompleteRefusal;
+
+
+void invokeWorkspace(invoke, 'inline_glyphs', {buildId:'build',page:1});
+// @ts-expect-error Glyph requests take a physical page number.
+void invokeWorkspace(invoke, 'inline_glyphs', {buildId:'build',page:'1'});
