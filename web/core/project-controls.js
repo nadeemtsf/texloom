@@ -37,8 +37,14 @@ export class ProjectControls {
     const recent=await this.invoke('recent_projects',{});if(serial!==this.serial)return;
     renderProjectRecents(this.document,this.$('project-recents'),recent,entry=>this.run(()=>this.openRecent(entry)));
   }
-  openRecent(entry) {
-    return this.switchProject(()=>this.invoke('open_recent',{path:entry.path}),{compileOnOpen:true});
+  async openRecent(entry) {
+    try{
+      return await this.switchProject(()=>this.invoke('open_recent',{path:entry.path}),{compileOnOpen:true});
+    }catch(error){
+      if(String(error?.message||error)!=='The main file for this recent project was moved or deleted.')throw error;
+      this.notify('Choose the project’s main .tex file at its new location.');
+      return this.browse(false);
+    }
   }
   path(){const path=this.$('project-path').value.trim().replace(/^"(.*)"$/u,'$1');if(!path)throw Error('Enter a project file or folder path.');return path;}
   canCompileOpened(project){return !!project&&!project.source_only&&!project.restored&&!project.recovery_error&&!project.recoveries?.length&&typeof project.main==='string'&&project.main.endsWith('.tex');}

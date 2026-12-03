@@ -83,7 +83,7 @@ const state={
 let inlineEditContext=null,inlineTransaction=null;
 let inlineSessions=new Set();
 const projectSessions=new ProjectSessions();
-let closingTabs=false;
+let closingTabs=false,closingProjectTab=false;
 let inlineCutPending=false;
 const inlineStyleShortcuts=new Map([['b','bold'],['i','italic'],['u','underline']]);
 // Dedicated keys follow native history even when setValue clears Monaco's stack.
@@ -357,8 +357,9 @@ function renderFiles(){
 }
 function renderProjectTabs(){
   const strip=$('project-tabs');
-  const focused=document.activeElement?.dataset?.projectTab;
+  const focused=document.activeElement?.dataset;
   const items=[];
+  let restoreFocus=null;
   for(const session of projectSessions.items.values()){
     const {project}=session,group=document.createElement('div');
     group.className='project-tab';
@@ -370,11 +371,20 @@ function renderProjectTabs(){
     const close=document.createElement('button');
     close.type='button';close.className='project-tab-close';close.textContent='×';
     close.setAttribute('aria-label','Close '+project.name);
-    close.onclick=()=>closeProjectTab(project.id);
+    close.dataset.projectTabClose=project.id;
+    close.onclick=async()=>{
+      const hadFocus=document.activeElement===close;
+      if(await closeProjectTab(project.id)&&hadFocus&&document.activeElement===document.body){
+        const target=homeLauncher.onHome?$('home-tab'):strip.querySelector('[aria-pressed="true"]');
+        target?.focus({preventScroll:true});
+      }
+    };
+    if(focused?.projectTab===project.id)restoreFocus=label;
+    if(focused?.projectTabClose===project.id)restoreFocus=close;
     group.append(label,close);items.push(group);
   }
   strip.replaceChildren(...items);
-  if(focused)items.find(item=>item.firstChild.dataset.projectTab===focused)?.firstChild.focus({preventScroll:true});
+  restoreFocus?.focus({preventScroll:true});
 }
 function parkInlineDrafts(){
   const fragment=document.createDocumentFragment();
@@ -487,25 +497,32 @@ async function switchProjectTab(id,{duringClose=false,schedule=true}={}){
   return true;
 }
 
+class MovedOpenProjectSource extends Error {}
+
 async function openProject(path=null,supplied=null,{compileOnOpen=false,replaceRecovered=null}={}){
   if(closingTabs)return;
   if(inlineTransaction||[...inlineSessions].some(context=>context.composing))
     return toast('Finish the current PDF edit before opening another project.');
   if(state.opening||(!supplied&&(state.busy||state.saving||state.mutating||state.composing)))return toast('Wait for the current operation before opening another project.');
   state.opening=true;editorReadOnly();updateControls();
-  let client=null,project=null;
+  let client=null,project=null,reused=false;
   try{
     if(state.client&&!state.client.error)await state.client.flush();
-    preliminary?.clear();state.pending=false;clearTimeout(state.compileTimer);
+    preliminary?.clear();
     project=supplied||await invoke('open_project',{path});
     const duplicate=projectSessions.forWorkspace(project.workspace_key);
     const replaced=replaceRecovered===state.client?projectSessions.active:null;
     if(duplicate&&duplicate!==replaced){
       await invoke('close_document',{projectId:project.id});
       if(project.restored)throw Error('Close the open tab for this folder before restoring its draft.');
+      const workspace=projectSessions.stateFor(duplicate,state);
+      if(!Object.hasOwn(workspace?.sources??{},project.main)){
+        throw new MovedOpenProjectSource('Close the open tab for this folder before opening the moved source file.');
+      }
       if(duplicate===projectSessions.active)homeLauncher.showEditor();
       else {parkCurrentProject();restoreProjectTab(duplicate.project.id)}
       if(!inlineEditContext&&Object.hasOwn(state.sources,project.main))activateSourceFile(project.main);
+      reused=true;
       return true;
     }
     const snapshot=await invoke('document_snapshot',{projectId:project.id});
@@ -550,6 +567,7 @@ async function openProject(path=null,supplied=null,{compileOnOpen=false,replaceR
     if(!supplied&&project&&state.project?.id!==project.id){
       await invoke('close_document',{projectId:project.id}).catch(()=>{});
     }
+    if(supplied&&error instanceof MovedOpenProjectSource)throw error;
     toast(message(error));
     if(!state.project){
       status('Could not open project');
@@ -559,7 +577,8 @@ async function openProject(path=null,supplied=null,{compileOnOpen=false,replaceR
     return;
   }finally{
     state.opening=false;editorReadOnly();updateControls();
-    if(client&&state.client===client)sendSelection();
+    if(reused){sendSelection();resumeProjectCompile()}
+    else if(client&&state.client===client)sendSelection();
   }
   await compile('auto');
 }
@@ -1878,18 +1897,27 @@ async function stopTabPreview(session){
   await job.done;
 }
 async function closeProjectTab(id,{duringClose=false,decision=null}={}){
-  if(closingTabs&&!duringClose)return false;
+  if(closingProjectTab||(closingTabs&&!duringClose))return false;
   const session=projectSessions.items.get(id);
-  if(!session||session.closing)return false;
-  session.closing=true;
+  if(!session)return false;
+  closingProjectTab=true;
   try{
     await stopTabPreview(session);
-    return await closeSelectedProjectTab(id,duringClose,decision);
+    const active=projectSessions.active?.project.id;
+    const returnTo=!duringClose&&active!==id?active:null;
+    const returnHome=!duringClose&&homeLauncher.onHome;
+    try{return await closeSelectedProjectTab(id,duringClose,decision,returnTo)}
+    finally{
+      if(returnTo&&projectSessions.active?.project.id===id&&projectSessions.items.has(returnTo)){
+        await switchProjectTab(returnTo);
+      }
+      if(returnHome&&!homeLauncher.onHome)void homeLauncher.show();
+    }
   }catch(error){toast(message(error));return false}
-  finally{session.closing=false}
+  finally{closingProjectTab=false}
 }
 
-async function closeSelectedProjectTab(id,duringClose,decision){
+async function closeSelectedProjectTab(id,duringClose,decision,returnTo){
   if(projectSessions.active?.project.id!==id&&!await switchProjectTab(id,{duringClose,schedule:false}))return false;
   if(!canParkProject(state)||inlineTransaction||[...inlineSessions].some(context=>context.composing)){
     toast('Finish the current edit before closing the project.');return false
@@ -1913,7 +1941,7 @@ async function closeSelectedProjectTab(id,duringClose,decision){
   const oldView=state.view,oldPDF=state.pdf;
   for(const context of inlineSessions)closeInlineEdit(context);
   parkCurrentProject();projectSessions.forget(id);
-  const next=[...projectSessions.items.keys()].at(-1);
+  const next=projectSessions.items.has(returnTo)?returnTo:[...projectSessions.items.keys()].at(-1);
   if(next){
     restoreProjectTab(next);sendSelection();
     resumeProjectCompile();
@@ -1981,6 +2009,7 @@ const closeController=new CloseController({getState:()=>state,isDirty:()=>dirty(
   lock:()=>{state.saving=true;editorReadOnly();updateControls()},
   unlock:()=>{state.saving=false;editorReadOnly();updateControls()}});
 getCurrentWindow().onCloseRequested(event=>{
+  if(closingProjectTab){event.preventDefault();return}
   if(projectSessions.items.size>1||closingTabs){
     event.preventDefault();
     if(!closingTabs)void closeAllProjectTabs(projectSessions.active?.project.id).catch(error=>toast(message(error)));

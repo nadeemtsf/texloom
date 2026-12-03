@@ -60,6 +60,63 @@ async function setup({tracing=false,presentation=false}={}){
  return {run,control,native,model,composition,elements};
 }
 
+test('a canceled background tab close restores the starting project and Home',async()=>{
+ const t=await setup(), switched=[];
+ t.run("homeLauncher.onHome=true; homeLauncher.show=async()=>{homeLauncher.onHome=true};");
+ t.run(`{
+   const background={project:{id:'background'},client:{projectId:'background'}};
+   projectSessions.items.set('background',background);
+   closeSelectedProjectTab=async(id,duringClose,decision,returnTo)=>{
+     if(returnTo!=='test')throw Error('the starting project was not passed');
+     projectSessions.active=background;
+     homeLauncher.onHome=false;
+     return false;
+   };
+ }`);
+ t.run('seen=>{switchProjectTab=async id=>{seen.push(id);projectSessions.active=projectSessions.items.get(id);return true}}')(switched);
+ assert.equal(await t.run("closeProjectTab('background')"),false);
+ assert.deepEqual(switched,['test']);
+ assert.equal(t.run('homeLauncher.onHome'),true);
+ assert.equal(t.run('projectSessions.items.has("background")'),true);
+});
+
+test('a successful background close restores the previous tab instead of the newest tab',async()=>{
+ const t=await setup(), restored=[];
+ t.run(`{
+   const previous={project:{id:'previous'}},last={project:{id:'newest'}};
+   projectSessions.items.set('previous',previous);
+   projectSessions.items.set('newest',last);
+   state.view=null;state.pdf=null;
+   parkCurrentProject=()=>{projectSessions.active=null;projectSessions.items.get('test').snapshot={}};
+   sendSelection=()=>{};
+   resumeProjectCompile=()=>{};
+ }`);
+ t.run('seen=>{restoreProjectTab=id=>seen.push(id)}')(restored);
+ assert.equal(await t.run("closeSelectedProjectTab('test',false,'discard','previous')"),true);
+ assert.deepEqual(restored,['previous']);
+ assert.equal(t.run('projectSessions.items.has("test")'),false);
+ assert.deepEqual(t.control.closedRequests.map(request=>request.projectId),['test']);
+});
+
+test('a second tab close cannot open a competing close prompt',async()=>{
+ const t=await setup(),closed=[];
+ t.run(`seen=>{
+   projectSessions.items.set('other',{project:{id:'other'}});
+   stopTabPreview=()=>new Promise(resolve=>{self.finishStop=resolve});
+   closeSelectedProjectTab=async id=>{seen.push(id);return true};
+ }`)(closed);
+ const first=t.run("closeProjectTab('test')");
+ assert.equal(await t.run("closeProjectTab('other')"),false);
+ let closePrevented=false;
+ t.control.onClose({preventDefault(){closePrevented=true}});
+ assert.equal(closePrevented,true);
+ t.run('self.finishStop()');
+ assert.equal(await first,true);
+ assert.deepEqual(closed,['test']);
+ assert.equal(t.run('closingProjectTab'),false);
+});
+
+
 test('PDF wheel scrolling and Ctrl zoom never compile or mutate native document history',async()=>{
  const t=await setup();let compiles=0;t.control.compile=async()=>{compiles++;throw Error('unexpected compile')};
  t.run('state.pdf={};state.view={scale:1,pages:[],zoomTo(scale){this.scale=scale},finishZoom:async()=>true};state.busy=false');
@@ -959,7 +1016,9 @@ test('reopening the same workspace closes only the provisional native project an
    }
    throw Error('Unexpected command '+name);
  };
- t.run('homeLauncher.onChanged=()=>{}');
+ const compileQueue=[];
+ t.run('seen=>{homeLauncher.onChanged=()=>{};sendSelection=()=>{};'+
+   'state.pending="manual";resumeProjectCompile=()=>seen.push(state.pending)}')(compileQueue);
  t.run("$('project-path').value='Open project/main.tex';$('project-dialog').showModal()");
  await t.run('projectControls.openPath()');
  assert.equal(t.run("$('project-dialog').open"),false);
@@ -970,6 +1029,18 @@ test('reopening the same workspace closes only the provisional native project an
  assert.deepEqual(calls.map(({name})=>name),['open_project','close_document']);
  assert.equal(calls[1].args.projectId,opened.id);
  assert.equal(calls[1].args.discardRecovery,undefined);
+ assert.deepEqual(compileQueue,['manual']);
+
+ opened.id='moved';
+ opened.main='moved.tex';
+ opened.sources={'moved.tex':'Renamed on disk'};
+ t.run("$('project-path').value='Open project/moved.tex';$('project-dialog').showModal()");
+ await assert.rejects(t.run('projectControls.openPath()'),/Close the open tab for this folder/);
+ assert.equal(t.run('state.client'),client);
+ assert.equal(t.run("state.sources['main.tex']"),'Original source');
+ assert.equal(t.run("$('project-dialog').open"),true);
+ assert.deepEqual(compileQueue,['manual']);
+ assert.ok(calls.filter(({name})=>name==='close_document').every(({args})=>args.projectId!==existing.id));
 });
 
 test('compiler profile and history stay with the project while another project is opening',async()=>{
