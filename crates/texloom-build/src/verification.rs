@@ -9,6 +9,13 @@ use std::{borrow::Cow, collections::BTreeMap};
 mod underline_reference;
 pub use underline_reference::compare_inline_underline_reference;
 
+/// Recognize glyphs that can serve as ordinary list bullets in TeX PDFs.
+/// PDFium decodes the default pdfLaTeX Computer Modern bullet as U+0088.
+/// Callers also verify the tagged position and preserve the glyph identity.
+pub fn is_supported_bullet_label(value: char) -> bool {
+    matches!(value, '•' | '·' | '∙' | '‧' | '▪' | '◦' | '–' | '−' | '∗' | '\u{0088}')
+}
+
 pub type Result<T> = std::result::Result<T, &'static str>;
 const EPSILON: f64 = 0.000001;
 const NEIGHBOR_TOLERANCE: f64 = 0.02;

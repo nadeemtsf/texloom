@@ -10,6 +10,7 @@ import {CloseController} from '../web/core/close-controller.js';
 import {createWorkspaceInvoke} from '../web/core/workspace-protocol.js';
 import {ProjectControls,renderProjectRecents} from '../web/core/project-controls.js';
 import {HomeLauncher} from '../web/core/home-launcher.js';
+import {canParkProject,ProjectSessions} from '../web/core/project-sessions.js';
 import {PDFSearch} from '../web/core/pdf-search.js';
 import {bindPDFScrolling} from '../web/core/pdf-scroll.js';
 import {SetupHelp} from '../web/core/setup-help.js';
@@ -184,7 +185,7 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
   const calls=[],compileStates=[],elements=new Map(),options={},handlers={};
   function element(id=''){
     const classes=new Set(),attributes=new Map();
-    return {id,value:'',textContent:'',disabled:false,checked:false,open:false,children:[],style:{},inert:false,clientWidth:640,clientHeight:900,scrollTop:0,
+    return {id,value:'',textContent:'',disabled:false,checked:false,open:false,children:[],style:{},dataset:{},inert:false,clientWidth:640,clientHeight:900,scrollTop:0,
       classList:{add:n=>classes.add(n),remove:n=>classes.delete(n),contains:n=>classes.has(n),
         toggle(n,force){const enabled=force??!classes.has(n);if(enabled)classes.add(n);else classes.delete(n);return enabled}},
       setAttribute(k,v){attributes.set(k,v)},getAttribute:k=>attributes.get(k)??null,removeAttribute:k=>attributes.delete(k),
@@ -206,12 +207,12 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
   const editor={createContextKey:()=>({set(){}}),updateOptions:o=>Object.assign(options,o),
     onDidChangeModelContent(fn){handlers.change=fn},onDidChangeCursorPosition(){},onDidChangeCursorSelection(){},
     addAction(){},addCommand(){},getDomNode:()=>element(),getSelections:()=>[],hasTextFocus:()=>false,
-    setPosition(position){handlers.lastPosition=position},focus(){}};
+    saveViewState:()=>({}),restoreViewState(){},setPosition(position){handlers.lastPosition=position},focus(){}};
   let nativeSource=source;
   const autoTimers=new Map();let nextTimer=0;
-  const context={buildInlineIndex,draftRecoveryEnabled:false,...transactions,bindPDFScrolling,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,DocumentClient,editorText,sameSources,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,renderProjectRecents,HomeLauncher,PDFSearch,SetupHelp,installPerformanceDiagnostics,performanceOutcome,structuredClone,console,
+  const context={buildInlineIndex,draftRecoveryEnabled:false,...transactions,bindPDFScrolling,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,DocumentClient,editorText,sameSources,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,renderProjectRecents,HomeLauncher,canParkProject,ProjectSessions,PDFSearch,SetupHelp,installPerformanceDiagnostics,performanceOutcome,structuredClone,console,
     createCompileInvoke,startPDFWorker,PreliminaryPreview,PreliminaryPDFSurface,renderPreliminaryPDF,acceptUnverifiedPreview,
-    capturePDFScrollAnchor:()=>null,
+    capturePDFScrollAnchor:()=>null,parkPDFView:()=>({top:0,left:0}),returnPDFView(){},
     Channel:class{constructor(callback){this.onmessage=callback}},
     PDFPageView:class{},EventBus:class{},SimpleLinkService:class{},self:{},pdfjs:{GlobalWorkerOptions:{},PDFWorker:{create(){
       context.workerStarts++;return {promise:Promise.resolve(),destroy(){context.workerDisposals++}};
@@ -219,8 +220,8 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
     monaco:{languages:{register(){},setMonarchTokensProvider(){},setLanguageConfiguration(){}},
       editor:{defineTheme(){},createModel:()=>model,create:()=>editor,EndOfLineSequence:{LF:0}},
       KeyMod:{CtrlCmd:1,Shift:2},KeyCode:{KeyS:3,Enter:4,KeyZ:5,KeyY:6}},
-    CanvasController:class{clear(){}bind(){}},
-    document:{getElementById:id=>elements.get(id)||null,createElement:()=>element(),
+    CanvasController:class{clear(){}bind(){}unbindPages(){}},
+    document:{getElementById:id=>elements.get(id)||null,createElement:()=>element(),createDocumentFragment:()=>element(),
       querySelectorAll:selector=>selector==='dialog[open]'?[...elements.values()].filter(e=>e.open):[],addEventListener:(name,fn)=>{handlers[name]=fn}},
     window:{addEventListener(){}},
     setTimeout(fn,delay){const id=++nextTimer;if(delay===800)autoTimers.set(id,fn);return id},
@@ -273,7 +274,7 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
   const startup=example?"$('home-example').onclick()":'launchApp()';
   let script=app.replace(/^import .*;\r?$/gm,'').replace(/void launchApp\(\);\s*$/,'globalThis.startup = '+startup+';');
   if(enablePreliminary)script=script.replace('const ENABLE_PRELIMINARY_PREVIEW = false;','const ENABLE_PRELIMINARY_PREVIEW = true;');
-  vm.runInNewContext(script+'\nglobalThis.shell={state,preliminary,updateControls,applyLayoutControl,showFailure,projectControls,homeLauncher};',context,{filename:'web/app.js'});
+  vm.runInNewContext(script+'\nglobalThis.shell={state,preliminary,updateControls,applyLayoutControl,showFailure,projectControls,homeLauncher,projectSessions,openProject,switchProjectTab,compile};',context,{filename:'web/app.js'});
   return {context,calls,compileStates,elements,options,model,handlers,autoTimers};
 }
 
@@ -339,26 +340,42 @@ test('a missing Projects path retains the displayed source and never requests an
   assert.match(t.elements.get('toast').textContent,/does not exist/);
 });
 
-test('toolbar Open reserves the project switch while confirming unsaved source',async()=>{
+test('toolbar Open parks unsaved source and serializes a competing project request',{timeout:5000},async()=>{
   const t=boot();await t.context.startup;
-  const state=t.context.shell.state,client=state.client;
-  state.saved={'main.tex':'Earlier saved text'};
+  const shell=t.context.shell,state=shell.state,client=state.client;
+  await changeSource(t,text=>text.replace('Native shell fixture','Unsaved original project'));
+  const original=state.sources['main.tex'];
   t.context.open=async()=> 'C:/first/main.tex';
-  let resolveConfirm,showConfirm;
-  const confirmation=new Promise(resolve=>{resolveConfirm=resolve});
-  const confirming=new Promise(resolve=>{showConfirm=resolve});
-  t.context.confirm=()=>{showConfirm();return confirmation};
+  const flush=client.flush.bind(client);
+  let release,observeFlush;
+  const waiting=new Promise(resolve=>{observeFlush=resolve});
+  const pending=new Promise(resolve=>{release=resolve});
+  client.flush=()=>{
+    client.flush=flush;
+    observeFlush();
+    return pending.then(flush);
+  };
   const first=t.elements.get('open').onclick();
-  await confirming;
+  await waiting;
   assert.equal(t.options.readOnly,true);
   t.elements.get('project-path').value='C:/second/main.tex';
   const second=t.elements.get('project-open-path').onclick();
-  resolveConfirm(false);
-  await Promise.all([first,second]);
-  assert.equal(t.calls.filter(([name])=>name==='open_project').length,1);
-  assert.equal(state.client,client);assert.equal(state.opening,false);assert.ok(!state.saving);
+  try{
+    await second;
+    assert.equal(state.client,client);
+    assert.match(t.elements.get('toast').textContent,/Wait for the current operation/);
+  }finally{release()}
+  await first;
+  assert.equal(t.calls.filter(([name])=>name==='open_project').length,2);
+  assert.equal(state.project.id,'opened-path');
+  assert.equal(shell.projectSessions.items.size,2);
+  assert.equal(t.calls.some(([name])=>name==='close_document'),false);
+  await shell.switchProjectTab('fixture',{schedule:false});
+  assert.equal(state.client,client);
+  assert.equal(state.sources['main.tex'],original);
+  assert.equal(t.model.value,original);
+  assert.equal(state.opening,false);assert.ok(!state.saving);
   assert.equal(t.options.readOnly,false);
-  assert.match(t.elements.get('toast').textContent,/Wait for the current operation/);
 });
 
 test('a file click waiting on the previous project cannot navigate its replacement',async()=>{
@@ -595,4 +612,32 @@ test('stale layout controls explain the refusal in the modal before asking nativ
   assert.match(t.elements.get('controls-message').textContent,/source changed.*Reopen Layout controls/);
   assert.equal(t.elements.get('controls-dialog').open,true);
   assert.equal(t.calls.some(([name])=>name==='plan_adapter'),false);
+});
+
+test('a compile that finishes after a tab switch updates only its originating project',async()=>{
+ const t=boot({example:false,deferCompile:true});
+ await t.context.startup;
+ const shell=t.context.shell;
+ await shell.openProject('C:/alpha/main.tex');
+ assert.equal(shell.state.project.id,'opened-path');
+ const original=shell.projectSessions.active;
+ // Open a second native session without changing the first project's source.
+ const second={...shell.state.project,id:'other-tab',name:'Other tab'};
+ await shell.openProject(null,second);
+ assert.equal(shell.state.project.id,second.id);
+ await shell.switchProjectTab(original.project.id,{schedule:false});
+ const build=shell.compile('manual');
+ await tick();
+ assert.equal(shell.state.busy,true);
+ const settle=t.context.finishCompile;
+ await shell.switchProjectTab(second.id,{schedule:false});
+ assert.equal(shell.state.busy,false);
+ assert.equal(shell.state.result,null);
+ settle({...structuredClone(finalReply),build_id:'alpha-preview'});
+ await build;
+ assert.equal(shell.state.result,null);
+ assert.equal(shell.state.project.id,second.id);
+ await shell.switchProjectTab(original.project.id,{schedule:false});
+ assert.equal(shell.state.result.build_id,'alpha-preview');
+ assert.equal(shell.state.busy,false);
 });

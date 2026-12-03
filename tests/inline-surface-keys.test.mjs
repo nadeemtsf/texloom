@@ -31,3 +31,52 @@ test('vertical caret movement keeps its column through a short middle row',()=>{
  assert.equal(surface.selection.head,10);
  assert.equal(surface.verticalX,60);
 });
+
+function reflowSurface(value, oldRows, selection, preferredRow=oldRows[0]){
+ const surface=Object.create(InlineSurface.prototype);
+ const saved=[];
+ surface.element={ownerDocument:{}};
+ surface.element.ownerDocument.activeElement=surface.element;
+ Object.defineProperty(surface,'value',{value});
+ Object.defineProperty(surface,'selection',{value:selection});
+ surface.entry={rows:oldRows};
+ surface.preferredRow=preferredRow;
+ surface.verticalX=42;
+ surface.initialize=(entry,scale)=>saved.push(['initialize',entry,scale]);
+ surface.position=(page,entry)=>{surface.entry=entry;surface.page=page};
+ surface.select=(head,row,anchor,column)=>saved.push(['select',head,row,anchor,column]);
+ surface.drawSelection=()=>{};
+ return {surface,saved};
+}
+
+test('after reflow, a reversed selection follows its logical offsets to the new page',()=>{
+ const oldRows=[{line:{},start:0,end:5},{line:{},start:5,end:11}];
+ const rows=[{line:{},start:0,end:2},{line:{},start:3,end:11}];
+ const entry={text:'One two now',rows}, nextPage={number:2};
+ const {surface,saved}=reflowSurface(entry.text,oldRows,{anchor:10,head:5});
+ const activeRow=surface.adoptPage(nextPage,entry,1.25,{});
+ assert.equal(surface.page,nextPage);
+ assert.equal(activeRow,rows[1]);
+ assert.deepEqual(saved,[['initialize',entry,1.25],['select',5,rows[1],10,42]]);
+});
+
+test('after rebuilding, a caret at a shared wrap stop keeps its trailing affinity',()=>{
+ const oldRows=[{line:{},start:0,end:4},{line:{},start:4,end:8}];
+ const rows=[{line:{},start:0,end:4},{line:{},start:4,end:9}];
+ const entry={text:'Long word',rows};
+ const {surface,saved}=reflowSurface(entry.text,oldRows,{anchor:4,head:4});
+ assert.equal(surface.adoptPage({number:1},entry,1,{}),rows[0]);
+ assert.deepEqual(saved[1],['select',4,rows[0],4,42]);
+});
+
+test('reflow does not replace newer input or a live composition',()=>{
+ const oldRows=[{line:{},start:0,end:8}];
+ const rows=[{line:{},start:0,end:5},{line:{},start:6,end:9}];
+ const entry={text:'Short day',rows};
+ for(const [value,composing] of [['Unverified input',false],['Short day',true]]){
+   const {surface,saved}=reflowSurface(value,oldRows,{anchor:3,head:3});
+   surface.adoptPage({number:2},entry,1,{},{composing});
+   assert.equal(surface.value,value);
+   assert.deepEqual(saved,[]);
+ }
+});

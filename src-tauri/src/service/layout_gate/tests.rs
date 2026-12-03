@@ -1266,7 +1266,7 @@ fn inline_list_item_real_engine_workflow() {
         let inspected = backend.inspect_layout(&artifact, None, &Cancellation::default()).unwrap();
         let first = inspected.view.glyphs.iter().find(|glyph| glyph.text == "Q").unwrap();
         let label_glyph = inspected.view.glyphs.iter().find(|glyph| {
-            (glyph.text == "1" || glyph.text == "•")
+            (glyph.text == "1" || is_rendered_bullet_label(&glyph.text))
                 && glyph.bounds.x < first.bounds.x
                 && (glyph.bounds.y - first.bounds.y).abs() < 7.0
         }).unwrap();
@@ -1809,6 +1809,150 @@ fn inline_list_break_real_engine_workflow() {
         let here = checked.view.glyphs.iter().find(|glyph| glyph.text == "h").unwrap();
         assert!(here.bounds.y > quiet.bounds.y + 2.0);
         assert!((quiet.bounds.x - here.bounds.x).abs() < 2.0);
+        let edited = backend.document_commit(id, &prepared.token, &result.build_id).unwrap();
+        backend.save_document(id, edited.revision).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+        let undone = backend.document_history(id, edited.revision, false).unwrap();
+        backend.save_document(id, undone.revision).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+}
+
+#[test]
+#[ignore = "requires installed TeX engines and the pinned Windows verifier"]
+fn inline_bullet_split_real_engine_workflow() {
+    let original = "\\documentclass{article}\r\n\\pagestyle{empty}\r\n\\begin{document}\r\n\\begin{itemize}\r\n  \\item\\label{it:proof} Quiet here starts the next item.\r\n  \\item Keep this item.\r\n\\end{itemize}\r\n\\end{document}\r\n";
+    let changed = original.replace("Quiet here", "Quiet\r\n  \\item here");
+    for engine in ["pdflatex", "xelatex", "lualatex"] {
+        let mut fixture = Fixture::new(original);
+        prepare_test_verifier(&mut fixture);
+        let path = fixture.root.join("project/main.tex").to_string_lossy().into_owned();
+        let backend = &fixture.backend;
+        let project = backend.open_project_with_profile(Some(path.clone()), Some(ProjectProfile {
+            schema: 1, main: "main.tex".into(), engine: engine.into(),
+        })).unwrap();
+        let id = &project.id;
+        let baseline = backend.compile_document(id, 0, None, None, 1).unwrap();
+        let checked = backend.inspect_layout(&backend.layout_build(&baseline.build_id).unwrap(), None, &Cancellation::default()).unwrap();
+        let first = checked.view.glyphs.iter().find(|glyph| glyph.text == "Q").unwrap();
+        let item = visual::inline_flows(original).unwrap().into_iter()
+            .find(|flow| flow.list_item == Some(true) && flow.text.starts_with("Quiet")).unwrap();
+        let request: ObjectEditRequest = serde_json::from_value(json!({
+            "sources": project.sources, "main":"main.tex", "file":"main.tex",
+            "action":"split_bullet_item", "id":"list-split", "selection":item.range,
+            "expected":item.expected, "content":"Quiet \nhere starts the next item.", "plain":true,
+            "inline_origin":{"page":first.page+1,"x":first.bounds.x,
+                "y":first.bounds.y+first.bounds.height/2.0},
+        })).unwrap();
+        let plan = visual::plan_object_edit(request.clone()).unwrap();
+        assert_eq!(plan.sources, sources(&changed));
+        let prepared = backend.document_prepare_visual(
+            id, 0, plan.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
+        ).unwrap();
+        let result = backend.compile_document(id, 0, Some(&prepared.token), None, 2)
+            .unwrap_or_else(|error| panic!("{engine} bullet split: {error}"));
+        let checked = backend.inspect_layout(&backend.layout_build(&result.build_id).unwrap(), None, &Cancellation::default()).unwrap();
+        let bullets = checked.view.glyphs.iter().filter(|glyph| is_rendered_bullet_label(&glyph.text)).collect::<Vec<_>>();
+        assert_eq!(bullets.len(), 3);
+        assert!(bullets[1].bounds.y > bullets[0].bounds.y);
+        let edited = backend.document_commit(id, &prepared.token, &result.build_id).unwrap();
+        backend.save_document(id, edited.revision).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+        let undone = backend.document_history(id, edited.revision, false).unwrap();
+        backend.save_document(id, undone.revision).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+}
+
+#[test]
+#[ignore = "requires installed TeX engines and the pinned Windows verifier"]
+fn inline_prose_soft_break_real_engine_workflow() {
+    let original = "\\documentclass{article}\n\\pagestyle{empty}\n\\begin{document}\nQuiet prose continues on the same paragraph.\n\nAnother paragraph follows.\n\\end{document}\n";
+    let changed = original.replace("Quiet prose", "Quiet\\\\\nprose");
+    for engine in ["pdflatex", "xelatex", "lualatex"] {
+        let mut fixture = Fixture::new(original);
+        prepare_test_verifier(&mut fixture);
+        let path = fixture.root.join("project/main.tex").to_string_lossy().into_owned();
+        let backend = &fixture.backend;
+        let project = backend.open_project_with_profile(Some(path.clone()), Some(ProjectProfile {
+            schema: 1, main: "main.tex".into(), engine: engine.into(),
+        })).unwrap();
+        let id = &project.id;
+        let baseline = backend.compile_document(id, 0, None, None, 1).unwrap();
+        let checked = backend.inspect_layout(&backend.layout_build(&baseline.build_id).unwrap(), None, &Cancellation::default()).unwrap();
+        let first = checked.view.glyphs.iter().find(|glyph| glyph.text == "Q").unwrap();
+        let flow = visual::inline_flows(original).unwrap().into_iter()
+            .find(|flow| flow.text.starts_with("Quiet")).unwrap();
+        let request: ObjectEditRequest = serde_json::from_value(json!({
+            "sources": project.sources, "main":"main.tex", "file":"main.tex",
+            "action":"insert_inline_soft_break", "id":"prose-break", "selection":flow.range,
+            "expected":flow.expected, "content":flow.text.replace("Quiet prose","Quiet\nprose"), "plain":true,
+            "inline_origin":{"page":first.page+1,"x":first.bounds.x,
+                "y":first.bounds.y+first.bounds.height/2.0},
+        })).unwrap();
+        let plan = visual::plan_object_edit(request.clone()).unwrap();
+        assert_eq!(plan.sources, sources(&changed));
+        let prepared = backend.document_prepare_visual(
+            id, 0, plan.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
+        ).unwrap();
+        let result = backend.compile_document(id, 0, Some(&prepared.token), None, 2)
+            .unwrap_or_else(|error| panic!("{engine} prose soft break: {error}"));
+        let checked = backend.inspect_layout(&backend.layout_build(&result.build_id).unwrap(), None, &Cancellation::default()).unwrap();
+        let quiet = checked.view.glyphs.iter().find(|glyph| glyph.text == "Q").unwrap();
+        let prose = checked.view.glyphs.iter().find(|glyph| glyph.text == "p").unwrap();
+        assert!(prose.bounds.y > quiet.bounds.y + 2.0);
+        let edited = backend.document_commit(id, &prepared.token, &result.build_id).unwrap();
+        backend.save_document(id, edited.revision).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+        let undone = backend.document_history(id, edited.revision, false).unwrap();
+        backend.save_document(id, undone.revision).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+}
+
+#[test]
+#[ignore = "requires installed TeX engines and the pinned Windows verifier"]
+fn inline_bullet_join_real_engine_workflow() {
+    let original = "\\documentclass{article}\r\n\\pagestyle{empty}\r\n\\begin{document}\r\n\\begin{itemize}\r\n  \\item\\label{it:proof} Quiet\r\n  \\item here starts the next item.\r\n  \\item Keep this item.\r\n\\end{itemize}\r\n\\end{document}\r\n";
+    let changed = original.replace("Quiet\r\n  \\item here", "Quiet here");
+    for engine in ["pdflatex", "xelatex", "lualatex"] {
+        let mut fixture = Fixture::new(original);
+        prepare_test_verifier(&mut fixture);
+        let path = fixture.root.join("project/main.tex").to_string_lossy().into_owned();
+        let backend = &fixture.backend;
+        let project = backend.open_project_with_profile(Some(path.clone()), Some(ProjectProfile {
+            schema: 1, main: "main.tex".into(), engine: engine.into(),
+        })).unwrap();
+        let id = &project.id;
+        let baseline = backend.compile_document(id, 0, None, None, 1).unwrap();
+        let checked = backend.inspect_layout(&backend.layout_build(&baseline.build_id).unwrap(), None, &Cancellation::default()).unwrap();
+        let first = checked.view.glyphs.iter().find(|glyph| glyph.text == "Q").unwrap();
+        let items: Vec<_> = visual::inline_flows(original).unwrap().into_iter()
+            .filter(|flow| flow.list_item == Some(true)).collect();
+        let start = items[0].range[0];
+        let end = items[1].range[1];
+        let range = start..end;
+        let expected = "Quiet\r\n  \\item here starts the next item.";
+        assert_eq!(&original.replace("\r\n", "\n")[range], expected.replace("\r\n", "\n"));
+        let request: ObjectEditRequest = serde_json::from_value(json!({
+            "sources": project.sources, "main":"main.tex", "file":"main.tex",
+            "action":"join_bullet_items", "id":"list-join", "selection":[start,end],
+            "expected":expected, "content":"Quiet here starts the next item.", "plain":true,
+            "inline_origin":{"page":first.page+1,"x":first.bounds.x,
+                "y":first.bounds.y+first.bounds.height/2.0},
+        })).unwrap();
+        let plan = visual::plan_object_edit(request.clone()).unwrap();
+        assert_eq!(plan.sources, sources(&changed));
+        assert!(plan.sources["main.tex"].contains(r"\label{it:proof}"));
+        let prepared = backend.document_prepare_visual(
+            id, 0, plan.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
+        ).unwrap();
+        let result = backend.compile_document(id, 0, Some(&prepared.token), None, 2)
+            .unwrap_or_else(|error| panic!("{engine} bullet join: {error}"));
+        let checked = backend.inspect_layout(&backend.layout_build(&result.build_id).unwrap(), None, &Cancellation::default()).unwrap();
+        let bullets = checked.view.glyphs.iter().filter(|glyph| is_rendered_bullet_label(&glyph.text)).collect::<Vec<_>>();
+        assert_eq!(bullets.len(), 2);
+        assert!(bullets[1].bounds.y > bullets[0].bounds.y);
         let edited = backend.document_commit(id, &prepared.token, &result.build_id).unwrap();
         backend.save_document(id, edited.revision).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), changed);

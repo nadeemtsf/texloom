@@ -26,6 +26,7 @@ pub struct InlineFlow {
     pub text: String,
     pub heading: Option<InlineHeading>,
     pub list_item: bool,
+    bullet_item: bool,
     pub partial_start: bool,
     pieces: Vec<Piece>,
     hard_lines: bool,
@@ -125,6 +126,7 @@ pub fn literal_inline_flow(source: &str, flow: &InlineFlow) -> Option<InlineFlow
         text,
         heading: flow.heading,
         list_item: flow.list_item,
+        bullet_item: flow.bullet_item,
         partial_start: flow.partial_start,
         pieces,
         hard_lines: flow.hard_lines,
@@ -318,7 +320,7 @@ fn heading_flow(
         return None;
     }
     let heading = InlineHeading { command_start: span.start, numbered: !starred };
-    Some(InlineFlow { range, text, heading: Some(heading), list_item: false, partial_start: false, pieces, hard_lines: false })
+    Some(InlineFlow { range, text, heading: Some(heading), list_item: false, bullet_item: false, partial_start: false, pieces, hard_lines: false })
 }
 
 /// Mark the heading command in a private proof without changing the title tokens.
@@ -596,7 +598,7 @@ fn append_scope(
             range: start..end,
             text,
             heading: None,
-            list_item: false,
+            list_item: false, bullet_item: false,
             partial_start,
             pieces,
             hard_lines,
@@ -650,6 +652,7 @@ fn list_item_flow(
     source: &str,
     span: Range<usize>,
     definitions: &[(String, String)],
+    bullet_item: bool,
 ) -> Option<InlineFlow> {
     let source = &source[..span.end];
     let mut start = skip_space(source, span.start);
@@ -674,7 +677,7 @@ fn list_item_flow(
     if !only_line_breaks || text.split('\n').any(|line| line.trim().is_empty()) {
         return None;
     }
-    Some(InlineFlow { range, text, heading: None, list_item: true, partial_start: false, pieces, hard_lines: false })
+    Some(InlineFlow { range, text, heading: None, list_item: true, bullet_item, partial_start: false, pieces, hard_lines: false })
 }
 
 fn append_list(
@@ -682,6 +685,7 @@ fn append_list(
     range: Range<usize>,
     definitions: &[(String, String)],
     flows: &mut Vec<InlineFlow>,
+    bullet_item: bool,
 ) -> Option<()> {
     let source = &source[..range.end];
     let mut cursor = skip_space(source, range.start);
@@ -737,7 +741,7 @@ fn append_list(
         return None;
     }
     spans.push(item?..source.len());
-    flows.extend(spans.into_iter().filter_map(|span| list_item_flow(source, span, definitions)));
+    flows.extend(spans.into_iter().filter_map(|span| list_item_flow(source, span, definitions, bullet_item)));
     Some(())
 }
 
@@ -792,7 +796,7 @@ fn flows_in(source: &str, range: Range<usize>, definitions: &[(String,String)]) 
             .map_or(cursor, |prefix| scope + prefix.len());
         append_scope(source, scope..before, definitions, false, &mut flows);
         if group_depth == 0 && matches!(env, "itemize" | "enumerate") {
-            let _ = append_list(source, body..close, definitions, &mut flows);
+            let _ = append_list(source, body..close, definitions, &mut flows, env == "itemize");
         } else if env == "minipage" {
             let args = source[body..close].trim_start();
             let mut width = close - args.len();
@@ -845,7 +849,7 @@ pub fn inline_paragraphs(source: &str, flow: &InlineFlow) -> Vec<InlineFlow> {
         let text: String=pieces.iter().map(|piece|piece.text.as_str()).collect();
         (!text.trim().is_empty() && text.len()<=4096 && !text.contains('\n'))
             .then(||InlineFlow{partial_start:flow.partial_start && range.start==flow.range.start,
-                range,text,heading:None,list_item:false,pieces:pieces.to_vec(),hard_lines:false})
+                range,text,heading:None,list_item:false,bullet_item:false,pieces:pieces.to_vec(),hard_lines:false})
     }).collect()
 }
 
@@ -864,7 +868,7 @@ pub fn inline_paragraph_range(source: &str, flow: &InlineFlow, range: Range<usiz
     let joined = parts.iter().map(|part| part.text.as_str()).collect::<Vec<_>>().join("\n");
     (text == joined && text.len() <= 4096 && parts.len() <= 24)
         .then_some(InlineFlow { partial_start: flow.partial_start && range.start == flow.range.start,
-            range, text, heading: None, list_item: false, pieces, hard_lines: false })
+            range, text, heading: None, list_item: false, bullet_item: false, pieces, hard_lines: false })
 }
 
 fn literal_inputs<'a>(source: &str, range: Range<usize>, sources: &'a crate::document::Sources) -> Vec<(usize,&'a str)> {
@@ -1324,11 +1328,90 @@ fn literal_format_piece(source: &str, rendered: &str) -> bool {
             && escape_text(rendered) == source)
 }
 
+pub fn is_editable_plain_bullet(source: &str, flow: &InlineFlow) -> bool {
+    flow.bullet_item && source.get(flow.range.clone()) == Some(&flow.text)
+        && !flow.text.contains(['\n', '\t'])
+}
+
+/// Split the editable body of an ordinary bullet into two source items.
+pub fn split_inline_bullet(
+    source: &str, flow: &InlineFlow, draft: &str,
+) -> Result<(String, Range<usize>)> {
+    if !is_editable_plain_bullet(source, flow) {
+        return Err("Use the source editor to split this list item.".into());
+    }
+    let (left, right) = draft.split_once('\n').ok_or("Choose where to split the bullet item.")?;
+    if right.contains('\n') || left.len().checked_add(right.len()) != Some(flow.text.len())
+        || !flow.text.starts_with(left) || !flow.text.ends_with(right)
+    {
+        return Err("The requested split does not match the item text.".into());
+    }
+    let left = left.trim_end_matches(' ');
+    let right = right.trim_start_matches(' ');
+    if left.is_empty() || right.is_empty() || right.starts_with('[') {
+        return Err("Choose a split that leaves plain text in both bullet items.".into());
+    }
+    let line_ending = if source.contains("\r\n") { "\r\n" } else { "\n" };
+    let line = source[..flow.range.start].rsplit('\n').next().unwrap_or_default();
+    let indent = &line[..line.len() - line.trim_start_matches([' ', '\t']).len()];
+    let insertion = format!("{line_ending}{indent}\\item ");
+    let mut updated = source.to_owned();
+    updated.replace_range(
+        flow.range.start + left.len()..flow.range.end-right.len(),
+        &insertion,
+    );
+    let end = flow.range.start + left.len() + insertion.len() + right.len();
+    Ok((updated, flow.range.start..end))
+}
+
+/// Join two adjacent ordinary bullets, preserving the first item's metadata.
+pub fn join_inline_bullets(
+    source: &str, first: &InlineFlow, second: &InlineFlow,
+) -> Result<(String, Range<usize>)> {
+    let gap = source.get(first.range.end..second.range.start).unwrap_or_default();
+    let (before, after) = gap.split_once(r"\item").unwrap_or_default();
+    // Only the second item's plain separator can disappear. A command,
+    // comment, optional label, or reference label belongs to the source.
+    if !is_editable_plain_bullet(source, first) || !is_editable_plain_bullet(source, second)
+        || before.is_empty() || after.is_empty()
+        || ![before, after].iter().all(|part| part.bytes().all(|ch| matches!(ch, b' ' | b'\t' | b'\r' | b'\n')))
+    {
+        return Err("Join neighboring plain bullets without an intervening command or reference label.".into());
+    }
+    let mut updated = source.to_owned();
+    updated.replace_range(first.range.end..second.range.start, " ");
+    let end = first.range.end + 1 + second.text.len();
+    Ok((updated, first.range.start..end))
+}
+
 /// Applies display edits while leaving source-only formatting and untouched separators in place.
 pub fn edit_inline_flow(
     source: &str,
     flow: &InlineFlow,
     draft: &str,
+) -> Result<(String, Range<usize>)> {
+    edit_inline_flow_with_breaks(source, flow, draft, false)
+}
+
+/// Insert one explicit line break within the same source paragraph.
+pub fn insert_inline_soft_break(
+    source: &str, flow: &InlineFlow, draft: &str,
+) -> Result<(String, Range<usize>)> {
+    if flow.heading.is_some() || flow.list_item {
+        return Err("This passage needs its own line-break command.".into());
+    }
+    let changes = differences(&flow.text, draft);
+    let added_breaks: usize = changes.iter().map(|(_, text)| text.matches('\n').count()).sum();
+    if added_breaks != 1 || changes.iter().any(|(range, _)| flow.text[range.clone()].contains('\n'))
+        || draft.split('\n').any(|line| line.trim().is_empty())
+    {
+        return Err("An explicit line break needs text on both sides.".into());
+    }
+    edit_inline_flow_with_breaks(source, flow, draft, true)
+}
+
+fn edit_inline_flow_with_breaks(
+    source: &str, flow: &InlineFlow, draft: &str, explicit_break: bool,
 ) -> Result<(String, Range<usize>)> {
     if draft.len() > 4096
         || draft.split('\n').count() > 24
@@ -1404,7 +1487,7 @@ pub fn edit_inline_flow(
             if starts_with_empty_line {
                 replacement.push_str(EMPTY_LINE);
             }
-            replacement.push_str(&encode(&value, flow.hard_lines || flow.list_item, line_ending));
+            replacement.push_str(&encode(&value, explicit_break || flow.hard_lines || flow.list_item, line_ending));
             if ends_with_empty_line {
                 replacement.push_str(EMPTY_LINE);
             }
@@ -1884,4 +1967,22 @@ mod heading_flow_tests {
         assert_eq!(flows[0].1.text, "Chapter detail");
         assert!(flows[0].1.heading.is_some());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn adjacent_plain_bullets_join_without_removing_reference_labels() {
+    let original = "\\documentclass{article}\r\n\\begin{document}\r\n\\begin{itemize}\r\n  \\item\\label{keep:first} First sentence.\r\n  \\item Second sentence.\r\n  \\item Third.\r\n\\end{itemize}\r\n\\end{document}\r\n";
+    let joined = original.replace(".\r\n  \\item Second", ". Second");
+    let bullets: Vec<_> = inline_flows(original).into_iter().filter(|flow| flow.bullet_item).collect();
+    let (updated, range) = join_inline_bullets(original, &bullets[0], &bullets[1]).unwrap();
+    assert_eq!(updated, joined);
+    assert_eq!(&updated[range], "First sentence. Second sentence.");
+    assert!(join_inline_bullets(original, &bullets[0], &bullets[2]).is_err());
+    let tagged = original.replace(r"\item Second", r"\item\label{keep:second} Second");
+    let bullets: Vec<_> = inline_flows(&tagged).into_iter().filter(|flow| flow.bullet_item).collect();
+    assert!(join_inline_bullets(&tagged, &bullets[0], &bullets[1]).is_err());
+    let numbered = original.replace("{itemize}", "{enumerate}");
+    let entries: Vec<_> = inline_flows(&numbered).into_iter().filter(|flow| flow.list_item).collect();
+    assert!(join_inline_bullets(&numbered, &entries[0], &entries[1]).is_err());
 }

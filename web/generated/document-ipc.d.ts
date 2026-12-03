@@ -114,7 +114,7 @@ export type Draft = { id: string, project: string, main: string, revision: numbe
 
 export type Inventory = { drafts: Array<Draft>, errors: Array<string>, };
 
-export type Project = { id: string, name: string, main: string, sources: { [key in string]?: string }, recoveries: Array<PendingSave>, recovery_error: string | null, restored: boolean, draft_warning: string | null, source_only: boolean, };
+export type Project = { id: string, name: string, main: string, sources: { [key in string]?: string }, recoveries: Array<PendingSave>, recovery_error: string | null, restored: boolean, draft_warning: string | null, source_only: boolean, workspace_key?: string, };
 
 export type ProjectProfile = { schema: number, main: string, engine: string, };
 
@@ -162,7 +162,7 @@ export type InlineFlowView = { file: string, primary: InlineRangeView, paragraph
 
 export type InlineProjectRequest = { main: string, sources: { [key in string]?: string }, };
 
-export type InlineRangeView = { range: [number, number], expected: string, text: string, partial_start?: boolean, literal_text?: string, numbered_heading?: boolean, list_item?: boolean, };
+export type InlineRangeView = { range: [number, number], expected: string, text: string, partial_start?: boolean, literal_text?: string, numbered_heading?: boolean, list_item?: boolean, ordinary_bullet?: boolean, };
 
 export type EmptyRequest = Record<string, never>;
 
@@ -291,8 +291,8 @@ export interface WorkspaceRequests {
 
 export interface WorkspaceReplies {
   startup_project_path: string | null;
-  open_project: { id: string, name: string, main: string, sources: { [key in string]?: string }, recoveries: Array<PendingSave>, recovery_error: string | null, restored: boolean, draft_warning: string | null, source_only: boolean, };
-  open_recent: { id: string, name: string, main: string, sources: { [key in string]?: string }, recoveries: Array<PendingSave>, recovery_error: string | null, restored: boolean, draft_warning: string | null, source_only: boolean, };
+  open_project: { id: string, name: string, main: string, sources: { [key in string]?: string }, recoveries: Array<PendingSave>, recovery_error: string | null, restored: boolean, draft_warning: string | null, source_only: boolean, workspace_key?: string, };
+  open_recent: { id: string, name: string, main: string, sources: { [key in string]?: string }, recoveries: Array<PendingSave>, recovery_error: string | null, restored: boolean, draft_warning: string | null, source_only: boolean, workspace_key?: string, };
   recent_projects: Array<{ path: string, name: string, main: string, engine: string, opened: number, }>;
   create_project: { path: string, };
   import_project_archive: { path: string, };
@@ -303,10 +303,10 @@ export interface WorkspaceReplies {
   convert_encoding: { path: string, };
   copy_document: string;
   project_recoveries: Array<{ id: string, state: SaveState, files: Array<string>, }>;
-  recover_document: { id: string, name: string, main: string, sources: { [key in string]?: string }, recoveries: Array<PendingSave>, recovery_error: string | null, restored: boolean, draft_warning: string | null, source_only: boolean, };
+  recover_document: { id: string, name: string, main: string, sources: { [key in string]?: string }, recoveries: Array<PendingSave>, recovery_error: string | null, restored: boolean, draft_warning: string | null, source_only: boolean, workspace_key?: string, };
   discard_document_recovery: Array<{ id: string, state: SaveState, files: Array<string>, }>;
   typing_drafts: { drafts: Array<Draft>, errors: Array<string>, };
-  open_typing_draft: { id: string, name: string, main: string, sources: { [key in string]?: string }, recoveries: Array<PendingSave>, recovery_error: string | null, restored: boolean, draft_warning: string | null, source_only: boolean, };
+  open_typing_draft: { id: string, name: string, main: string, sources: { [key in string]?: string }, recoveries: Array<PendingSave>, recovery_error: string | null, restored: boolean, draft_warning: string | null, source_only: boolean, workspace_key?: string, };
   discard_typing_draft: { drafts: Array<Draft>, errors: Array<string>, };
   close_document: { warning: string | null, };
   mark_clean_exit: null;

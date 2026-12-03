@@ -537,7 +537,18 @@ impl Backend {
         if !["preview", "visual", "export"].contains(&purpose) {
             return Err("Unknown build purpose".into());
         }
-        let lease = self.scheduler.request_sequence(id, sequence)?.acquire()?;
+        let ticket = {
+            let docs = self.documents.lock().map_err(fail)?;
+            let slot = docs.get(id).ok_or("Reopen this project")?;
+            if slot.session.revision() != Revision(revision) {
+                return Err("The source changed before compilation started".into());
+            }
+            if token.is_some_and(|token| !slot.pending.contains_key(token)) {
+                return Err("The visual candidate is no longer current".into());
+            }
+            self.scheduler.request_sequence(id, sequence)?
+        };
+        let lease = ticket.acquire()?;
         let (request, plan) = {
             let mut docs = self.documents.lock().map_err(fail)?;
             let slot = docs.get_mut(id).ok_or("Reopen this project")?;

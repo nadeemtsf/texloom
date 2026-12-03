@@ -6,6 +6,7 @@
 <nav class="workspace-nav" aria-label="Workspace">
   <button id="home-tab" aria-pressed="true">Home</button>
   <button id="editor-tab" class="hidden" aria-pressed="false" disabled>Back to editor</button>
+  <div id="project-tabs" role="group" aria-label="Open projects" aria-keyshortcuts="Control+PageUp Control+PageDown Control+W"></div>
 </nav>
 <div id="workspace-toolbar" class="workspace-toolbar hidden"><span id="project-name">Document studio</span><span id="status" role="status">Starting…</span><div class="spacer"></div><select id="engine" aria-label="LaTeX engine"><option value="auto">Auto detect</option><option value="pdflatex">pdfLaTeX</option><option value="xelatex">XeLaTeX</option><option value="lualatex">LuaLaTeX</option></select><button id="open">Open project</button><button id="projects">Projects</button><button id="save">Save</button><button id="save-copy" class="hidden" title="Save the editor version in a new project folder">Save a copy</button><button id="recover-save" class="hidden">Recover Save</button><button id="compile" class="primary">Compile</button><button id="cancel-compile" disabled>Cancel compile</button><button id="export">Export PDF</button></div></header>
 <section id="home-page" class="home-page" aria-labelledby="home-title">
@@ -47,7 +48,8 @@
 <dialog id="unsaved-close-dialog" aria-labelledby="unsaved-close-title">
   <form method="dialog">
     <h2 id="unsaved-close-title">Save changes before closing?</h2>
-    <p>Discarding closes the window and drops unsaved edits.</p>
+    <p id="unsaved-close-project"></p>
+    <p>Discarding drops unsaved edits to this project.</p>
     <div class="object-actions">
       <button value="cancel" autofocus>Cancel</button>
       <button value="discard">Discard changes</button>

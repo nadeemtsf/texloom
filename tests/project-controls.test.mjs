@@ -10,7 +10,25 @@ function setup(){const elements=new Map(),calls=[],notices=[];
   confirm:async()=>false,open:async()=>null,save:async()=>null,adopt:async project=>{state.project=project},compile:async()=>calls.push('compile'),notify:text=>notices.push(text),cursor:()=>({file:'main.tex',source:'Original',selection:[0,0]}),insertImage:async()=>calls.push('insert')};
  const controls=new ProjectControls(options);return {controls,state,elements,calls,notices,options,locked:()=>!!state.saving};
 }
-test('opening a path retains dirty work when switching is declined',async()=>{const t=setup();t.controls.isDirty=()=>true;t.elements.get('project-path').value='C:/fixture/main.tex';await t.controls.openPath();assert.equal(t.state.project.id,'p');assert.deepEqual(t.calls,['flush']);assert.equal(t.locked(),false)});
+test('opening another project delegates adoption without discarding the existing draft',async()=>{
+ const t=setup();
+ t.state.sources['main.tex']='Unsaved source';
+ const original=t.state.project;
+ t.controls.isDirty=()=>true;
+ t.controls.confirm=async()=>assert.fail('Tabbed opening does not ask to discard the current project');
+ let parked;
+ t.controls.adopt=async project=>{
+   parked={project:t.state.project,sources:{...t.state.sources}};
+   t.state.project=project;
+ };
+ t.elements.get('project-path').value='C:/fixture/main.tex';
+ await t.controls.openPath();
+ assert.equal(parked.project,original);
+ assert.equal(parked.sources['main.tex'],'Unsaved source');
+ assert.equal(t.state.project.id,'new');
+ assert.equal(t.locked(),false);
+});
+
 
 test('a second project switch cannot join an in-flight source flush',async()=>{
  const t=setup();let release;

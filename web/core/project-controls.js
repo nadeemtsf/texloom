@@ -44,11 +44,11 @@ export class ProjectControls {
   canCompileOpened(project){return !!project&&!project.source_only&&!project.restored&&!project.recovery_error&&!project.recoveries?.length&&typeof project.main==='string'&&project.main.endsWith('.tex');}
   async switchProject(load,{compileOnOpen=false}={}) {
     this.ready();
-    this.lock();let project=null,adopted=false,client=null,shouldCompile=false;
+    this.lock();let project=null,adopted=false,reused=false,client=null,shouldCompile=false;
     try{
       await this.flush();
-      if(this.isDirty()&&!await this.confirm('Open another project and discard the current unsaved editor version? Save a copy first to retain it.',{title:'Unsaved source',kind:'warning'}))return;
-      project=await load();shouldCompile=compileOnOpen&&this.canCompileOpened(project);await this.adopt(project,{compileOnOpen:shouldCompile});adopted=this.getState().project?.id===project.id;
+      project=await load();shouldCompile=compileOnOpen&&this.canCompileOpened(project);reused=await this.adopt(project,{compileOnOpen:shouldCompile})===true;adopted=reused||this.getState().project?.id===project.id;
+      if(reused)shouldCompile=false;
       client=this.getState().client;
       if(!adopted)throw Error('The project could not be displayed.');this.$('project-dialog').close();this.$('encoding-dialog').close();
     }finally{if(project&&!adopted)await this.invoke('close_document',{projectId:project.id}).catch(()=>{});this.unlock()}
@@ -57,7 +57,7 @@ export class ProjectControls {
       // released before compilation. Never compile a replacement project.
       const current=this.getState();
       if(current.project?.id===project.id&&current.client===client&&this.canCompileOpened(project))await this.compile('manual');
-    }else if(adopted&&!project.source_only)this.notify('Project source opened. Review it, then choose Compile to build its PDF.');
+    }else if(adopted&&!reused&&!project.source_only)this.notify('Project source opened. Review it, then choose Compile to build its PDF.');
   }
   openPath(){const path=this.path();return this.switchProject(()=>this.invoke('open_project',{path}),{compileOnOpen:true});}
   async chooseParent(){this.ready();const parent=await this.open({directory:true,multiple:false,title:'Choose a parent folder for a new project'});if(typeof parent==='string')this.$('project-parent').value=parent;}

@@ -206,7 +206,7 @@ pub fn fixtures() -> Value {
                 main: "main.tex".into(), engine: "auto".into(), can_undo: true, can_redo: false,
                 selection: Some(selection()), recovery: protection(8) } },
         "close_reply": CloseReply { warning: None },
-        "project": Project {id:"project".into(),name:"Fixture".into(),main:"main.tex".into(),sources:BTreeMap::from([("main.tex".into(),"\u{feff}A\r\n\u{1f600}\r\n".into())]),recoveries:vec![],recovery_error:None,restored:false,draft_warning:None,source_only:false},
+        "project": Project {id:"project".into(),name:"Fixture".into(),main:"main.tex".into(),sources:BTreeMap::from([("main.tex".into(),"\u{feff}A\r\n\u{1f600}\r\n".into())]),recoveries:vec![],recovery_error:None,restored:false,draft_warning:None,source_only:false,workspace_key:None},
         "pending_saves": vec![texloom_build::persistence::PendingSave{id:"b".repeat(32),state:texloom_build::persistence::SaveState::Committing,files:vec!["main.tex".into()]}],
         "inventory":texloom_build::recovery::Inventory{drafts:vec![texloom_build::recovery::Draft{id:"a".repeat(32),project:"C:/Fixture".into(),main:"main.tex".into(),revision:7,source_bytes:32,files:2,warning:None}],errors:vec![]},
         "adapter_controls":crate::service::describe_adapters("\\includegraphics[width=2cm]{image.png}\n\\vspace{2mm}").unwrap(),
