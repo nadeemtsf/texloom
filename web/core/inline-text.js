@@ -99,8 +99,8 @@ function matchRows(lines,rendered,source,first,title=null){
   return null;
 }
 
-const listLabel=/^(?:\d+\.|[•·∙‧▪◦–−∗])$/u;
-const joinedListLabel=/^(\s*(?:\d+\.|[•·∙‧▪◦–−∗])\s+)(\S[\s\S]*)$/u;
+const listLabel=/^(?:\d+\.|[•·∙‧▪◦–−∗\u0088])$/u;
+const joinedListLabel=/^(\s*(?:\d+\.|[•·∙‧▪◦–−∗\u0088])\s+)(\S[\s\S]*)$/u;
 
 function withoutLeadingLabel(line,measure){
   const counter=line.runs?.[0];
@@ -253,7 +253,8 @@ export function buildInlineIndex(view, groups, sources, measure=null) {
     const {rows,text,literalPunctuation}=earliest[i];
     const entry={file,kind:'source',start:flow.range[0],end:flow.range[1],content:flow.expected,
       expected_source:sources[file],text,rows,page:rows[0].line.page,literalPunctuation,
-      ...(flow.list_item ? {listItem:true} : {})};
+      ...(flow.list_item ? {listItem:true} : {}),
+      ...(flow.ordinary_bullet ? {ordinaryBullet:true} : {})};
     // A page break can split a source flow, but adjacent paragraphs on either
     // page still share an editable passage when both mappings are unique.
     const previous=entries.at(-1);
@@ -293,6 +294,36 @@ export function findInlineFlow(view,policy) {
   if(entry && entry.text===policy.text)
     return {page:view.pages.find(p=>p.number===entry.page),rows:entry.rows,entry};
   throw Error('The typeset result could not be matched to the edited passage.');
+}
+
+// Only transfer an insertion at the split point. The rest of the draft
+// still refers to the original item until the private compile has finished.
+export function insertedAtInlineChange(original, draft, at) {
+  const before = original.slice(0, at), after = original.slice(at);
+  if (draft.length < original.length || !draft.startsWith(before) || !draft.endsWith(after))
+    return null;
+  return draft.slice(at, draft.length - after.length);
+}
+
+export function precedingBullet(index, entry) {
+  const position = index.entries.indexOf(entry);
+  const first = position > 0 ? index.entries[position - 1] : null;
+  if (!first?.ordinaryBullet || !entry.ordinaryBullet || first.file !== entry.file || first.page !== entry.page
+      || first.expected_source !== entry.expected_source
+      || first.content !== first.text || entry.content !== entry.text)
+    return null;
+  const read = sourceReader(entry.expected_source);
+  if (!/^[ \t\r\n]+\\item[ \t\r\n]+$/u.test(read(first.end, entry.start))) return null;
+  return {first, selection:{...first, end:entry.end, content:read(first.start,entry.end)}};
+}
+
+export function findSplitBullet(view, policy) {
+  const {entry} = findInlineFlow(view, policy);
+  const second = view.inlineIndex.bySource.get(policy.file)?.get(policy.secondStart);
+  if (entry.ordinaryBullet && second?.ordinaryBullet && second.page === entry.page
+      && second.file === entry.file && second.text === policy.second)
+    return {page:view.pages.find(page=>page.number===second.page), entry:second};
+  throw Error('Both bullet items need a unique mapping on the same page.');
 }
 
 export function measuredCaretStops(line,measure) {

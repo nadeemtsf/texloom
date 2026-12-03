@@ -68,6 +68,7 @@ enum Policy {
         list_item: bool,
         style_change: bool,
         heading_format: Option<bool>,
+        bullet_labels: Option<(usize, usize)>,
     },
 }
 /// Retained only inside the pending native transaction. Artifacts are pinned
@@ -171,7 +172,7 @@ impl Plan {
                 if request.sources != *before || request.main != main {
                     return Err("The visual request does not match the current document".into());
                 }
-                if request.action == "edit_plain_flow" {
+                if matches!(request.action.as_str(), "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break") {
                     // The marker is private to this project session. Reusing its
                     // spelling lets the next edit request the exact same bytes.
                     request.id = format!("inline-{}", baseline.project_id);
@@ -183,8 +184,8 @@ impl Plan {
                         original_order: plan.original_order, new_order: plan.new_order,
                         before_probe: plan.before_probe, after_probe: plan.after_probe,
                     })
-                } else if matches!(request.action.as_str(), "replace_source" | "append_paragraph" | "move_source" | "edit_plain_flow") {
-                    let origin = (request.action == "edit_plain_flow").then(|| {
+                } else if matches!(request.action.as_str(), "replace_source" | "append_paragraph" | "move_source" | "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break") {
+                    let origin = (matches!(request.action.as_str(), "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break")).then(|| {
                         request.inline_origin.clone().ok_or("The edit needs a location in the displayed PDF")
                     }).transpose()?;
                     let plan = visual::plan_direct_text(&request)?;
@@ -213,6 +214,7 @@ impl Plan {
                         list_item: plan.list_item,
                         style_change: request.inline_format.is_some(),
                         heading_format: plan.heading_format,
+                        bullet_labels: plan.bullet_labels,
                     }};
                     (plan.sources, policy)
                 } else {
@@ -346,6 +348,12 @@ impl InlineOriginEvidence {
     }
 }
 
+fn is_rendered_bullet_label(text: &str) -> bool {
+    let mut characters = text.chars();
+    characters.next().is_some_and(|value| characters.next().is_none()
+        && verification::is_supported_bullet_label(value))
+}
+
 fn exclude_list_label(glyphs: &mut [verification::Glyph]) -> Result<Rect> {
     // The proof starts before TeX's generated label to preserve paragraph
     // layout. Keep that label in the protected, unedited evidence.
@@ -369,7 +377,7 @@ fn exclude_list_label(glyphs: &mut [verification::Glyph]) -> Result<Rect> {
         if !period {
             return Err("The numbered item has an unsupported label".into());
         }
-    } else if !matches!(first.text.as_str(), "•" | "·" | "∙" | "‧" | "▪" | "◦" | "–" | "−" | "∗") {
+    } else if !is_rendered_bullet_label(&first.text) {
         return Err("The bullet item has an unsupported label".into());
     }
     first.target = false;
@@ -379,6 +387,42 @@ fn exclude_list_label(glyphs: &mut [verification::Glyph]) -> Result<Rect> {
     Ok(label)
 }
 
+
+// A split or join preserves the ordered body glyphs on the same page. The
+// only label that can change is a second bullet aligned with the first.
+fn bullet_body_evidence(
+    glyphs: &[verification::Glyph], label: Rect, page: usize, expected_labels: usize,
+) -> Result<String> {
+    let mut matching_labels = glyphs.iter().filter(|glyph| {
+        let bounds = glyph.bounds;
+        !glyph.target && glyph.page == page
+            && is_rendered_bullet_label(&glyph.text)
+            && [bounds.x, bounds.y, bounds.width, bounds.height].map(f64::to_bits)
+                == [label.x, label.y, label.width, label.height].map(f64::to_bits)
+    });
+    let original = matching_labels.next().filter(|_| matching_labels.next().is_none())
+        .ok_or("The original bullet label is missing or ambiguous")?;
+    let target = glyphs.iter().filter(|glyph| glyph.target);
+    let mut labels = 1;
+    let mut body = String::new();
+    for glyph in target {
+        if glyph.page != original.page {
+            return Err("Changing bullets across pages needs a separate verification policy.".into());
+        }
+        if (glyph.bounds.x - label.x).abs() <= 1.0 && glyph.text == original.text {
+            if glyph.bounds.y <= label.y || body.is_empty() {
+                return Err("The second bullet is not below the first.".into());
+            }
+            labels += 1;
+        } else {
+            body.push_str(&glyph.text);
+        }
+    }
+    if labels != expected_labels || body.is_empty() {
+        return Err("The edit did not produce the expected ordinary bullets.".into());
+    }
+    Ok(body)
+}
 
 fn protect_heading_number(glyphs: &mut [verification::Glyph]) -> Result<Rect> {
     let mut prefix = glyphs.iter_mut().filter(|glyph| glyph.target);
@@ -481,6 +525,7 @@ struct InlineEvidence {
     target_page_raster: Option<(usize, verification::RasterDigest)>,
     heading_format: Option<bool>,
     heading_proof: Vec<Fingerprint>,
+    bullet_body: Option<(usize, String)>,
 }
 fn heading_window_fingerprint(
     ordinary: &CheckedInspection<verification::RasterDigest>,
@@ -682,7 +727,8 @@ impl Backend {
     /// unmarked build before granting source authority.
     fn inline_evidence(&self,base:&Build,probe:Option<(&Build,&str)>,
                        origin:Option<&visual::InlineOrigin>,list_item:bool,
-                       heading_format: Option<bool>, retained_markers: &[&str],cancel:&Cancellation) -> Result<InlineEvidence> {
+                       heading_format: Option<bool>, bullet_labels: Option<usize>,
+                       retained_markers: &[&str],cancel:&Cancellation) -> Result<InlineEvidence> {
         const BATCH:usize=4;
         let verifier=self.verifier.as_ref().ok_or("Layout verification is unavailable in this build")?
             .as_ref().map_err(Clone::clone)?;
@@ -731,6 +777,11 @@ impl Backend {
                         evidence.target_page_raster = Some((page, raster.pixels.clone()));
                     }
                     if let Some(origin) = origin { evidence.verify_origin(origin)?; }
+                    if let Some(labels) = bullet_labels {
+                        let label = label.ok_or("Missing ordinary bullet label")?;
+                        let page = evidence.origin.as_ref().ok_or("Missing bullet position")?.page;
+                        evidence.bullet_body = Some((page, bullet_body_evidence(&marked.view.glyphs, label, page - start - 1, labels)?));
+                    }
                 }
                 evidence.graphics+=marked.view.graphics.len();
                 if !retained_markers.is_empty() {
@@ -1015,7 +1066,7 @@ impl Backend {
                 });
                 private_builds.push(before);
             }
-            Policy::DirectText { marker, retained_markers, before_probe, after_probe, origin: Some(origin), list_item, style_change, heading_format, .. } => {
+            Policy::DirectText { marker, retained_markers, before_probe, after_probe, origin: Some(origin), list_item, style_change, heading_format, bullet_labels, .. } => {
                 let retained_markers: Vec<_> = retained_markers.iter().map(String::as_str).collect();
                 let sources = before_probe.as_ref().ok_or("The inline edit is missing its source proof")?;
                 let retained = matching_inline_probe(&plan.baseline, marker, sources, &request.main);
@@ -1025,14 +1076,14 @@ impl Backend {
                 };
                 same_recipe(&plan.baseline, &probe)?;
                 let verify_before = || -> Result<Arc<InlineEvidence>> {
-                    if let Some(evidence) = retained.and_then(|probe| probe.evidence.as_ref()).filter(|evidence| evidence.heading_format == *heading_format) {
+                    if let Some(evidence) = retained.and_then(|probe| probe.evidence.as_ref()).filter(|evidence| bullet_labels.is_none() && evidence.heading_format == *heading_format) {
                         lease.cancel.check()?;
                         plan.baseline.receipt.verify()?;
                         evidence.verify_origin(origin)?;
                         return Ok(Arc::clone(evidence));
                     }
                     self.inline_evidence(
-                        &plan.baseline, Some((&probe, marker)), Some(origin), *list_item, *heading_format, &retained_markers, &lease.cancel,
+                        &plan.baseline, Some((&probe, marker)), Some(origin), *list_item, *heading_format, bullet_labels.map(|(before, _)| before), &retained_markers, &lease.cancel,
                     ).map(Arc::new)
                 };
                 let (before, next) = if let Some(sources) = after_probe {
@@ -1065,11 +1116,14 @@ impl Backend {
                 }
                 let after = self.inline_evidence(
                     &build, next.as_ref().map(|probe| (probe.as_ref(), marker.as_str())), None,
-                    *list_item, *heading_format, &retained_markers, &lease.cancel,
+                    *list_item, *heading_format, bullet_labels.map(|(_, after)| after), &retained_markers, &lease.cancel,
                 )?;
                 if before.outside != after.outside || before.graphics != after.graphics
                     || before.protected_graphics != after.protected_graphics {
                     return Err("Text or graphics outside the edited passage changed".into());
+                }
+                if bullet_labels.is_some() && (before.bullet_body.is_none() || before.bullet_body != after.bullet_body) {
+                    return Err("The bullet edit changed the typeset text or moved it to another page.".into());
                 }
                 if before.heading_proof != after.heading_proof {
                     return Err("The heading style changed surrounding layout or PDF bookmarks".into());
@@ -1083,7 +1137,7 @@ impl Backend {
                 inline_probe = next.map(|build| RetainedInlineProbe {
                     build,
                     marker: marker.clone(),
-                    evidence: after.can_retain().then(|| Arc::new(after)),
+                    evidence: (bullet_labels.is_none() && after.can_retain()).then(|| Arc::new(after)),
                     underline_reference: None,
                 });
             }

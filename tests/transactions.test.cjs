@@ -20,6 +20,7 @@ async function setup({tracing=false,presentation=false}={}){
  const {acceptUnverifiedPreview}=await import('../web/core/build-protocol.js');
  const {ProjectControls,renderProjectRecents}=await import('../web/core/project-controls.js');
  const {HomeLauncher}=await import('../web/core/home-launcher.js');
+ const {canParkProject,ProjectSessions}=await import('../web/core/project-sessions.js');
  const {PDFSearch}=await import('../web/core/pdf-search.js');
  const {SetupHelp}=await import('../web/core/setup-help.js');
  const {installPerformanceDiagnostics,performanceOutcome}=await import('../web/core/performance-diagnostics.js');
@@ -38,8 +39,8 @@ async function setup({tracing=false,presentation=false}={}){
  const context=vm.createContext({
   createCompileInvoke,startPDFWorker,PreliminaryPreview,PreliminaryPDFSurface,renderPreliminaryPDF,acceptUnverifiedPreview,
   capturePDFScrollAnchor:()=>null,Channel:class{constructor(callback){this.onmessage=callback}},
-  InlineSurface:class { constructor(element){this.element=element}get value(){return this.element.value}initialize(entry){this.element.value=entry.text}position(){}drawSelection(){}clearSelection(){}refresh(){}dispose(){}offsetAt(row,x){return row.offsets[inlineText.caretOffset(row.stops,x)]}select(i){this.element.range=[i,i]}insert(s){const el=this.element,pos=el.range[0];el.value=el.value.slice(0,pos)+s+el.value.slice(el.range[1]);this.select(pos+s.length);el.oninput({})}},
-  ...transactions,...selectionProof,...inlineText,bindPDFScrolling,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,validateSelectionProbe:(...args)=>control.prove?control.prove(...args):selectionProof.validateSelectionProbe(...args),DocumentClient,editorText,sameSources,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,renderProjectRecents,HomeLauncher,PDFSearch,SetupHelp,installPerformanceDiagnostics,performanceOutcome,initialSnapshot:native.snapshot(),inside:()=>true,PDFPageView:class{},EventBus:class{},SimpleLinkService:class{},self:{},EditorWorker:class{},pdfWorkerURL:'test-worker',
+  InlineSurface:class { constructor(element){this.element=element}get value(){return this.element.value}initialize(entry){this.element.value=entry.text}position(){}adoptPage(){}drawSelection(){}clearSelection(){}refresh(){}dispose(){}offsetAt(row,x){return row.offsets[inlineText.caretOffset(row.stops,x)]}select(i){this.element.range=[i,i]}insert(s){const el=this.element,pos=el.range[0];el.value=el.value.slice(0,pos)+s+el.value.slice(el.range[1]);this.select(pos+s.length);el.oninput({})}},
+  ...transactions,...selectionProof,...inlineText,bindPDFScrolling,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,validateSelectionProbe:(...args)=>control.prove?control.prove(...args):selectionProof.validateSelectionProbe(...args),DocumentClient,editorText,sameSources,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,renderProjectRecents,HomeLauncher,canParkProject,ProjectSessions,PDFSearch,SetupHelp,installPerformanceDiagnostics,performanceOutcome,initialSnapshot:native.snapshot(),inside:()=>true,PDFPageView:class{},EventBus:class{},SimpleLinkService:class{},self:{},EditorWorker:class{},pdfWorkerURL:'test-worker',
   CanvasController:class{clear(){}bind(){}selectObject(){}},
   monaco:{languages:{register(){},setMonarchTokensProvider(){},setLanguageConfiguration(){}},editor:{defineTheme(){},createModel:()=>model,create:()=>editor,EndOfLineSequence:{LF:0}},KeyMod:{CtrlCmd:1,Shift:2},KeyCode:{KeyS:1,Enter:2,KeyZ:3,KeyY:4}},
   pdfjs:{GlobalWorkerOptions:{}},structuredClone,AbortController,crypto:require('node:crypto').webcrypto,
@@ -55,7 +56,7 @@ async function setup({tracing=false,presentation=false}={}){
  script=script.replace(/\nvoid launchApp\(\);\s*$/,'\n');vm.runInContext(script,context);
  const run=s=>vm.runInContext(s,context);
  run("state.project={id:'test',main:'main.tex'};state.compileApproved=true;state.sources={'main.tex':'Original source','custom.sty':'Style source'};state.saved=structuredClone(state.sources);state.file='main.tex';state.revision=0;state.compiled=0;state.result={build_id:'last-good'};state.view={pageCount:1,pages:[],scale:1,prepareSelectionProof:async()=>{}};syncEditor=()=>{};publishPrepared=(prepared,result)=>{state.pdf=prepared.pdf;state.result=result;state.compiled=state.revision};");
- run("state.client=new DocumentClient(invoke,'test',initialSnapshot,{changed:acceptDocument,failed:syncFailed});");
+ run("state.client=new DocumentClient(invoke,'test',initialSnapshot,{changed:acceptDocument,failed:syncFailed});projectSessions.remember(state.project,state.client);");
  return {run,control,native,model,composition,elements};
 }
 
@@ -466,6 +467,73 @@ test('Shift+Enter inserts a line break inside a PDF list item', async()=>{
  assert.deepEqual(ranges,[[6,0,5]]);
 });
 
+test('Enter sends a collapsed bullet caret through the structural draft lane', async()=>{
+ const t=await setup(), forwarded=[];
+ t.run("$('auto').checked=true");
+ const literal='A short bullet.';
+ const context={entry:{listItem:true,ordinaryBullet:true,text:literal},surface:{
+   value:literal,selection:{anchor:7,head:7},caretBoundaries:null,
+   insert(text){this.value=this.value.slice(0,7)+text+this.value.slice(7);}
+ }};
+ t.run('(spy)=>{flushInlineEdit=spy;}')((target,format,{splitAt})=>{
+   assert.equal(target,context);
+   forwarded.push([format,splitAt]);
+ });
+ const keydown=t.run('inlineKeydown');
+ const event={key:'Enter',preventDefault(){}};
+ keydown(event,context);
+ assert.deepEqual(forwarded,[[null,7]]);
+ context.surface.value='A e\u0301 bullet.';
+ context.surface.selection={anchor:3,head:3};
+ context.surface.caretBoundaries=new Set([0,1,2,4,5,6,7,8,9,10,11,12]);
+ keydown(event,context);
+ assert.equal(forwarded.length,1);
+ context.surface.value=literal;
+ context.surface.caretBoundaries=null;
+ context.surface.selection={anchor:2,head:7};
+ keydown(event,context);
+ t.run("$('auto').checked=false");
+ context.surface.selection={anchor:7,head:7};
+ keydown(event,context);
+ assert.equal(forwarded.length,1);
+ assert.equal(context.pendingSplit.at,7);
+ assert.equal(context.pendingSplit.text,literal);
+ assert.equal(context.surface.value,'A short\n bullet.');
+});
+
+test('Backspace queues a bullet join without compiling and Ctrl+Z cancels the pending join',async()=>{
+ const t=await setup(),join={first:{text:'First.'},selection:{}};
+ const context={entry:{listItem:true,ordinaryBullet:true,text:'Second.'},surface:{
+   value:'Second.',selection:{anchor:0,head:0}
+ }};
+ t.run('(candidate,context)=>{precedingBullet=()=>candidate;inlineSessions.add(context);}')(
+   join,context);
+ t.run("$('auto').checked=false;flushInlineEdit=()=>{throw Error('unexpected compile')}");
+ const keydown=t.run('inlineKeydown');
+ keydown({key:'Backspace',preventDefault(){}},context);
+ assert.equal(context.pendingJoin,join);
+ assert.equal(t.run('hasInlineDrafts()'),true);
+ keydown({key:'z',ctrlKey:true,preventDefault(){}},context);
+ assert.equal(context.pendingJoin,null);
+ assert.equal(t.run('hasInlineDrafts()'),false);
+});
+
+test('Shift+Enter leaves an explicit line break pending with Auto compile off', async()=>{
+ const t=await setup(), inserted=[],ranges=[];
+ t.run("$('auto').checked=false");
+ t.run('flushInlineEdit=()=>{throw Error("unexpected compile");}');
+ const context={entry:{listItem:false},surface:{
+   value:'Quiet prose.',selection:{anchor:5,head:5},
+   rowAt(){return 0;},select(end,row,start){ranges.push([end,row,start]);},
+   insert(value){inserted.push(value);}
+ }};
+ const keydown=t.run('inlineKeydown');
+ keydown({key:'Enter',shiftKey:true,preventDefault(){}},context);
+ assert.deepEqual(ranges,[[6,0,5]]);
+ assert.deepEqual(inserted,['\n']);
+ assert.equal(context.pendingSoftBreak,true);
+});
+
 test('inline style shortcuts send complete selected ranges through the shared draft lane',async()=>{
  const t=await setup(),requests=[];
  const context={entry:{text:'Original source'},surface:{
@@ -872,6 +940,38 @@ test('a stale source-to-PDF failure stays silent after the cursor moves',async()
  assert.equal(t.run("$('toast').textContent"),'The current mapping failed');
 });
 
+test('reopening the same workspace closes only the provisional native project and reuses its tab',async()=>{
+ const t=await setup();
+ const workspace='a'.repeat(64);
+ const existing=t.run('state.project');
+ existing.workspace_key=workspace;
+ existing.name='Open project';
+ const client=t.run('state.client');
+ const opened={id:'temporary',name:existing.name,main:'main.tex',sources:{'main.tex':'Current disk bytes'},
+   recoveries:[],recovery_error:null,restored:false,draft_warning:null,source_only:false,workspace_key:workspace};
+ const calls=[];
+ t.native.invoke=async(name,args)=>{
+   calls.push({name,args});
+   if(name==='open_project')return opened;
+   if(name==='close_document'){
+     if(args.discardRecovery&&args.revision==null)throw Error('A revision is required before discarding a live draft');
+     return {warning:null};
+   }
+   throw Error('Unexpected command '+name);
+ };
+ t.run('homeLauncher.onChanged=()=>{}');
+ t.run("$('project-path').value='Open project/main.tex';$('project-dialog').showModal()");
+ await t.run('projectControls.openPath()');
+ assert.equal(t.run("$('project-dialog').open"),false);
+ assert.equal(t.run('state.project'),existing);
+ assert.equal(t.run('state.client'),client);
+ assert.equal(t.run('projectSessions.items.size'),1);
+ assert.equal(t.run("state.sources['main.tex']"),'Original source');
+ assert.deepEqual(calls.map(({name})=>name),['open_project','close_document']);
+ assert.equal(calls[1].args.projectId,opened.id);
+ assert.equal(calls[1].args.discardRecovery,undefined);
+});
+
 test('compiler profile and history stay with the project while another project is opening',async()=>{
  const t=await setup();
  const before=JSON.stringify(t.native.snapshot());
@@ -1045,7 +1145,7 @@ test('closing with paused PDF typing uses the usual save or discard decision',as
  assert.equal(f.builds(),0);
 });
 
-test('Save with Auto compile off verifies the PDF edit before writing source',async()=>{
+test('Save verifies PDF edits with Auto compile off and preserves active PDF typing',async()=>{
  const f=await pausedPDFDraft();
  f.auto.checked=false;
  f.edit('Save this edit');
@@ -1061,6 +1161,16 @@ test('Save with Auto compile off verifies the PDF edit before writing source',as
  assert.equal(f.builds(),1);
  assert.equal(saved.sources['main.tex'],'Save this edit');
  assert.equal(f.t.native.history.length,1);
+ assert.equal(f.input.hidden,false);
+ assert.equal(f.t.run('document.activeElement'),f.input);
+
+ f.edit('Save this edit too');
+ assert.equal(f.t.native.sources['main.tex'],'Save this edit');
+ assert.ok(f.t.run('hasInlineDrafts()'));
+ f.t.run('document.activeElement=null');
+ await f.t.elements.get('save').onclick();
+ assert.equal(f.builds(),2);
+ assert.equal(saved.sources['main.tex'],'Save this edit too');
  assert.equal(f.input.hidden,true);
 });
 

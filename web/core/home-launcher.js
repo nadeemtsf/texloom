@@ -1,9 +1,9 @@
 /** Home hides the editor without changing its current project or preview. */
 export class HomeLauncher {
   constructor({ home, editor, toolbar, homeButton, editorButton, recentList,
-    hasProject, readRecents, renderRecents, openRecent, focusEditor, focusHome, notify }) {
+    hasProject, readRecents, renderRecents, openRecent, focusEditor, focusHome, notify, onChanged=()=>{} }) {
     Object.assign(this, { home, editor, toolbar, homeButton, editorButton, recentList,
-      hasProject, readRecents, renderRecents, openRecent, focusEditor, focusHome, notify });
+      hasProject, readRecents, renderRecents, openRecent, focusEditor, focusHome, notify, onChanged });
     this.generation = 0;
     this.onHome = true;
     homeButton.onclick = () => {
@@ -26,6 +26,7 @@ export class HomeLauncher {
     this.editorButton.setAttribute('aria-pressed', String(!this.onHome));
     this.editorButton.disabled = !hasProject;
     this.editorButton.classList.toggle('hidden', !this.onHome || !hasProject);
+    this.onChanged();
   }
 
   async show() {

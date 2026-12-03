@@ -264,6 +264,34 @@ export class InlineSurface {
   deleteSelection() {
     return this.element.ownerDocument.execCommand('delete');
   }
+  // Rebind the editor to the accepted PDF layout. A newer draft or live
+  // composition keeps its DOM and caret until that text has been verified.
+  adoptPage(page,entry,scale,scroller,{composing=false}={}) {
+    const active=this.element.ownerDocument.activeElement===this.element;
+    const selection=active?this.selection:null;
+    const oldIndex=this.entry.rows.indexOf(this.preferredRow);
+    const preferTrailing=selection&&this.preferredRow&&selection.head===this.preferredRow.end&&
+      selection.head!==this.preferredRow.start;
+    const reset=!composing&&this.value===entry.text;
+    this.preferredRow=entry.rows[Math.min(Math.max(0,oldIndex),entry.rows.length-1)];
+    if(reset){
+      this.initialize(entry,scale);
+      if(selection){
+        // When a stop belongs to both rows, keep its side of the wrap.
+        const onRow=row=>row.start<=selection.head&&selection.head<=row.end;
+        this.preferredRow=(preferTrailing?entry.rows.find(onRow):entry.rows.findLast(onRow))||
+          this.preferredRow;
+      }
+    }
+    this.position(page,entry,scale,scroller);
+    if(!selection)return null;
+    const row=this.rowAt(selection.head);
+    if(reset){
+      this.select(selection.head,row,selection.anchor,this.verticalX);
+      this.drawSelection();
+    }
+    return row;
+  }
   position(page,entry,scale,scroller) {
     const node=this.element,rows=entry.rows,lines=rows.map(r=>r.line);
     const first=lines[0],last=lines.at(-1),rect=page.shell.getBoundingClientRect(),viewport=scroller.getBoundingClientRect();

@@ -342,6 +342,7 @@ pub(super) struct DirectTextPlan {
     pub(super) displacement: Option<(f64, f64)>,
     pub(super) list_item: bool,
     pub(super) heading_format: Option<bool>,
+    pub(super) bullet_labels: Option<(usize, usize)>,
 }
 
 pub(super) struct UnderlineProofSources {
@@ -402,6 +403,9 @@ pub struct InlineRangeView {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature="typegen", ts(optional))]
     pub list_item: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature="typegen", ts(optional))]
+    pub ordinary_bullet: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -422,6 +426,7 @@ pub struct InlineProjectRequest {
 fn inline_range(source:&str, editor:&EditorProjection, flow:texloom_core::inline_flow::InlineFlow)
     -> Result<InlineRangeView> {
     let literal_text = texloom_core::inline_flow::literal_inline_text(source, &flow);
+    let ordinary_bullet = texloom_core::inline_flow::is_editable_plain_bullet(source, &flow).then_some(true);
     Ok(InlineRangeView {
         range: [editor.editor_offset(flow.range.start).map_err(fail)?,
                 editor.editor_offset(flow.range.end).map_err(fail)?],
@@ -431,6 +436,7 @@ fn inline_range(source:&str, editor:&EditorProjection, flow:texloom_core::inline
         literal_text,
         numbered_heading: flow.heading.map(|heading| heading.numbered),
         list_item: flow.list_item.then_some(true),
+        ordinary_bullet,
     })
 }
 
@@ -515,7 +521,30 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
             let (updated, range) = texloom_core::append_plain_paragraph(source, text)?;
             (updated, range, None)
         }
-        "edit_plain_flow" if request.plain
+        "join_bullet_items" if request.plain && request.literal_edits.is_none() && request.spacing_edits.is_none() => {
+            let [start, end] = request.selection.ok_or("Select two adjacent bullet items")?;
+            let projection = EditorProjection::new(source);
+            let range = projection.source_offset(start).map_err(fail)?
+                ..projection.source_offset(end).map_err(fail)?;
+            if source.get(range.clone()) != request.expected.as_deref() || request.expected.is_none() {
+                return Err("The selected source changed. Select the bullets again.".into());
+            }
+            let flows = texloom_core::inline_flow::project_inline_flows(&request.sources, &request.main);
+            let (first_index, (_, first)) = flows.iter().enumerate()
+                .find(|(_, (file, flow))| *file == request.file && flow.range.start == range.start)
+                .ok_or("The preceding bullet needs a unique project location.")?;
+            let (_, second) = flows.get(first_index + 1)
+                .filter(|(file, flow)| *file == request.file && flow.range.end == range.end)
+                .ok_or("These bullets need to be adjacent in the same source file.")?;
+            let (updated, new_range) = texloom_core::inline_flow::join_inline_bullets(source, first, second)?;
+            if updated.get(new_range.clone()) != request.content.as_deref() {
+                return Err("The joined text does not match the requested edit.".into());
+            }
+            list_item = true;
+            let before = mark_inline_flow(request, source, range, None, list_item)?;
+            (updated, new_range, Some(before))
+        }
+        "edit_plain_flow" | "split_bullet_item" | "insert_inline_soft_break" if request.plain
             && request.literal_edits.is_none() && request.spacing_edits.is_none() =>
         {
             let [start, end] = request.selection.ok_or("Select the text to edit")?;
@@ -539,6 +568,10 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
                 flow
             };
             let (updated, new_range) = match (&request.inline_format, request.content.as_deref()) {
+                (None, Some(draft)) if request.action == "split_bullet_item" =>
+                    texloom_core::inline_flow::split_inline_bullet(source, &flow, draft)?,
+                (None, Some(draft)) if request.action == "insert_inline_soft_break" =>
+                    texloom_core::inline_flow::insert_inline_soft_break(source, &flow, draft)?,
                 (None, Some(draft)) => texloom_core::inline_flow::edit_inline_flow(source, &flow, draft)?,
                 (Some(format), None) => {
                     let visible = EditorProjection::new(&flow.text);
@@ -623,7 +656,7 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
     let after_probe = if retained_rules > 0 || underline.is_some() {
         let new_rule = underline.as_ref().and_then(|(rule, _)| rule.added.then(|| rule.range.clone()));
         Some(mark_underline_flow(request, &updated, range.clone(), new_rule, list_item)?)
-    } else if request.action == "edit_plain_flow" {
+    } else if matches!(request.action.as_str(), "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break") {
         if request.content.as_deref().is_some_and(|draft| draft.trim().is_empty())
             && !heading.is_some_and(|heading| heading.numbered)
         {
@@ -644,7 +677,12 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
     let mut sources = request.sources.clone();
     sources.insert(request.file.clone(), updated);
     let heading_format = heading.filter(|_| request.inline_format.is_some()).map(|heading| heading.numbered);
-    Ok(DirectTextPlan { sources, before_probe, after_probe, displacement, list_item, underline, retained_rules, heading_format })
+    let bullet_labels = match request.action.as_str() {
+        "split_bullet_item" => Some((1, 2)),
+        "join_bullet_items" => Some((2, 1)),
+        _ => None,
+    };
+    Ok(DirectTextPlan { sources, before_probe, after_probe, displacement, list_item, underline, retained_rules, heading_format, bullet_labels })
 }
 
 pub(super) struct ReorderPlan {
@@ -710,7 +748,7 @@ pub fn plan_object_edit(mut request: ObjectEditRequest) -> Result<ObjectPlan> {
             sources: plan.sources, object_id: request.id, file: request.file, operation: request.action,
         });
     }
-    if matches!(request.action.as_str(), "replace_source" | "append_paragraph" | "move_source" | "edit_plain_flow") {
+    if matches!(request.action.as_str(), "replace_source" | "append_paragraph" | "move_source" | "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break") {
         let plan = plan_direct_text(&request)?;
         return Ok(ObjectPlan {
             sources: plan.sources, object_id: request.id, file: request.file, operation: request.action,

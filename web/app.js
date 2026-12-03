@@ -11,7 +11,7 @@ import pdfWorkerURL from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
 import {invoke as nativeInvoke,Channel} from '@tauri-apps/api/core';
 import {getCurrentWindow} from '@tauri-apps/api/window';
 import {open,save,confirm} from '@tauri-apps/plugin-dialog';
-import {preparePDFView,prepareLoadedPDF,publishPDFView,capturePDFScrollAnchor} from './core/pdf-surface.js';
+import {preparePDFView,prepareLoadedPDF,publishPDFView,capturePDFScrollAnchor,parkPDFView,returnPDFView} from './core/pdf-surface.js';
 import {createCompileInvoke} from './core/compile-progress.js';
 import {startPDFWorker} from './core/pdf-document.js';
 import {PreliminaryPreview} from './core/preliminary-preview.js';
@@ -26,11 +26,12 @@ import {TypingRecoveryController} from './core/typing-recovery.js';
 import {CloseController} from './core/close-controller.js';
 import draftRecoveryEnabled from './draft-recovery.json';
 import {validateSelectionProbe} from './core/selection-proof.js';
-import {buildInlineIndex} from './core/inline-text.js';
+import {buildInlineIndex,findInlineFlow,findSplitBullet,insertedAtInlineChange,precedingBullet} from './core/inline-text.js';
 import {InlineSurface} from './core/inline-surface.js';
 import {createWorkspaceInvoke} from './core/workspace-protocol.js';
 import {ProjectControls,renderProjectRecents} from './core/project-controls.js';
 import {HomeLauncher} from './core/home-launcher.js';
+import {canParkProject,ProjectSessions} from './core/project-sessions.js';
 import {PDFSearch} from './core/pdf-search.js';
 import {SetupHelp} from './core/setup-help.js';
 import {installPerformanceDiagnostics,performanceOutcome} from './core/performance-diagnostics.js';
@@ -80,7 +81,9 @@ const state={
   busy:false,pending:false,previewZooming:false,zoom:0,mode:'inline',compileTimer:null,renderSerial:0,renderAbort:null,dialog:null,compileApproved:false
 };
 let inlineEditContext=null,inlineTransaction=null;
-const inlineSessions=new Set();
+let inlineSessions=new Set();
+const projectSessions=new ProjectSessions();
+let closingTabs=false;
 let inlineCutPending=false;
 const inlineStyleShortcuts=new Map([['b','bold'],['i','italic'],['u','underline']]);
 // Dedicated keys follow native history even when setValue clears Monaco's stack.
@@ -134,7 +137,7 @@ const projectControls=new ProjectControls({document,invoke,getState:()=>state,fl
 
 const homeLauncher=new HomeLauncher({
   home:$('home-page'),editor:$('workspace-editor'),toolbar:$('workspace-toolbar'),
-  homeButton:$('home-tab'),editorButton:$('editor-tab'),recentList:$('home-recents'),
+  homeButton:$('home-tab'),editorButton:$('editor-tab'),recentList:$('home-recents'),onChanged:renderProjectTabs,
   hasProject:()=>!!state.project,readRecents:()=>invoke('recent_projects',{}),
   renderRecents:(list,entries,openRecent)=>renderProjectRecents(document,list,entries,openRecent),
   openRecent:entry=>projectControls.run(()=>projectControls.openRecent(entry)),
@@ -162,7 +165,7 @@ function acceptDocument(snapshot){
   state.recovery=snapshot.recovery??state.recovery;
   status();updateControls();
 }
-function editorReadOnly(){editor.updateOptions({readOnly:state.opening||state.mutating||state.saving||!!state.client?.error||!!inlineEditContext});}
+function editorReadOnly(){editor.updateOptions({readOnly:closingTabs||state.opening||state.mutating||state.saving||!!state.client?.error||!!inlineEditContext});}
 function syncFailed(error){
   preliminary?.clear();
   editorReadOnly();
@@ -332,6 +335,8 @@ async function navigateProjectSource(client,file,line=null){
 }
 async function cancelCompile(){
   preliminary?.clear();
+  const preview=projectSessions.active?.previewJob;
+  if(preview)preview.cancelled=true;
   state.cancelRequested=true;state.buildEpoch++;state.pending=false;clearTimeout(state.compileTimer);
   try{await state.client?.cancel()}catch(error){toast(message(error))}
 }
@@ -350,34 +355,182 @@ function renderFiles(){
   }
   $('main-file').value=state.project.main;$('engine').value=state.engine;
 }
-async function openProject(path=null,supplied=null,{compileOnOpen=false}={}){
-  if(inlineEditContext&&!await finishInlineEdit())return;
+function renderProjectTabs(){
+  const strip=$('project-tabs');
+  const focused=document.activeElement?.dataset?.projectTab;
+  const items=[];
+  for(const session of projectSessions.items.values()){
+    const {project}=session,group=document.createElement('div');
+    group.className='project-tab';
+    const label=document.createElement('button');
+    label.type='button';label.textContent=project.name;label.title=project.main;
+    label.dataset.projectTab=project.id;
+    label.setAttribute('aria-pressed',String(!homeLauncher.onHome&&projectSessions.active===session));
+    label.onclick=()=>switchProjectTab(project.id);
+    const close=document.createElement('button');
+    close.type='button';close.className='project-tab-close';close.textContent='×';
+    close.setAttribute('aria-label','Close '+project.name);
+    close.onclick=()=>closeProjectTab(project.id);
+    group.append(label,close);items.push(group);
+  }
+  strip.replaceChildren(...items);
+  if(focused)items.find(item=>item.firstChild.dataset.projectTab===focused)?.firstChild.focus({preventScroll:true});
+}
+function parkInlineDrafts(){
+  const fragment=document.createDocumentFragment();
+  const current=inlineEditContext;
+  const selection=current?.surface.selection||current?.lastSelection||null;
+  for(const context of inlineSessions){
+    if(!inlineDirty(context)&&(context!==current||!selection)){
+      closeInlineEdit(context);continue;
+    }
+    clearTimeout(context.timer);context.timer=null;
+    const input=context.surface.element;
+    if(input.id==='inline-text'){
+      // Leave the shared input template available for the next project.
+      const template=input.cloneNode(false);
+      template.hidden=true;
+      template.classList.remove('pdf-typing-draft');
+      template.removeAttribute('style');
+      input.removeAttribute('id');
+      input.before(template);
+    }
+    fragment.append(input);
+  }
+  const parked={contexts:inlineSessions,current:inlineSessions.has(current)?current:null,selection,fragment};
+  inlineSessions=new Set();inlineEditContext=null;
+  return parked;
+}
+
+function restoreInlineDrafts(parked){
+  if(!parked?.contexts.size)return;
+  inlineSessions=parked.contexts;
+  surfaceElements.scroller.append(parked.fragment);
+  for(const context of inlineSessions){
+    const page=state.view?.pages.find(page=>page.number===context.entry.page);
+    if(page)context.surface.position(page,context.entry,state.view.scale,surfaceElements.scroller);
+    if(!closingTabs&&inlineDirty(context)&&!context.error)queueInlineEdit(context);
+  }
+  const {current,selection}=parked;
+  if(current&&selection){
+    const {surface}=current;
+    surface.select(selection.head,surface.rowAt(selection.head),selection.anchor,surface.verticalX);
+    surface.drawSelection();
+  }
+  inlineEditContext=current||[...inlineSessions].at(-1)||null;
+  editorReadOnly();
+}
+
+function parkCurrentProject(){
+  if(!state.project)return;
+  const inline=parkInlineDrafts();
+  pdfSearch.reset();canvas.clear();canvas.unbindPages();
+  const display={
+    editor:editor.saveViewState(),inline,
+    pdf:state.view?parkPDFView(state.view,surfaceElements):null,
+    banner:$('banner').textContent,bannerHidden:$('banner').classList.contains('hidden'),
+    log:$('log').textContent,logHidden:$('log-panel').classList.contains('hidden'),
+    search:$('pdf-query').value,error:null,
+  };
+  preliminary?.clear();pdfNavigation.cancelZoom();
+  clearTimeout(state.compileTimer);
+  state.buildEpoch++;
+  projectSessions.park(state,display);
+}
+function restoreProjectTab(id){
+  const display=projectSessions.activate(id,state);
+  homeLauncher.showEditor();
+  $('project-name').textContent=state.project.name;
+  $('banner').textContent=display.banner;
+  $('banner').classList.toggle('hidden',display.bannerHidden);
+  $('log').textContent=display.log;
+  $('log-panel').classList.toggle('hidden',display.logHidden);
+  $('pdf-query').value=display.search;
+  setupHelp.update(display.error);renderDiagnostics(display.error?.diagnostics||state.result?.diagnostics||[]);
+  renderSaveRecoveries();
+  syncEditor();editor.restoreViewState(display.editor);setMode(state.mode);
+  if(state.view){
+    state.view.mode=state.mode;
+    returnPDFView(state.view,surfaceElements,display.pdf);
+    canvas.bind(state.view);
+    restoreInlineDrafts(display.inline);
+    if(display.search.trim()&&!inlineEditContext)void pdfSearch.find();
+    $('fit').textContent=state.zoom?Math.round(state.view.scale*100)+'%':'Fit';
+  }else{
+    $('pages').replaceChildren();$('empty').classList.remove('hidden');
+    $('page-count').textContent='Not compiled';$('fit').textContent='Fit';
+  }
+  status();updateControls();
+}
+function canSwitchTabs(){
+  const preview=!!projectSessions.active?.previewJob;
+  return canParkProject(state,{preview})&&!inlineTransaction&&![...inlineSessions].some(context=>context.composing);
+}
+function resumeProjectCompile(){
+  if(closingTabs||state.busy)return;
+  if(state.pending)finishJob();
+  else if(state.compiled!==state.revision)scheduleCompile();
+}
+
+async function switchProjectTab(id,{duringClose=false,schedule=true}={}){
+  if(closingTabs&&!duringClose)return false;
+  if(projectSessions.active?.project.id===id){homeLauncher.showEditor();return true}
+  if(!canSwitchTabs())return toast('Wait for the current project operation to finish.');
+  state.opening=true;editorReadOnly();updateControls();
+  try{
+    await state.client?.flush();
+    if(!projectSessions.items.has(id))return false;
+    parkCurrentProject();restoreProjectTab(id);
+  }catch(error){toast(message(error));return false}
+  finally{state.opening=false;editorReadOnly();updateControls()}
+  sendSelection();if(schedule)resumeProjectCompile();
+  return true;
+}
+
+async function openProject(path=null,supplied=null,{compileOnOpen=false,replaceRecovered=null}={}){
+  if(closingTabs)return;
+  if(inlineTransaction||[...inlineSessions].some(context=>context.composing))
+    return toast('Finish the current PDF edit before opening another project.');
   if(state.opening||(!supplied&&(state.busy||state.saving||state.mutating||state.composing)))return toast('Wait for the current operation before opening another project.');
   state.opening=true;editorReadOnly();updateControls();
   let client=null,project=null;
   try{
     if(state.client&&!state.client.error)await state.client.flush();
-    if(!supplied&&state.project&&dirty()&&!await confirm('Discard the current unsaved edits before opening another project?',{title:'Unsaved source',kind:'warning'}))return;
     preliminary?.clear();state.pending=false;clearTimeout(state.compileTimer);
     project=supplied||await invoke('open_project',{path});
+    const duplicate=projectSessions.forWorkspace(project.workspace_key);
+    const replaced=replaceRecovered===state.client?projectSessions.active:null;
+    if(duplicate&&duplicate!==replaced){
+      await invoke('close_document',{projectId:project.id});
+      if(project.restored)throw Error('Close the open tab for this folder before restoring its draft.');
+      if(duplicate===projectSessions.active)homeLauncher.showEditor();
+      else {parkCurrentProject();restoreProjectTab(duplicate.project.id)}
+      if(!inlineEditContext&&Object.hasOwn(state.sources,project.main))activateSourceFile(project.main);
+      return true;
+    }
     const snapshot=await invoke('document_snapshot',{projectId:project.id});
     client=new DocumentClient(invoke,project.id,snapshot,{changed:next=>{if(state.client===client)acceptDocument(next)},failed:syncFailed});
-    pdfNavigation.cancelZoom();state.previewZooming=false;surfaceElements.pages.classList.remove('zooming');state.renderAbort?.abort();state.view?.dispose?.();pdfSearch.reset();canvas.clear();const previous=state.pdf,previousProject=state.project?.id,previousRevision=state.client?.snapshot.revision;
+    if(replaced)for(const context of inlineSessions)closeInlineEdit(context);
+    parkCurrentProject();
+    const retired=replaced?projectSessions.forget(replaced.project.id):null;
+    pdfNavigation.cancelZoom();state.previewZooming=false;surfaceElements.pages.classList.remove('zooming');
+    projectSessions.remember(project,client);
     Object.assign(state,{project,sources:{...project.sources},saved:{...project.sources},file:project.main,
       revision:snapshot.revision,compiled:-1,result:null,pdf:null,view:null,lastHistory:0,canUndo:false,canRedo:false,
+      busy:false,pending:false,cancelRequested:false,zoom:0,mode:'inline',
       recovery:snapshot.recovery,restoredDirty:!!project.restored});
     state.savedProfile={main:snapshot.main,engine:snapshot.engine};state.compileApproved=!path&&!supplied;
     state.client=client;acceptDocument(snapshot);homeLauncher.showEditor();
+    setMode(state.mode);
+    $('fit').textContent='Fit';
+    $('pdf-query').value='';
+    surfaceElements.scroller.scrollTop=0;surfaceElements.scroller.scrollLeft=0;
     setupHelp.update(null);
     $('project-name').textContent=project.name;$('pages').replaceChildren();$('empty').classList.remove('hidden');$('page-count').textContent='Not compiled';
     $('banner').classList.add('hidden');$('log-panel').classList.add('hidden');$('log').textContent='';
     renderDiagnostics([]);
     syncEditor();status();updateControls();
-    // The new project is already adopted. An old renderer's cleanup failure
-    // must not skip native close/recovery setup for that project.
-    if(previous)try{await previous.destroy()}catch(error){toast(message(error))}
-    if(previousProject)await invoke('close_document',{projectId:previousProject,revision:previousRevision,discardRecovery:true})
-      .then(reply=>{if(reply?.warning)toast(reply.warning)}).catch(error=>toast(message(error)));
+    if(retired)await disposeRetiredProject(retired);
     renderSaveRecoveries();
     await typingRecovery?.refresh();
     if(project.restored)$('save-copy').classList.remove('hidden');
@@ -411,7 +564,7 @@ async function openProject(path=null,supplied=null,{compileOnOpen=false}={}){
   await compile('auto');
 }
 async function saveProject(){
-  if(inlineEditContext&&!await finishInlineEdit({verify:true}))return;
+  if(inlineEditContext&&!await finishInlineEdit({verify:true,keepFocus:true}))return;
   if(!state.project||state.saving||state.opening||state.mutating||state.composing)return;
   if(state.busy)return toast('Wait for the current compilation before saving.');
   state.saving=true;editorReadOnly();updateControls();
@@ -477,11 +630,11 @@ async function applySaveRecovery(finish){
   const client=state.client,project=state.project;
   let reopened=null;state.saving=true;editorReadOnly();updateControls();
   try{
-    if(dirty()&&!await confirm('Recovery will reopen files from disk and discard the current unsaved editor version. Save a project copy first to retain it. Continue?',{title:'Reopen recovered files',kind:'warning'}))return;
+    if((dirty()||hasInlineDrafts())&&!await confirm('Recovery will reopen files from disk and discard the current unsaved editor version. Save a project copy first to retain it. Continue?',{title:'Reopen recovered files',kind:'warning'}))return;
     await client.flush();
     reopened=await invoke('recover_document',{projectId:project.id,revision:state.revision,transactionId:draft.id,finish});
     if(state.client!==client)throw Error('The open project changed. Reopen the recovered project to review its files.');
-    await openProject(null,reopened);
+    await openProject(null,reopened,{replaceRecovered:client});
     if(state.project?.id!==reopened.id)throw Error('The recovered files could not be displayed. Reopen the project to review them.');
     $('recovery-dialog').close();
     const outcome=finish?'The interrupted Save was completed.':'Earlier files restored. The recovery draft is retained until you discard it.';
@@ -561,16 +714,24 @@ async function resolveSourceSelection({buildId,page,points,hits,trace=null}){
     throw lastError||new Error('This text could not be mapped safely. Use source editing.');
   }finally{finishJob()}
 }
-async function prepareResult(result,workerStartup,sources=state.sources,policy=null){
+const inlinePublicationKinds=new Set(['inline-text','inline-soft-break','inline-list-split','inline-list-join']);
+
+function previewConfiguration(){
+  return {main:state.project.main,width:$('preview-scroll').clientWidth,zoom:state.zoom,mode:state.mode};
+}
+async function prepareResult(result,workerStartup,sources=state.sources,policy=null,configuration=previewConfiguration()){
   // Prepare the character map alongside PDF painting, before the page accepts input.
-  const projection=invoke('inline_flows',{main:state.project.main,sources}).catch(error=>({error:message(error)}));
-  const view=await preparePDFView(pdfViewLibrary,result,{width:$('preview-scroll').clientWidth,zoom:state.zoom,mode:state.mode,lazy:true,inlineGeometry:true,workerStartup});
+  const projection=invoke('inline_flows',{main:configuration.main,sources}).catch(error=>({error:message(error)}));
+  const view=await preparePDFView(pdfViewLibrary,result,{...configuration,lazy:true,inlineGeometry:true,workerStartup});
   const flows=await projection;
   view.inlineIndex=buildInlineIndex(view,Array.isArray(flows)?flows:[],sources,document.createElement('canvas').getContext?.('2d'));
   if(flows.error)view.inlineIndex.error=flows.error;
-  if(view.lazy&&policy?.kind==='inline-text'){
-    const target=view.inlineIndex.bySource.get(policy.file)?.get(policy.start);
-    try{await view.ensurePage(target?.page??Math.min(policy.page,view.pageCount))}catch(error){
+  if(view.lazy&&inlinePublicationKinds.has(policy?.kind)){
+    try{
+      const target=policy.kind==='inline-list-split'?findSplitBullet(view,policy).entry:
+        view.inlineIndex.bySource.get(policy.file)?.get(policy.start);
+      await view.ensurePage(target?.page??Math.min(policy.page,view.pageCount));
+    }catch(error){
       view.dispose();await view.pdf.destroy();throw error;
     }
   }
@@ -595,8 +756,26 @@ function publishPrepared(prepared,result,{preserveAnchor=false}={}){
   }
   state.client.pin(result.build_id).catch(error=>toast(message(error)));
 }
+function publishParkedPreview(session,target,prepared,result){
+  const previous=target.pdf;
+  try{target.view?.dispose()}catch{}
+  const display=session.presentation;
+  target.pdf=prepared.pdf;
+  target.result={...result,pdf:[]};
+  target.compiled=result.revision;
+  prepared.result=target.result;
+  target.view=prepared;
+  display.pdf??={anchor:null,top:0,left:0};
+  display.log=result.log;
+  display.error=result.verification_eligible===false?new CompilationFailure(result.log,result.diagnostics):null;
+  display.banner=display.error?'PDF compiled with unresolved diagnostics. Resolve them before visual editing or export.':'';
+  display.bannerHidden=!display.error;
+  session.client.pin(result.build_id).catch(()=>{});
+  if(previous&&previous!==prepared.pdf){try{Promise.resolve(previous.destroy()).catch(()=>{})}catch{}}
+}
+
 async function compile(reason='manual'){
-  if(!state.project)return;clearTimeout(state.compileTimer);
+  if(closingTabs||!state.project)return;clearTimeout(state.compileTimer);
   if(state.composing||state.saving||state.opening||state.mutating)return;
   if(reason==='auto'&&!$('auto').checked)return;
   if(inlineEditContext){
@@ -621,32 +800,73 @@ async function compile(reason='manual'){
   if(state.client!==client||state.buildEpoch!==epoch||state.opening||state.saving||state.mutating||state.composing||
     inlineEditContext||!state.compileApproved||reason==='auto'&&!$('auto').checked){trace?.finish('superseded');return}
   if(state.busy){trace?.finish('superseded');if(reason==='manual'||!state.pending)state.pending=reason;return}
-  const identity=sessionIdentity(state),revision=state.revision;state.busy=true;state.cancelRequested=false;updateControls();
+  const session=projectSessions.active;
+  if(!session||session.client!==client){trace?.finish('superseded');return}
+  const revision=state.revision, sources={...state.sources}, configuration=previewConfiguration();
+  const {main}=configuration,engine=state.engine;
+  let settled;
+  const done=new Promise(resolve=>{settled=resolve});
+  const job={cancelled:false,done};
+  session.previewJob=job;
+  const target=()=>projectSessions.stateFor(session,state);
+  const identity={session,revision,main,engine};
+  const getIdentity=()=>{
+    const destination=target(),snapshot=client.snapshot;
+    return session.previewJob===job&&!job.cancelled&&destination&&
+      destination.revision===revision&&snapshot.revision===revision&&
+      snapshot.main===main&&snapshot.engine===engine?identity:null;
+  };
+  state.busy=true;state.cancelRequested=false;updateControls();
   let prepared=null,workerStartup=null;
   try{
-    const candidate=await stageCandidate({revision,identity,getIdentity:()=>sessionIdentity(state),
+    const candidate=await stageCandidate({revision,identity,getIdentity,
         compile:()=>{
           const compilation=client.compile();
           workerStartup=startPDFWorker(pdfViewLibrary);
           return compilation;
         },
-        prepare:result=>prepareResult(result,workerStartup),policy:null,previousPageCount:state.view?.pageCount,verify:result=>client.verify(result.build_id),trace});
+        prepare:result=>prepareResult(result,workerStartup,sources,null,configuration),
+        policy:null,verify:result=>client.verify(result.build_id),trace});
     prepared=candidate.prepared;
-    if(state.client!==client||sessionIdentity(state)!==identity)throw new StaleCandidate();
-    publishPrepared(prepared,candidate.result);
-    const view=state.view;trace?.mark('published');trace?.finish('published',{paint:!view.lazy,isCurrent:()=>state.view===view&&sessionIdentity(state)===identity});
+    if(getIdentity()!==identity)throw new StaleCandidate();
+    const destination=target();
+    if(destination===state){
+      publishPrepared(prepared,candidate.result);
+      const view=state.view;
+      trace?.mark('published');trace?.finish('published',{paint:!view.lazy,isCurrent:()=>state.view===view&&state.client===client&&state.revision===revision&&!job.cancelled});
+    }else{
+      publishParkedPreview(session,destination,prepared,candidate.result);
+      trace?.finish('compiled-in-inactive-tab');
+    }
   }catch(error){
-    if(prepared?.pdf&&prepared.pdf===state.pdf){state.compiled=-1;try{canvas.clear()}catch{}}
-    trace?.finish(performanceOutcome(error));showFailure(error);
+    const destination=target();
+    if(prepared?.pdf&&prepared.pdf===destination?.pdf)destination.compiled=-1;
+    trace?.finish(performanceOutcome(error));
+    if(destination===state){
+      if(prepared?.pdf&&prepared.pdf===state.pdf){try{canvas.clear()}catch{}}
+      showFailure(error);
+    }
+    else if(destination&&!job.cancelled&&error.name!=='CompilationCancelled'&&!(error instanceof StaleCandidate)){
+      const display=session.presentation;
+      display.error=error;
+      if(error.log)display.log=error.log;
+      display.banner=message(error)+' Visual editing is paused until the current source compiles.';
+      display.bannerHidden=false;
+    }
   }finally{
     try{
-      if(prepared?.pdf&&prepared.pdf!==state.pdf){
+      if(prepared?.pdf&&prepared.pdf!==target()?.pdf){
         try{prepared.dispose?.()}catch{}
         try{await prepared.pdf.destroy()}catch{}
       }
     }finally{
       try{workerStartup?.dispose()}catch{}
-      preliminary?.clear();finishJob();
+      const destination=target();
+      if(session.previewJob===job)session.previewJob=null;
+      try{
+        if(destination===state){preliminary?.clear();finishJob()}
+        else if(destination)destination.busy=false;
+      }finally{settled()}
     }
   }
 }
@@ -676,7 +896,7 @@ async function commitSources(sources,{file=state.file,policy=null,operation=null
     committed=true;
     trace?.mark('native-committed');
     state.file=file;state.lastHistory=0;syncEditor();
-    publishPrepared(prepared,candidate.result,{preserveAnchor:policy?.kind==='inline-text'});prepared=null;
+    publishPrepared(prepared,candidate.result,{preserveAnchor:inlinePublicationKinds.has(policy?.kind)});prepared=null;
     trace?.mark('published');
     return true;
   }catch(error){
@@ -728,7 +948,7 @@ async function textOperation(selection,{dx,dy,content,literalEdits,spacingEdits,
   if((literalEdits||spacingEdits)&&!literalEdits?.length&&!spacingEdits?.length){trace?.finish('refused');return true}
   const isEdit=content!==undefined||literalEdits!==undefined||spacingEdits!==undefined||inlineFormat!==null;
   const direct=selection.kind==='source';
-  const action=inlinePolicy?'edit_plain_flow':detach?'detach':direct?(isEdit?'replace_source':'move_source'):isEdit?'edit':'move';
+  const action=inlinePolicy?.kind==='inline-list-split'?'split_bullet_item':inlinePolicy?.kind==='inline-list-join'?'join_bullet_items':inlinePolicy?.kind==='inline-soft-break'?'insert_inline_soft_break':inlinePolicy?'edit_plain_flow':detach?'detach':direct?(isEdit?'replace_source':'move_source'):isEdit?'edit':'move';
   let accepted=false;
   try{
     const request={sources:clone(state.sources),main:state.project.main,file:selection.file,
@@ -743,6 +963,13 @@ async function textOperation(selection,{dx,dy,content,literalEdits,spacingEdits,
     if(sessionIdentity(state)!==identity){trace?.finish('stale');return toast('The source changed. Select the text again.')}
     const kind=detach?'detach':spacingEdits?.length?'spacing':isEdit?'edit':'move';
     let policy=inlinePolicy;
+    if(policy?.kind==='inline-list-split'){
+      const updated=editorText(plan.sources[selection.file]);
+      const separatorStart=policy.start+policy.text.length;
+      const separator=/^\n[ \t]*\\item /u.exec(updated.slice(separatorStart))?.[0];
+      if(!separator)throw Error('Texloom could not locate the new bullet in the source.');
+      policy.secondStart=separatorStart+separator.length;
+    }
     if(!direct){
       policy={id,kind,unchangedRuns:null};
       if(kind==='move'){
@@ -984,10 +1211,18 @@ async function undo(redo=false){
     }
   }catch(error){syncFailed(error)}finally{state.mutating=false;editorReadOnly();updateControls()}
 }
-function hasInlineDrafts(){
-  return !!inlineTransaction||[...inlineSessions].some(c=>c.surface.value!==c.entry.text);
+function inlineDirty(context){
+  return !!(context.pendingJoin||context.pendingSplit||context.surface.value!==context.entry.text);
 }
-document.addEventListener('selectionchange',()=>inlineEditContext?.surface.drawSelection());
+function hasInlineDrafts(){
+  return !!inlineTransaction||[...inlineSessions].some(inlineDirty);
+}
+document.addEventListener('selectionchange',()=>{
+  if(!inlineEditContext)return;
+  const {surface}=inlineEditContext;
+  inlineEditContext.lastSelection=surface.selection||inlineEditContext.lastSelection;
+  surface.drawSelection();
+});
 
 function closeInlineEdit(context){
   if(!inlineSessions.delete(context))return;
@@ -1026,17 +1261,22 @@ function openInlineEdit(line,page,x,{extend=false,drag=false,word=false,vertical
     node.oninput=event=>{
       surface.verticalX=null;
       surface.refresh();
+      if(surface.value.split('\n').length<=context.entry.text.split('\n').length){
+        context.pendingSoftBreak=false;
+        context.pendingSplit=null;
+      }
       if(!event.isComposing&&!context.composing)queueInlineEdit(context);
     };
     node.oncompositionstart=()=>{context.composing=true;clearTimeout(context.timer)};
     node.oncompositionend=()=>{context.composing=false;surface.refresh();queueInlineEdit(context)};
     node.onfocus=()=>{inlineEditContext=context;updateControls()};
     node.onblur=()=>{
+      context.lastSelection=surface.selection||context.lastSelection;
       surface.clearSelection();
       // Pointer focus can move to another passage while verification is pending.
       setTimeout(()=>{
         if(!inlineSessions.has(context)||node.contains(document.activeElement))return;
-        if(!context.composing&&context.surface.value===context.entry.text&&!context.inFlight)closeInlineEdit(context);
+        if(!context.composing&&!inlineDirty(context)&&!context.inFlight)closeInlineEdit(context);
         else if(!context.composing)queueInlineEdit(context);
       },0);
     };
@@ -1161,21 +1401,68 @@ function inlineKeydown(event,context){
     void flushInlineEdit(context,{start,end,style});
     return;
   }
+  if(event.key==='Enter'&&(context.pendingSplit||context.pendingJoin)&&!event.ctrlKey&&!event.metaKey&&!event.altKey){
+    event.preventDefault();return toast('Apply the pending list edit before adding another break.');
+  }
+  if(event.key==='Enter'&&event.shiftKey&&!event.ctrlKey&&!event.metaKey&&!event.altKey){
+    event.preventDefault();
+    const {surface}=context,{selection,value}=surface;
+    if(!selection)return;
+    if(!context.entry.listItem&&(inlineTransaction||hasInlineDrafts())){
+      return toast('Wait for the current PDF edit to finish.');
+    }
+    let start=Math.min(selection.anchor,selection.head),end=Math.max(selection.anchor,selection.head);
+    if(!context.entry.listItem&&value.slice(start,end).trim())return toast('Place the caret inside the passage.');
+    while(start>0&&value[start-1]===' ')start--;
+    while(value[end]===' ')end++;
+    const before=value.slice(0,start).split('\n').at(-1),after=value.slice(end).split('\n')[0];
+    if(!before.trim()||!after.trim())return toast('A line break needs text on both sides.');
+    surface.select(end,surface.rowAt(end),start);
+    if(!context.entry.listItem)context.pendingSoftBreak=true;
+    surface.insert('\n');
+    return;
+  }
+  if(event.key==='Enter'&&context.pendingSoftBreak&&!event.ctrlKey&&!event.metaKey&&!event.altKey){
+    event.preventDefault();return toast('Apply the pending line break before adding a paragraph.');
+  }
   if(event.key==='Enter'&&context.entry.listItem&&!event.ctrlKey&&!event.metaKey&&!event.altKey){
     event.preventDefault();
-    if(event.shiftKey){
-      const {surface}=context,{selection,value}=surface;
-      if(!selection)return;
-      let start=Math.min(selection.anchor,selection.head),end=Math.max(selection.anchor,selection.head);
-      while(start>0&&value[start-1]===' ')start--;
-      while(value[end]===' ')end++;
-      const before=value.slice(0,start).split('\n').at(-1),after=value.slice(end).split('\n')[0];
-      if(!before.trim()||!after.trim())return toast('A line break needs text on both sides.');
-      surface.select(end,surface.rowAt(end),start);
-      surface.insert('\n');
+    if(!context.entry.ordinaryBullet)return toast('Enter can split ordinary bullets.');
+    const selection=context.surface.selection;
+    if(!selection || selection.anchor!==selection.head ||
+       (context.surface.caretBoundaries && !context.surface.caretBoundaries.has(selection.head))){
+      return toast('Put the caret inside the bullet text.');
+    }
+    if(inlineTransaction || hasInlineDrafts())
+      return toast('Wait for the current PDF edit to finish.');
+    if(!$('auto').checked){
+      const text=context.surface.value;
+      if(!text.slice(0,selection.head).trim()||!text.slice(selection.head).trim())
+        return toast('Place the caret between text within the bullet item.');
+      context.pendingSplit={at:selection.head,text};
+      context.surface.insert('\n');
+      updateControls();
       return;
     }
-    return toast('Use Shift+Enter for a line break. Edit the source to add a list item.');
+    void flushInlineEdit(context,null,{splitAt:selection.head});
+    return;
+  }
+  if(event.key==='Backspace'&&context.entry.listItem&&
+      !event.shiftKey&&!event.ctrlKey&&!event.metaKey&&!event.altKey){
+    const selection=context.surface.selection;
+    if(selection?.anchor===0&&selection.head===0){
+      event.preventDefault();
+      if(inlineTransaction||hasInlineDrafts())return toast('Wait for the current PDF edit to finish.');
+      const join=precedingBullet(state.view.inlineIndex,context.entry);
+      if(!join)return toast('The preceding bullet cannot be joined here.');
+      if(!$('auto').checked){
+        context.pendingJoin=join;
+        updateControls();
+        return toast('Choose Compile or Save to join these bullets.');
+      }
+      void flushInlineEdit(context,null,{join});
+      return;
+    }
   }
   if(event.key==='Tab'&&!event.ctrlKey&&!event.metaKey&&!event.altKey){
     event.preventDefault();
@@ -1187,6 +1474,9 @@ function inlineKeydown(event,context){
   }
   if((event.ctrlKey||event.metaKey)&&event.key.toLowerCase()==='s'){
     event.preventDefault();void saveProject();return;
+  }
+  if(shortcut&&key==='z'&&context.pendingJoin&&context.surface.value===context.entry.text){
+    event.preventDefault();context.pendingJoin=null;updateControls();return;
   }
   if((event.ctrlKey||event.metaKey)&&['z','y'].includes(event.key.toLowerCase())&&!hasInlineDrafts()){
     event.preventDefault();void undo(event.key.toLowerCase()==='y'||event.shiftKey);return;
@@ -1242,7 +1532,50 @@ function queueInlineEdit(context){
     context.timer=timer;
   }
 }
-async function flushInlineEdit(context,format=null,{automatic=false}={}){
+function restoreInlineCaret(context, original, editAt, target, targetAt, operation, {targetDraft=false,deferred=false}={}) {
+  const {surface}=context;
+  const previousFocus=document.activeElement;
+  const active=previousFocus===surface.element;
+  const selection=surface.selection;
+  const inserted=insertedAtInlineChange(original,surface.value,editAt);
+  const other=[...inlineSessions].find(candidate=>candidate!==context&&candidate.entry===target.entry);
+  if(targetDraft&&!context.composing&&inserted===''){closeInlineEdit(context);return}
+  const moveCaret=active||(deferred&&inserted);
+  if (targetDraft||context.composing||inserted===null||(!moveCaret&&inserted)||
+      (other&&other.surface.value!==target.entry.text)) {
+    context.error='The '+operation+' completed. Your additional draft is still on the page.';
+    return;
+  }
+  if(!moveCaret){closeInlineEdit(context);return}
+  const initial=target.entry.rows[0];
+  if(!openInlineEdit(initial.line,target.page,initial.line.x)){
+    if(!inserted)closeInlineEdit(context);
+    else context.error='The '+operation+' completed. Your additional draft is still on the page.';
+    return;
+  }
+  const next=inlineEditContext,nextSurface=next.surface;
+  nextSurface.select(targetAt,nextSurface.rowAt(targetAt));
+  if(inserted){
+    nextSurface.insert(inserted);
+    const expected=target.entry.text.slice(0,targetAt)+inserted+target.entry.text.slice(targetAt);
+    if(nextSurface.value!==expected){
+      closeInlineEdit(next);
+      surface.element.focus();
+      context.error='The '+operation+' completed. Your additional draft is still on the page.';
+      return;
+    }
+    if(selection){
+      const offset=value=>targetAt+Math.min(inserted.length,Math.max(0,value-editAt));
+      const head=offset(selection.head);
+      nextSurface.select(head,nextSurface.rowAt(head),offset(selection.anchor));
+    }
+  }
+  nextSurface.drawSelection();
+  closeInlineEdit(context);
+  if(!active)previousFocus?.focus?.({preventScroll:true});
+}
+
+async function flushInlineEdit(context,format=null,{automatic=false,splitAt=null,join=null}={}){
   clearTimeout(context.timer);
   context.timer=null;
   // Serialize source transactions. All active surfaces remain editable while
@@ -1250,9 +1583,23 @@ async function flushInlineEdit(context,format=null,{automatic=false}={}){
   while(inlineTransaction)await inlineTransaction;
   if(!inlineSessions.has(context))return true;
   if(context.composing)return false;
-  const entry=context.entry,text=context.surface.value;
-  if(format&&text!==entry.text)return false;
-  if(!format&&text===entry.text)return true;
+  const entry=context.entry,draft=context.surface.value;
+  const pendingSplit=context.pendingSplit,pendingJoin=context.pendingJoin;
+  if(pendingSplit)splitAt=pendingSplit.at;
+  if(pendingJoin)join=pendingJoin;
+  const split=splitAt!==null,structure=split||join,deferred=!!(pendingSplit||pendingJoin);
+  const text=deferred?entry.text:draft;
+  const caretBase=pendingSplit?text.slice(0,splitAt)+'\n'+text.slice(splitAt):text;
+  const caretBaseOffset=pendingSplit?splitAt+1:(split?splitAt:0);
+  if(deferred){
+    const additionallyTyped=insertedAtInlineChange(caretBase,draft,caretBaseOffset);
+    if(additionallyTyped===null||additionallyTyped.includes('\n')){
+      context.error='The pending list edit has other changes. Your draft is still on the page.';
+      updateControls();return false;
+    }
+  }
+  if((format||structure)&&text!==entry.text)return false;
+  if(!format&&!structure&&text===entry.text)return true;
   if(automatic&&!$('auto').checked)return false;
   if(!fresh()||state.sources[entry.file]!==entry.expected_source){
     context.error='The source changed. Your draft is still on the page.';updateControls();return false;
@@ -1261,17 +1608,39 @@ async function flushInlineEdit(context,format=null,{automatic=false}={}){
   const line=entry.rows[0].line;
   const policy={kind:'inline-text',file:entry.file,page:entry.page,
     line:line.prefixLength?line:(line.originalLine||line),start:entry.start,text};
+  let content=format?undefined:text;
+  if(context.pendingSoftBreak)policy.kind='inline-soft-break';
+  if(split){
+    const left=text.slice(0,splitAt),right=text.slice(splitAt);
+    if(!left.trim()||!right.trim())return toast('Place the caret between text within the bullet item.');
+    Object.assign(policy,{kind:'inline-list-split',text:left.replace(/ +$/u,''),second:right.replace(/^ +/u,'')});
+    content=left+'\n'+right;
+  }
+  if(join){
+    Object.assign(policy,{kind:'inline-list-join',start:join.first.start,line:join.first.rows[0].line,
+      text:join.first.text+' '+text});
+    content=policy.text;
+  }
   context.inFlight=true;
   inlineTransaction=(async()=>{
-    if(!await textOperation(entry,{content:format?undefined:text,plain:true,inlinePolicy:policy,inlineFormat:format})){
+    if(!await textOperation(join?.selection||entry,{content,plain:true,inlinePolicy:policy,inlineFormat:format})){
       if(!format)context.error=cut?'Text copied. The cut could not be verified. Your draft is still on the page.':
         'Texloom could not verify this edit. Your draft is still on the page.';
       return false;
     }
     if(context.cutDraft===text)context.cutDraft=null;
+    if(policy.kind==='inline-soft-break')context.pendingSoftBreak=false;
+    if(deferred){context.pendingSplit=null;context.pendingJoin=null;}
     const source=state.sources[entry.file],delta=editorText(source).length-editorText(entry.expected_source).length;
+    let joinedDraft=false;
     for(const other of inlineSessions){
       const old=other.entry;
+      if(structure&&other===context)continue;
+      if(join&&old===join.first){
+        if(other.surface.value===old.text&&!other.composing)closeInlineEdit(other);
+        else {joinedDraft=true;other.error='The bullet join completed. Your additional draft is still on the page.'}
+        continue;
+      }
       if(other===context&&!text.trim()){
         closeInlineEdit(other);continue;
       }
@@ -1282,32 +1651,18 @@ async function flushInlineEdit(context,format=null,{automatic=false}={}){
         continue;
       }
       const surface=other.surface,page=state.view.pages.find(p=>p.number===next.page);
-      if(format&&other===context&&surface.value===text){
-        const selection=document.activeElement===surface.element?surface.selection:null;
-        other.entry=next;
-        surface.initialize(next,state.view.scale);
-        surface.position(page,next,state.view.scale,surfaceElements.scroller);
-        if(selection){
-          surface.select(selection.head,surface.rowAt(selection.head),selection.anchor);
-          surface.drawSelection();
-        }
-        continue;
-      }
-      const oldFonts=old.rows.flatMap(r=>r.line.runs),newFonts=next.rows.flatMap(r=>r.line.runs);
-      const fonts=new Map(oldFonts.map((run,i)=>[run.font,newFonts[i]?.font]));
-      for(const span of surface.element.querySelectorAll?.('span')||[]){
-        const oldFont=span.style.fontFamily.split(',')[0].replaceAll('"','').trim(),font=fonts.get(oldFont);
-        if(font)span.style.fontFamily=JSON.stringify(font)+', serif';
-      }
       other.entry=next;
-      other.surface.position(page,next,state.view.scale,surfaceElements.scroller);
+      const activeRow=surface.adoptPage(page,next,state.view.scale,surfaceElements.scroller,{composing:other.composing});
+      if(activeRow)revealInlineRow(page,activeRow.line);
     }
+    if(split)restoreInlineCaret(context,caretBase,caretBaseOffset,findSplitBullet(state.view,policy),0,'bullet split',{deferred});
+    if(join)restoreInlineCaret(context,text,0,findInlineFlow(state.view,policy),join.first.text.length+1,'bullet join',{targetDraft:joinedDraft,deferred});
     return !inlineSessions.has(context)||context.entry!==entry;
   })().catch(error=>{context.error=message(error);return false}).finally(()=>{
     inlineTransaction=null;context.inFlight=false;updateControls();
     if(!inlineSessions.has(context))return;
-    const draft=context.surface.value;
-    if(draft!==context.entry.text&&(!context.error||draft!==text))queueInlineEdit(context);
+    const latest=context.surface.value;
+    if(inlineDirty(context)&&(!context.error||latest!==draft))queueInlineEdit(context);
     else if(!context.error&&document.activeElement!==context.surface.element)closeInlineEdit(context);
   });
   return inlineTransaction;
@@ -1318,7 +1673,7 @@ async function finishInlineEdit({verify=false,keepFocus=false}={}){
     toast('Choose Compile or Save to apply the pending PDF edits.');
     return false;
   }
-  for(const context of [...inlineSessions]){
+  for(const context of inlineSessions){
     while(inlineSessions.has(context)){
       if(!await flushInlineEdit(context,null,{automatic:!verify}))return false;
       if(context.surface.value===context.entry.text){
@@ -1473,7 +1828,7 @@ $('auto').onchange=()=>{
     for(const context of inlineSessions){clearTimeout(context.timer);context.timer=null}
   }else if(hasInlineDrafts()){
     for(const context of inlineSessions){
-      if(context.surface.value!==context.entry.text)queueInlineEdit(context);
+      if(inlineDirty(context))queueInlineEdit(context);
     }
   }else if(state.compiled!==state.revision)void compile('auto');
   updateControls();
@@ -1502,8 +1857,118 @@ $('fit').onclick=()=>renderPDF(0);
 let resizeTimer;window.addEventListener('resize',()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>{if(!state.zoom)renderPDF()},180)});
 $('log-toggle').onclick=()=>$('log-panel').classList.toggle('hidden');$('close-log').onclick=()=>$('log-panel').classList.add('hidden');
 $('banner').onclick=()=>$('log-panel').classList.remove('hidden');
+async function disposeRetiredProject(session){
+  try{session.snapshot.view?.dispose()}catch(error){toast(message(error))}
+  try{await session.snapshot.pdf?.destroy()}catch(error){toast(message(error))}
+  try{
+    const reply=await invoke('close_document',{projectId:session.project.id,
+      revision:session.client.snapshot.revision,discardRecovery:true});
+    if(reply?.warning)toast(reply.warning);
+  }catch(error){toast(message(error))}
+}
+
+async function stopTabPreview(session){
+  const job=session.previewJob;
+  const target=projectSessions.stateFor(session,state);
+  if(!job||!target)return;
+  job.cancelled=true;
+  target.pending=false;target.cancelRequested=true;
+  if(target===state){clearTimeout(state.compileTimer);preliminary?.clear()}
+  await session.client.cancel();
+  await job.done;
+}
+async function closeProjectTab(id,{duringClose=false,decision=null}={}){
+  if(closingTabs&&!duringClose)return false;
+  const session=projectSessions.items.get(id);
+  if(!session||session.closing)return false;
+  session.closing=true;
+  try{
+    await stopTabPreview(session);
+    return await closeSelectedProjectTab(id,duringClose,decision);
+  }catch(error){toast(message(error));return false}
+  finally{session.closing=false}
+}
+
+async function closeSelectedProjectTab(id,duringClose,decision){
+  if(projectSessions.active?.project.id!==id&&!await switchProjectTab(id,{duringClose,schedule:false}))return false;
+  if(!canParkProject(state)||inlineTransaction||[...inlineSessions].some(context=>context.composing)){
+    toast('Finish the current edit before closing the project.');return false
+  }
+  if(dirty()||hasInlineDrafts()){
+    const action=decision??await chooseUnsavedAction();
+    if(action==='save'){
+      await saveProject();
+      if(dirty()||hasInlineDrafts())return false;
+    }else if(action!=='discard')return false;
+  }
+  const client=state.client,project=state.project;
+  if(project?.id!==id)return false;
+  state.saving=true;editorReadOnly();updateControls();
+  try{
+    await client.flush();
+    const reply=await invoke('close_document',{projectId:id,revision:client.snapshot.revision,discardRecovery:true});
+    if(reply?.warning)toast(reply.warning);
+  }catch(error){toast(message(error));return false}
+  finally{state.saving=false;editorReadOnly();updateControls()}
+  const oldView=state.view,oldPDF=state.pdf;
+  for(const context of inlineSessions)closeInlineEdit(context);
+  parkCurrentProject();projectSessions.forget(id);
+  const next=[...projectSessions.items.keys()].at(-1);
+  if(next){
+    restoreProjectTab(next);sendSelection();
+    resumeProjectCompile();
+  }else{
+    Object.assign(state,{project:null,client:null,sources:{},saved:{},savedProfile:null,file:'',engine:'auto',
+      revision:0,compiled:-1,result:null,pdf:null,view:null,recovery:null,restoredDirty:false,compileApproved:false,
+      canUndo:false,canRedo:false});
+    syncEditor();status();updateControls();void homeLauncher.show();
+  }
+  oldView?.dispose();
+  if(oldPDF)try{await oldPDF.destroy()}catch(error){toast(message(error))}
+  return true;
+}
+async function closeAllProjectTabs(mainId){
+  if(closingTabs)return;
+  closingTabs=true;
+  editorReadOnly();
+  const onHome=homeLauncher.onHome;
+  const decisions=new Map();
+  let ready=false;
+  try{
+    // Gather choices before releasing any project. Cancel leaves every tab open.
+    for(const id of [mainId,...[...projectSessions.items.keys()].filter(id=>id!==mainId)]){
+      if(!await switchProjectTab(id,{duringClose:true,schedule:false}))return;
+      const decision=dirty()||hasInlineDrafts()?await chooseUnsavedAction():'discard';
+      if(decision!=='save'&&decision!=='discard')return;
+      decisions.set(id,decision);
+    }
+    // Run all requested saves before discarding any other tab.
+    for(const [id,decision] of decisions){
+      if(decision!=='save')continue;
+      if(!await switchProjectTab(id,{duringClose:true,schedule:false}))return;
+      await stopTabPreview(projectSessions.active);
+      await saveProject();
+      if(dirty()||hasInlineDrafts())return;
+    }
+    for(const id of decisions.keys()){
+      if(!await closeProjectTab(id,{duringClose:true,decision:'discard'}))return;
+    }
+    ready=true;
+  }finally{
+    if(!ready&&projectSessions.items.has(mainId)){
+      await switchProjectTab(mainId,{duringClose:true,schedule:false});
+      if(onHome)void homeLauncher.show();
+    }
+    closingTabs=false;
+    editorReadOnly();
+    if(!ready)resumeProjectCompile();
+  }
+  await getCurrentWindow().close();
+}
+
 function chooseUnsavedAction(){
   const dialog=$('unsaved-close-dialog');
+  $('unsaved-close-project').textContent=state.project?.name||'';
   dialog.returnValue='';
   return new Promise(resolve=>{
     dialog.showModal();
@@ -1516,6 +1981,11 @@ const closeController=new CloseController({getState:()=>state,isDirty:()=>dirty(
   lock:()=>{state.saving=true;editorReadOnly();updateControls()},
   unlock:()=>{state.saving=false;editorReadOnly();updateControls()}});
 getCurrentWindow().onCloseRequested(event=>{
+  if(projectSessions.items.size>1||closingTabs){
+    event.preventDefault();
+    if(!closingTabs)void closeAllProjectTabs(projectSessions.active?.project.id).catch(error=>toast(message(error)));
+    return;
+  }
   if(inlineEditContext){
     if(hasInlineDrafts()){
       if(!$('auto').checked&&!inlineTransaction&&!draftRecoveryEnabled)return closeController.handle(event);
@@ -1529,6 +1999,25 @@ getCurrentWindow().onCloseRequested(event=>{
   }
   return closeController.handle(event);
 });
+// Tab navigation is available even when the editor owns keyboard focus.
+window.addEventListener('keydown',event=>{
+  if(event.defaultPrevented||event.isComposing||!event.ctrlKey||event.altKey||event.metaKey||event.shiftKey||
+      document.querySelectorAll('dialog[open]').length)return;
+  if(event.key==='w'||event.key==='W'){
+    const id=projectSessions.active?.project.id;
+    if(!id||homeLauncher.onHome)return;
+    event.preventDefault();event.stopPropagation();void closeProjectTab(id);
+    return;
+  }
+  if(event.key!=='PageUp'&&event.key!=='PageDown')return;
+  const ids=[...projectSessions.items.keys()];
+  if(!ids.length)return;
+  event.preventDefault();event.stopPropagation();
+  const current=homeLauncher.onHome?-1:ids.indexOf(projectSessions.active?.project.id);
+  const step=event.key==='PageDown'?1:-1;
+  const index=current<0?(step>0?0:ids.length-1):(current+step+ids.length)%ids.length;
+  void switchProjectTab(ids[index]);
+},true);
 document.addEventListener('keydown',event=>{
   if(homeLauncher.onHome||editor.hasTextFocus()||document.querySelectorAll('dialog[open]').length||event.target.closest('input,textarea,select,[contenteditable]'))return;
   if(event.ctrlKey||event.metaKey){

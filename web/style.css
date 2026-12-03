@@ -112,3 +112,9 @@ header{gap:7px;padding:0 12px}header #project-name{max-width:160px;overflow:hidd
 .home-recent h2{font-size:16px;margin:0 0 16px}
 #home-recents{display:grid;gap:8px}
 #home-recents button{text-align:left;min-height:42px;overflow-wrap:anywhere}
+
+#project-tabs{display:flex;align-items:center;gap:4px;min-width:0;overflow-x:auto}
+.project-tab{display:flex;flex-shrink:0;align-items:center;gap:2px}
+.project-tab button:first-child{max-width:14rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.project-tab button[aria-pressed=true]{background:#e2ecd9;color:#416335}
+.project-tab-close{min-width:25px;padding-inline:4px}

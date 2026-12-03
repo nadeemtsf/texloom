@@ -33,7 +33,7 @@ pub fn list_label_chars(
         check(period, "Unsupported numbered list label")?;
     } else {
         check(
-            matches!(value, '•' | '·' | '∙' | '‧' | '▪' | '◦' | '–' | '−' | '∗'),
+            texloom_build::verification::is_supported_bullet_label(value),
             "Unsupported bullet list label",
         )?;
     }

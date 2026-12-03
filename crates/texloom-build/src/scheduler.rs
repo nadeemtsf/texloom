@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Condvar, Mutex,
@@ -20,23 +21,53 @@ impl Cancellation {
         }
     }
 }
+struct Job {
+    id: u64,
+    cancel: Cancellation,
+    sequence: Option<u64>,
+}
+
 #[derive(Default)]
 struct State {
     next: u64,
     running: Option<u64>,
-    latest: Option<(u64, String, Cancellation, Option<u64>)>,
-    fences: std::collections::BTreeMap<String, u64>,
+    queued: VecDeque<u64>,
+    latest: BTreeMap<String, Job>,
+    sequence_floor: BTreeMap<String, u64>,
 }
+
+impl State {
+    fn forget(&mut self, project: &str, id: u64) {
+        self.queued.retain(|queued| *queued != id);
+        if self.latest.get(project).is_some_and(|job| job.id == id) {
+            self.latest.remove(project);
+        }
+    }
+
+    fn cancel(&mut self, project: &str, through: Option<u64>) {
+        let Some(job) = self.latest.get(project) else { return };
+        if through.is_some_and(|sequence| job.sequence.is_some_and(|n| n > sequence)) {
+            return;
+        }
+        let id = job.id;
+        job.cancel.cancel();
+        self.forget(project, id);
+    }
+}
+
 #[derive(Default)]
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
 }
-/// One active compiler, one newest request. A waiting older request never runs.
+
+/// Serialize compiler processes and keep only the newest request per project.
+/// A new tab's compilation waits its turn without cancelling another tab.
 #[derive(Clone, Default)]
 pub struct Scheduler(Arc<Shared>);
 pub struct Ticket {
     shared: Arc<Shared>,
+    project: String,
     pub id: u64,
     cancel: Cancellation,
 }
@@ -53,76 +84,85 @@ impl Scheduler {
         self.request_inner(project, Some(sequence))
     }
     fn request_inner(&self, project: &str, sequence: Option<u64>) -> Result<Ticket, String> {
-        let mut s = self.0.state.lock().map_err(|e| e.to_string())?;
-        if sequence.is_some_and(|seq| s.fences.get(project).is_some_and(|f| seq <= *f)) {
-            return Err("Compilation already cancelled".into());
+        let mut state = self.0.state.lock().map_err(|error| error.to_string())?;
+        if sequence.is_some_and(|seq| state.sequence_floor.get(project).is_some_and(|previous| seq <= *previous)) {
+            return Err("Compilation already cancelled or superseded".into());
         }
-        if let Some((_, _, cancel, _)) = &s.latest {
-            cancel.cancel();
+        let id = state.next.checked_add(1).ok_or("Build sequence exhausted")?;
+        if let Some(sequence) = sequence {
+            state.sequence_floor.insert(project.into(), sequence);
         }
-        s.next = s.next.checked_add(1).ok_or("Build sequence exhausted")?;
-        let id = s.next;
+        state.cancel(project, None);
+        state.next = id;
         let cancel = Cancellation::default();
-        s.latest = Some((id, project.into(), cancel.clone(), sequence));
+        state.latest.insert(project.into(), Job { id, cancel: cancel.clone(), sequence });
+        state.queued.push_back(id);
         self.0.changed.notify_all();
-        Ok(Ticket {
-            shared: self.0.clone(),
-            id,
-            cancel,
-        })
+        Ok(Ticket { shared: self.0.clone(), project: project.into(), id, cancel })
     }
     pub fn cancel_project(&self, project: &str) {
-        if let Ok(s) = self.0.state.lock() {
-            if let Some((_, p, c, _)) = &s.latest {
-                if p == project {
-                    c.cancel();
-                }
-            }
+        if let Ok(mut state) = self.0.state.lock() {
+            state.cancel(project, None);
+            self.0.changed.notify_all();
+        }
+    }
+    pub fn release_project(&self, project: &str) {
+        if let Ok(mut state) = self.0.state.lock() {
+            state.cancel(project, None);
+            state.sequence_floor.remove(project);
             self.0.changed.notify_all();
         }
     }
     pub fn cancel_sequence(&self, project: &str, sequence: u64) {
-        if let Ok(mut s) = self.0.state.lock() {
-            let fence = s.fences.entry(project.into()).or_default();
+        if let Ok(mut state) = self.0.state.lock() {
+            let fence = state.sequence_floor.entry(project.into()).or_default();
             *fence = (*fence).max(sequence);
-            if let Some((_, p, c, seq)) = &s.latest {
-                if p == project && seq.is_none_or(|n| n <= sequence) {
-                    c.cancel();
-                }
-            }
+            state.cancel(project, Some(sequence));
             self.0.changed.notify_all();
         }
     }
 }
 impl Ticket {
     pub fn acquire(self) -> Result<Lease, String> {
-        let mut s = self.shared.state.lock().map_err(|e| e.to_string())?;
+        let mut state = self.shared.state.lock().map_err(|error| error.to_string())?;
         loop {
             self.cancel.check()?;
-            if s.latest.as_ref().map(|x| x.0) != Some(self.id) {
+            if state.latest.get(&self.project).is_none_or(|job| job.id != self.id) {
                 return Err("Build superseded".into());
             }
-            if s.running.is_none() {
-                s.running = Some(self.id);
+            if state.running.is_none() && state.queued.front() == Some(&self.id) {
+                state.queued.pop_front();
+                state.running = Some(self.id);
                 break;
             }
-            s = self.shared.changed.wait(s).map_err(|e| e.to_string())?;
+            state = self.shared.changed.wait(state).map_err(|error| error.to_string())?;
         }
-        drop(s);
+        drop(state);
         Ok(Lease {
-            shared: self.shared,
-            id: self.id,
-            cancel: self.cancel,
+            shared: self.shared.clone(), id: self.id, cancel: self.cancel.clone(),
         })
+    }
+}
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.shared.state.lock() {
+            if state.running == Some(self.id) {
+                return;
+            }
+            state.forget(&self.project, self.id);
+            self.shared.changed.notify_all();
+        }
     }
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        if let Ok(mut s) = self.shared.state.lock() {
-            if s.running == Some(self.id) {
-                s.running = None;
+        if let Ok(mut state) = self.shared.state.lock() {
+            if state.running == Some(self.id) {
+                state.running = None;
+                // A completed build still carries this cancellation token.
+                // Retain it until the project cancels, supersedes or closes.
+                self.shared.changed.notify_all();
             }
-            self.shared.changed.notify_all();
         }
     }
 }
@@ -152,6 +192,19 @@ mod tests {
         assert!(job.cancel.cancelled());
     }
     #[test]
+    fn a_finished_build_retains_its_per_project_cancellation_token() {
+        let scheduler = Scheduler::default();
+        let first = scheduler.request_sequence("a", 3).unwrap().acquire().unwrap();
+        let published = first.cancel.clone();
+        drop(first);
+        let other = scheduler.request_sequence("b", 1).unwrap().acquire().unwrap();
+        scheduler.cancel_sequence("a", 2);
+        assert!(!published.cancelled());
+        scheduler.cancel_sequence("a", 3);
+        assert!(published.cancelled());
+        assert!(!other.cancel.cancelled());
+    }
+    #[test]
     fn cancellation_fence_also_rejects_a_job_that_has_not_started_yet() {
         let s = Scheduler::default();
         s.cancel_sequence("p", 4);
@@ -159,5 +212,46 @@ mod tests {
         let newer = s.request_sequence("p", 5).unwrap().acquire().unwrap();
         s.cancel_sequence("p", 4);
         assert!(!newer.cancel.cancelled());
+    }
+
+    #[test]
+    fn two_projects_wait_independently_and_a_dropped_ticket_releases_the_queue() {
+        let scheduler = Scheduler::default();
+        let first = scheduler.request("first").unwrap().acquire().unwrap();
+        let dropped = scheduler.request("dropped").unwrap();
+        let second = scheduler.request("second").unwrap();
+        let replacement = scheduler.request("second").unwrap();
+        assert!(!first.cancel.cancelled());
+        assert!(second.acquire().is_err());
+        drop(dropped);
+        drop(first);
+        let second = replacement.acquire().unwrap();
+        assert!(!second.cancel.cancelled());
+    }
+
+    #[test]
+    fn late_or_duplicate_requests_do_not_cancel_the_newer_job() {
+        let scheduler = Scheduler::default();
+        let incoming = scheduler.request_sequence("main", 7).unwrap().acquire().unwrap();
+        assert!(scheduler.request_sequence("main", 6).is_err());
+        assert!(scheduler.request_sequence("main", 7).is_err());
+        assert!(!incoming.cancel.cancelled());
+        drop(incoming);
+        assert!(scheduler.request_sequence("main", 6).is_err());
+        scheduler.release_project("main");
+        assert!(scheduler.request_sequence("main", 1).unwrap().acquire().is_ok());
+    }
+
+    #[test]
+    fn a_project_cancel_does_not_poison_other_queued_projects() {
+        let scheduler = Scheduler::default();
+        let first = scheduler.request("first").unwrap().acquire().unwrap();
+        let second = scheduler.request_sequence("second", 3).unwrap();
+        let third = scheduler.request_sequence("third", 3).unwrap();
+        scheduler.cancel_sequence("second", 3);
+        assert!(second.acquire().is_err());
+        assert!(!first.cancel.cancelled());
+        drop(first);
+        assert!(!third.acquire().unwrap().cancel.cancelled());
     }
 }

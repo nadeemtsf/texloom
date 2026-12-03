@@ -214,6 +214,7 @@ impl Backend {
             draft_warning: [recovered.warning, source_only.then(||"The original project folder is missing. Source and history were recovered; use Save a copy to write source files to a new folder. Images and other missing assets cannot be recovered from the typing journal.".into())]
                 .into_iter().flatten().reduce(|a,b|a+" "+&b),
             source_only,
+            workspace_key: (!source_only).then(|| crate::service::workspace_key(&root)),
         })
     }
     pub fn discard_typing_draft(&self, draft_id: &str) -> Result<Inventory> {
@@ -243,7 +244,7 @@ impl Backend {
         let journal = documents
             .remove(id)
             .and_then(|slot| slot.protection.journal);
-        self.scheduler.cancel_project(id);
+        self.scheduler.release_project(id);
         self.projects.lock().map_err(fail)?.remove(id);
         self.disk_snapshots.lock().map_err(fail)?.remove(id);
         self.displayed.lock().map_err(fail)?.remove(id);

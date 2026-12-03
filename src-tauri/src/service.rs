@@ -139,6 +139,13 @@ pub struct Project {
     pub draft_warning: Option<String>,
     #[serde(default)]
     pub source_only: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature="typegen", ts(optional))]
+    pub workspace_key: Option<String>,
+}
+
+fn workspace_key(root: &Path) -> String {
+    texloom_build::snapshot::Fingerprint::bytes(root.as_os_str().as_encoded_bytes()).sha256
 }
 
 #[derive(Deserialize)]
@@ -332,6 +339,7 @@ impl Backend {
             restored: false,
             draft_warning: None,
             source_only: false,
+            workspace_key: Some(workspace_key(&root)),
         })
     }
     fn project_root(&self, id: &str) -> Result<PathBuf> {
@@ -469,10 +477,10 @@ impl Backend {
         })
     }
     pub fn cancel_compilation(&self, id: &str, sequence: u64, token: Option<&str>) {
-        self.scheduler.cancel_sequence(id, sequence);
-        if let Some(token) = token {
-            if let Ok(mut docs) = self.documents.lock() {
-                if let Some(slot) = docs.get_mut(id) {
+        if let Ok(mut docs) = self.documents.lock() {
+            if let Some(slot) = docs.get_mut(id) {
+                self.scheduler.cancel_sequence(id, sequence);
+                if let Some(token) = token {
                     slot.discard(token);
                 }
             }

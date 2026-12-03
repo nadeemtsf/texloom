@@ -56,11 +56,28 @@ export function restorePDFScrollAnchor(elements,anchor){
 export function publishPDFView(prepared,elements,{preserveAnchor=false}={}) {
   const anchor=preserveAnchor?capturePDFScrollAnchor(elements):null;
   const scroll=elements.scroller.scrollTop;
-  elements.pages.replaceChildren(prepared.fragment);
+  elements.pages.replaceChildren(...prepared.pages.map(page=>page.shell));
   elements.pages.classList.toggle('read-mode',prepared.mode==='read');
   elements.scroller.scrollTop=scroll;
   restorePDFScrollAnchor(elements,anchor);
   elements.count.textContent=prepared.pageCount+' '+(prepared.pageCount===1?'page':'pages');
   elements.empty.classList.add('hidden');
   prepared.mount?.({...elements,onError:error=>{elements.count.textContent=String(error?.message||error)}});
+}
+
+/** Retain a compiled view for another project without leaving its observer
+ * connected to the active tab's viewport. Its page shells remain reusable. */
+export function parkPDFView(view,elements){
+  const position={anchor:capturePDFScrollAnchor(elements),top:elements.scroller.scrollTop,
+    left:elements.scroller.scrollLeft};
+  view.unmount();
+  elements.pages.replaceChildren();
+  return position;
+}
+
+export function returnPDFView(view,elements,position){
+  publishPDFView(view,elements);
+  elements.scroller.scrollLeft=position.left;
+  elements.scroller.scrollTop=position.top;
+  restorePDFScrollAnchor(elements,position.anchor);
 }
