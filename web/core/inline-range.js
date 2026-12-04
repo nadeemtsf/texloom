@@ -143,9 +143,11 @@ export function planPlainParagraphDelete(entry,selection,options){
 }
 
 export function planPlainParagraphChange(entry,{anchor,head},{key,word=false,replacement=''}={}){
-  if(replacement.length>4096||/[\x00-\x1f\x7f-\x9f]/u.test(replacement)||
-      !replacement&&key!=='Backspace'&&key!=='Delete')return null;
   if(!Number.isInteger(anchor)||!Number.isInteger(head))return null;
+  const split=key==='Enter';
+  if(split)replacement='\n';
+  else if(replacement.length>4096||/[\x00-\x1f\x7f-\x9f]/u.test(replacement)||
+      !replacement&&key!=='Backspace'&&key!=='Delete')return null;
   const paragraphs=literalParagraphs(entry);
   if(!paragraphs)return null;
 
@@ -154,8 +156,12 @@ export function planPlainParagraphChange(entry,{anchor,head},{key,word=false,rep
   if(boundary&&(!boundary.has(anchor)||!boundary.has(head)))return null;
   const edge=step=>word?wordDeletionBoundary(entry.text,head,step<0):
     neighboringBoundary(entry.text.length,boundary,head,step);
-  const start=collapsed&&key==='Backspace'?edge(-1):Math.min(anchor,head);
-  const end=collapsed&&key==='Delete'?edge(1):Math.max(anchor,head);
+  let start=collapsed&&key==='Backspace'?edge(-1):Math.min(anchor,head);
+  let end=collapsed&&key==='Delete'?edge(1):Math.max(anchor,head);
+  if(split){
+    while(entry.text[start-1]===' ')start--;
+    while(entry.text[end]===' ')end++;
+  }
   if(start<0||end>entry.text.length||start===end&&!replacement||boundary&&(!boundary.has(start)||!boundary.has(end)))return null;
 
   let displayStart=0,first=null;
@@ -168,7 +174,7 @@ export function planPlainParagraphChange(entry,{anchor,head},{key,word=false,rep
         row:i===0?entry.rows[0]:entry.rows.find(row=>row.start===displayStart)};
     }
     if(displayStart<=end&&end<=displayEnd){
-      if(!first?.row||i-first.i>=24)return null;
+      if(!first?.row||i-first.i>=24||split&&i!==first.i)return null;
       const rawTo=rawStart+offsets[end-displayStart];
       const joined=first.prefix+replacement+paragraph.slice(end-displayStart);
       // Ordinary TeX space folding would otherwise change the draft width.
@@ -180,15 +186,16 @@ export function planPlainParagraphChange(entry,{anchor,head},{key,word=false,rep
       const right=paragraphs[i+1]?.editorOffsets[0];
       const caretAfter=joined?null:paragraphs[first.i-1]?.editorOffsets.at(-1)??
         (right===undefined?null:right-(sourceEnd-sourceStart));
+      const history=split?{anchor:editorOffsets[anchor-displayStart],head:editorOffsets[head-displayStart]}:
+        {anchor:collapsed?originalCaret:anchor<head?sourceStart:sourceEnd,
+          head:collapsed?originalCaret:anchor<head?sourceEnd:sourceStart};
       return {
         text:entry.text.slice(0,start)+replacement+entry.text.slice(end),
         joined,replacement,line:first.row.line,proofStart:first.paragraphStart,caretInParagraph:first.prefix.length,caretAfter,
         selection:{...entry,start:sourceStart,end:sourceEnd,content:entry.content.slice(first.rawFrom,rawTo)},
         separator:collapsed&&!replacement?{start,end}:null,
         displayRange:{start,end},
-        history:{file:entry.file,
-          anchor:collapsed?originalCaret:anchor<head?sourceStart:sourceEnd,
-          head:collapsed?originalCaret:anchor<head?sourceEnd:sourceStart}
+        history:{file:entry.file,...history}
       };
     }
     displayStart=displayEnd+1;
@@ -255,6 +262,16 @@ export function planAdjacentPdfDelete(index,{anchor,head},{key,word=false}={}){
 }
 
 
+export function tailPdfParagraph(entry){
+  const parts=literalParagraphs(entry),part=parts?.at(-1),preceding=parts?.at(-2);
+  if(!part||preceding&&entry.content.slice(preceding.start+preceding.offsets.at(-1),part.start).startsWith('\\\\'))return null;
+  const displayStart=entry.text.length-part.text.length;
+  const row=entry.rows.find(row=>row.start===displayStart);
+  if(!row)return null;
+  const start=part.editorOffsets[0],end=part.editorOffsets.at(-1);
+  return {selection:{...entry,start,end,content:entry.content.slice(part.start)},text:part.text,line:row.line};
+}
+
 /** Locate a checked reflow by the exact start of the authored paragraph. */
 export function exactPdfParagraph(index,file,start,text){
   let result=null;
@@ -274,6 +291,13 @@ export function exactPdfParagraph(index,file,start,text){
   return result;
 }
 
+export function exactPdfParagraphSplit(index,file,firstStart,secondStart,firstText,secondText){
+  const first=exactPdfParagraph(index,file,firstStart,firstText);
+  const second=exactPdfParagraph(index,file,secondStart,secondText);
+  if(!first||!second||second.entry.page<first.entry.page||second.entry.page>first.entry.page+1)return null;
+  return second;
+}
+
 /** Reproject a saved selection from exact editor offsets onto a new PDF view. */
 export function literalPdfHistoryRange(index,selection){
   if(!index||selection.secondary?.length)return null;
@@ -281,7 +305,8 @@ export function literalPdfHistoryRange(index,selection){
     let matched=null;
     for(const entry of index.entries){
       if(entry.file!==selection.file||position<entry.start||position>entry.end||entry.readOnly)continue;
-      const paragraphs=literalParagraphs(entry);
+      const paragraphs=entry.listItem||entry.headingAfter!==undefined?
+        buildPlainProjection(entry):literalParagraphs(entry);
       if(!paragraphs)continue;
       let start=0,offset=null;
       for(const {text,editorOffsets} of paragraphs){

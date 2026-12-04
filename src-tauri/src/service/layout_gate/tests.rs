@@ -2342,3 +2342,153 @@ fn image_removal_refuses_a_size_change_to_the_remaining_image() {
     assert!(!removes_one_image(&before, &BTreeMap::from([((105, 200), 1)])));
     assert!(!removes_one_image(&before, &BTreeMap::new()));
 }
+
+#[test]
+#[ignore = "requires installed pdfLaTeX and the pinned Windows verifier"]
+fn inline_paragraph_enter_real_engine_workflow() {
+    for reflow in [false, true] {
+        let preset = if reflow { "\\setlength{\\textheight}{26pt}\r\n\\setlength{\\parskip}{8pt}\r\n" } else { "" };
+        let original = format!("\\documentclass{{article}}\r\n\\pagestyle{{empty}}\r\n{preset}\\begin{{document}}\r\nBefore.\r\n\r\nQuiet first. Next sentence.\r\n\r\nAfter.\r\n\\end{{document}}\r\n");
+        let changed = original.replace(". Next", ".\r\n\r\nNext");
+        let byte_start = original.find(" Next").unwrap();
+        let projection = EditorProjection::new(&original);
+        let point = projection.editor_offset(byte_start).unwrap();
+        let mut fixture = Fixture::new(&original);
+        prepare_test_verifier(&mut fixture);
+        let path = fixture.root.join("project/main.tex").to_string_lossy().into_owned();
+        let backend = &fixture.backend;
+        let project = backend.open_project_with_profile(Some(path.clone()), Some(ProjectProfile {
+            schema: 1, main: "main.tex".into(), engine: "pdflatex".into(),
+        })).unwrap();
+        let id = &project.id;
+        let baseline = backend.compile_document(id, 0, None, None, 1).unwrap();
+        let artifact = backend.layout_build(&baseline.build_id).unwrap();
+        let checked = backend.inspect_layout(&artifact, None, &Cancellation::default()).unwrap();
+        let first = checked.view.glyphs.iter().find(|glyph| glyph.text == "Q").unwrap();
+        let request: ObjectEditRequest = serde_json::from_value(json!({
+            "sources": project.sources, "main":"main.tex", "file":"main.tex",
+            "action":"split_plain_paragraph", "id":"paragraph-enter", "selection":[point,point+1],
+            "expected":" ", "content":"Quiet first.\nNext sentence.", "plain":true,
+            "inline_origin":{"page":first.page+1,"x":first.bounds.x,
+                "y":first.bounds.y+first.bounds.height/2.0},
+        })).unwrap();
+        let plan = visual::plan_object_edit(request.clone()).unwrap();
+        assert_eq!(plan.sources, sources(&changed));
+        let prepared = backend.document_prepare_visual(
+            id, 0, plan.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
+        ).unwrap();
+        let result = backend.compile_document(id, 0, Some(&prepared.token), None, 2)
+            .unwrap_or_else(|error| panic!("ordinary prose split (reflow {reflow}): {error}"));
+        assert!(result.ok && result.verification_eligible, "{}", result.log);
+        let artifact = backend.layout_build(&result.build_id).unwrap();
+        let checked = backend.inspect_layout(&artifact, None, &Cancellation::default()).unwrap();
+        let page_of = |s| checked.view.glyphs.iter().find(|glyph| glyph.text == s).unwrap().page;
+        assert_eq!(page_of("N"), page_of("Q")+usize::from(reflow));
+        let edited = backend.document_commit(id, &prepared.token, &result.build_id).unwrap();
+        backend.save_document(id, edited.revision).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+        let undone = backend.document_history(id, edited.revision, false).unwrap();
+        backend.save_document(id, undone.revision).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+}
+
+#[test]
+#[ignore = "requires installed pdfLaTeX and the pinned Windows verifier"]
+fn heading_paragraph_real_engine_workflow_preserves_reference_labels() {
+    let original = "\\documentclass{article}\n\\pagestyle{empty}\n\\begin{document}\n\\section[Short title]{Verified title}\\label{sec:checked}\nFollowing prose.\n\\section*{Separate section}\\label{sec:other}\nFollowing section body.\n\\end{document}\n";
+    let changed = original.replace("{sec:checked}", "{sec:checked}\n\nNew cost is 15\\%.\n\n");
+    let mut fixture = Fixture::new(original);
+    prepare_test_verifier(&mut fixture);
+    let path = fixture.root.join("project/main.tex").to_string_lossy().into_owned();
+    let backend = &fixture.backend;
+    let project = backend.open_project_with_profile(Some(path.clone()), Some(ProjectProfile {
+        schema: 1, main: "main.tex".into(), engine: "pdflatex".into(),
+    })).unwrap();
+    let id = &project.id;
+    let baseline = backend.compile_document(id, 0, None, None, 1).unwrap();
+    let artifact = backend.layout_build(&baseline.build_id).unwrap();
+    let checked = backend.inspect_layout(&artifact, None, &Cancellation::default()).unwrap();
+    let first = checked.view.glyphs.iter().find(|glyph| glyph.text == "1").unwrap();
+    let flow = visual::inline_flows(original).unwrap().into_iter().find(|flow| flow.text == "Verified title").unwrap();
+    assert!(flow.heading_after.unwrap()>flow.range[1]+1);
+    let request: ObjectEditRequest = serde_json::from_value(json!({
+        "sources":project.sources, "main":"main.tex", "file":"main.tex",
+        "action":"insert_inline_continuation", "id":"heading-paragraph", "selection":flow.range,
+        "expected":flow.expected, "content":"New cost is 15%.", "plain":true,
+        "inline_origin":{"page":first.page+1,"x":first.bounds.x,"y":first.bounds.y+first.bounds.height/2.0},
+    })).unwrap();
+    let plan = visual::plan_object_edit(request.clone()).unwrap();
+    assert_eq!(plan.sources, sources(&changed));
+    let prepared = backend.document_prepare_visual(
+        id, 0, plan.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
+    ).unwrap();
+    let result = backend.compile_document(id, 0, Some(&prepared.token), None, 2).unwrap();
+    assert!(result.ok && result.verification_eligible, "{}", result.log);
+    let edited = backend.document_commit(id, &prepared.token, &result.build_id).unwrap();
+    backend.save_document(id, edited.revision).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+    let undone = backend.document_history(id, edited.revision, false).unwrap();
+    backend.save_document(id, undone.revision).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+}
+
+#[test]
+#[ignore = "requires installed pdfLaTeX and the pinned Windows verifier"]
+fn inline_continuation_real_engine_workflow_adds_prose_and_standard_list_items() {
+    let fixtures = [
+        (
+            "\\begin{document}\nQuiet prose.\n\nLast prose.\n\\end{document}",
+            "Quiet prose.", "Fresh paragraph.", "\n\nFresh paragraph.\n\n", "Q",
+        ),
+        (
+            "\\begin{document}\n\\begin{itemize}\n\\item Outer parent.\n\\begin{itemize}\n  \\item\\label{keep} Quiet nested.\n  \\item Later nested.\n\\end{itemize}\n\\item Outer sibling.\n\\end{itemize}\n\\end{document}",
+            "Quiet nested.", "Fresh nested item.", "\n  \\item Fresh nested item.\n", "Q",
+        ),
+        (
+            "\\begin{document}\n\\begin{enumerate}\n\\item Earlier numbered.\n\\item\\label{item:kept} Quiet numbered.\n\\end{enumerate}\n\\end{document}",
+            "Quiet numbered.", "Next numbered item.", "\n\\item Next numbered item.\n", "Q",
+        ),
+    ];
+    for (contents, selected, body, insertion, letter) in fixtures {
+        let original = format!("\\documentclass{{article}}\n\\pagestyle{{empty}}\n{contents}");
+        let at = original.find(selected).unwrap() + selected.len();
+        let mut changed = original.clone();
+        changed.insert_str(at, insertion);
+        let mut fixture = Fixture::new(&original);
+        prepare_test_verifier(&mut fixture);
+        let path = fixture.root.join("project/main.tex").to_string_lossy().into_owned();
+        let backend = &fixture.backend;
+        let project = backend.open_project_with_profile(Some(path.clone()), Some(ProjectProfile {
+            schema: 1, main: "main.tex".into(), engine: "pdflatex".into(),
+        })).unwrap();
+        let id = &project.id;
+        let baseline = backend.compile_document(id, 0, None, None, 1).unwrap();
+        let artifact = backend.layout_build(&baseline.build_id).unwrap();
+        let checked = backend.inspect_layout(&artifact, None, &Cancellation::default()).unwrap();
+        let first = checked.view.glyphs.iter().find(|glyph| glyph.text == letter).unwrap();
+        let projection = EditorProjection::new(&original);
+        let start = projection.editor_offset(at-selected.len()).unwrap();
+        let end = projection.editor_offset(at).unwrap();
+        let request: ObjectEditRequest = serde_json::from_value(json!({
+            "sources":project.sources,"main":"main.tex","file":"main.tex",
+            "action":"insert_inline_continuation", "id":"add-following-text",
+            "selection":[start,end],"expected":selected,"content":body,"plain":true,
+            "inline_origin":{"page":first.page+1,"x":first.bounds.x,"y":first.bounds.y+first.bounds.height/2.0},
+        })).unwrap();
+        let plan = visual::plan_object_edit(request.clone()).unwrap();
+        assert_eq!(plan.sources, sources(&changed));
+        let prepared = backend.document_prepare_visual(
+            id, 0, plan.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
+        ).unwrap();
+        let result = backend.compile_document(id, 0, Some(&prepared.token), None, 2)
+            .unwrap_or_else(|error| panic!("{selected}: {error}"));
+        assert!(result.ok && result.verification_eligible, "{}", result.log);
+        let edited = backend.document_commit(id, &prepared.token, &result.build_id).unwrap();
+        backend.save_document(id, edited.revision).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+        let undone = backend.document_history(id, edited.revision, false).unwrap();
+        backend.save_document(id, undone.revision).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+}

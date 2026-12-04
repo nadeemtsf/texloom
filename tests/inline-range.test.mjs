@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {buildInlineIndex} from '../web/core/inline-text.js';
-import {exactPdfParagraph,extendPlainParagraphDelete,inlineRangeParts,literalPdfHistoryRange,moveRangeHead,moveRangeRow,moveRangeWord,planAdjacentPdfDelete,planPlainParagraphDelete,reprojectRangePoint} from '../web/core/inline-range.js';
+import {exactPdfParagraph,exactPdfParagraphSplit,extendPlainParagraphDelete,inlineRangeParts,literalPdfHistoryRange,moveRangeHead,moveRangeRow,moveRangeWord,planAdjacentPdfDelete,planPlainParagraphChange,planPlainParagraphDelete,reprojectRangePoint} from '../web/core/inline-range.js';
 
 function twoPassages(gap='\r\n\r\n'){
   const a='First e\u0301.',b='👩🏽‍🔬 second.';
@@ -292,4 +292,37 @@ test('a whole-paragraph Delete plans the surviving PDF caret using exact source 
   assert.deepEqual(backward.history,{file:entry.file,anchor:entry.start+end+1,head:entry.start+start+1});
   const leading=planPlainParagraphDelete(entry,{anchor:first.length,head:0},{key:'Delete'});
   assert.equal(leading.caretAfter,entry.start+2);
+});
+
+test('Enter splits inside ordinary PDF prose and captures the original insertion point',()=>{
+ const entry=prose('First sentence. Next sentence.','First sentence. Next sentence.');
+ const before=planPlainParagraphChange(entry,{anchor:15,head:15},{key:'Enter'});
+ const after=planPlainParagraphChange(entry,{anchor:16,head:16},{key:'Enter'});
+ assert.equal(before.selection.content,' ');
+ assert.deepEqual(before.selection,after.selection);
+ assert.equal(before.joined,'First sentence.\nNext sentence.');
+ assert.equal(before.history.head,55);
+ assert.equal(after.history.head,56);
+ assert.equal(planPlainParagraphChange(entry,{anchor:0,head:0},{key:'Enter'}),null);
+});
+
+test('a split across a typeset page break resolves both exact authored paragraphs',()=>{
+  const first={...prose('First sentence.','First sentence.'),page:3};
+  const second={...prose('Next sentence.','Next sentence.'),start:57,end:71,page:4};
+  const index={entries:[first,second]};
+  assert.deepEqual(exactPdfParagraphSplit(index,first.file,40,57,first.text,second.text),{entry:second,offset:0});
+  assert.equal(exactPdfParagraphSplit(index,first.file,40,56,first.text,second.text),null);
+  assert.equal(exactPdfParagraphSplit(index,first.file,40,57,second.text,second.text),null);
+  second.page=5;
+  assert.equal(exactPdfParagraphSplit(index,first.file,40,57,first.text,second.text),null);
+});
+
+test('a heading or ordinary bullet can reproject an exact prior caret for Undo',()=>{
+  for (const structure of [{headingAfter:66},{listItem:true,ordinaryBullet:true}]){
+    const entry={...prose('Sole text.','Sole text.'),...structure};
+    entry.rows[0].line.originalLine={};
+    entry.expected_source=' '.repeat(entry.start)+entry.content;
+    const restored=literalPdfHistoryRange({entries:[entry]},{file:entry.file,anchor:44,head:44});
+    assert.equal(restored.head.offset,4);
+  }
 });
