@@ -1,4 +1,5 @@
-import {bindBidiGlyphs,measureBidiOrders} from './bidi-geometry.js';
+import {buildPlainProjection} from './inline-plain-source.js';
+import {bindBidiGlyphLayout,measureBidiOrders} from './bidi-geometry.js';
 
 // Map the text that TeX actually painted to UTF-16 positions in the native
 // source projection. Each offset is a caret boundary, including soft wraps.
@@ -223,20 +224,42 @@ export function findBidiCandidates(view,groups){
   return byPage;
 }
 
+function editableBidiLayout(document,flow,line,layout){
+  const first=line.runs?.[0];
+  const plain=buildPlainProjection({text:flow.text,content:flow.expected,start:0});
+  if(plain?.length!==1||!first?.font||!Number.isFinite(line.baseline)||
+      line.runs.some(run=>run.font!==first.font||Math.abs(run.size-first.size)>0.05||
+        Math.abs(run.baseline-line.baseline)>0.5))return null;
+  // Some rows have the same glyph order in either base direction. Preserve
+  // that proven order and use the first strong letter for local draft alignment.
+  const {clusters}=layout;
+  const initial=flow.text.match(/\p{Letter}/u)?.[0];
+  const base=layout.base??(initial&&rtlScript.test(initial)?'rtl':'ltr');
+  const font=first.size+'px '+JSON.stringify(first.font)+', Arial, serif';
+  const [original]=measureBidiOrders(document,flow.text,{font,bases:[base]});
+  if(original?.length!==clusters.length)return null;
+  const advance=original.at(-1).right;
+  const ratio=line.width/advance;
+  if(!Number.isFinite(ratio)||ratio<0.8||ratio>1.25)return null;
+  const left=line.x,right=left+line.width;
+  if(original.some((glyph,i)=>glyph.start!==clusters[i].start||
+      Math.abs((glyph.left+glyph.right)*ratio/2+left-(clusters[i].left+clusters[i].right)/2)>1.5))return null;
+  return {base,font,ratio,left,right};
+}
+
 export function bindBidiPage(index,sources,document,candidates,glyphs){
   const mapped=[];
   for(const {file,flow,order,line} of candidates){
     const [start,end]=flow.range;
-    // Mixed runs are read-only until their source occurrence can also pass
-    // the edit-specific independent layout checks.
     if(index.byLine.has(line)||index.entries.some(entry=>entry.file===file&&entry.start<end&&start<entry.end))continue;
     const glyphsOnLine=glyphs.filter(({x,y,width,height})=>x+width/2>=line.x-1&&x+width/2<=line.x+line.width+1&&
       y+height/2>=line.y-1&&y+height/2<=line.y+line.height+1);
-    const clusters=bindBidiGlyphs(measureBidiOrders(document,flow.text),glyphsOnLine);
-    if(!clusters)continue;
-    const row={line,start:0,end:flow.text.length,clusters};
+    const layout=bindBidiGlyphLayout(measureBidiOrders(document,flow.text),glyphsOnLine);
+    if(!layout)continue;
+    const bidiLayout=editableBidiLayout(document,flow,line,layout);
+    const row={line,start:0,end:flow.text.length,clusters:layout.clusters};
     const entry={file,kind:'source',start,end,content:flow.expected,expected_source:sources[file],
-      text:flow.text,rows:[row],page:line.page,readOnly:true,order};
+      text:flow.text,rows:[row],page:line.page,readOnly:!bidiLayout,bidiLayout,order};
     const item={entry,row};
     index.byLine.set(line,item);
     if(!index.bySource.has(file))index.bySource.set(file,new Map());

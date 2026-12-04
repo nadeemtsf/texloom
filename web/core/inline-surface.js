@@ -136,7 +136,7 @@ export class InlineSurface {
     const left=Math.min(...rows.map(r=>r.line.x));
     const rtl=rows.every(row=>isRTLLine(row.line));
     const right=rtl?Math.max(...rows.map(r=>r.line.x+r.line.width)):0;
-    node.dir=rtl?'rtl':'ltr';
+    node.dir=entry.bidiLayout?.base??(rtl?'rtl':'ltr');
     const newBlock=()=>{const block=document.createElement('div');fragment.append(block);return block};
     let block=newBlock(),cursor=0;
     const literal=end=>{
@@ -147,7 +147,12 @@ export class InlineSurface {
       }
       cursor=end;
     };
-    for(const [i,row] of (entry.multiPage||entry.readOnly?[]:rows).entries()){
+    if(entry.bidiLayout){
+      const run=rows[0].line.runs[0];
+      block.style.fontFamily=JSON.stringify(run.font)+', Arial, serif';
+      block.style.fontSize=run.size*scale+'px';
+    }
+    for(const [i,row] of (entry.multiPage||entry.readOnly||entry.bidiLayout?[]:rows).entries()){
       literal(row.start);
       if(!block.hasChildNodes()){
         const indent=rtl?right-row.line.x-row.line.width:row.line.x-left;
@@ -206,7 +211,8 @@ export class InlineSurface {
     this.clearDraftHit();
     for(const row of this.draftRows||[]){
       const line=row.line.originalLine||row.line;
-      const [begin,end]=[row.stops[0],row.stops.at(-1)];
+      const [begin,end]=row.clusters?[row.clusters[0].left,row.clusters.at(-1).right]:
+        [row.stops[0],row.stops.at(-1)];
       const left=Math.min(line.x,begin,end),right=Math.max(line.x+line.width,begin,end);
       const hit=this.page.inlineLineHits?.get(line);
       if(hit&&(left<line.x||right>line.x+line.width)){
