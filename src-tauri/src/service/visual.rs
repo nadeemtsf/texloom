@@ -554,7 +554,7 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
             let before = mark_inline_flow(request, source, range, None, list_item)?;
             (updated, new_range, Some(before))
         }
-        "delete_plain_range" if request.plain && request.literal_edits.is_none()
+        "delete_plain_range" | "replace_plain_range" if request.plain && request.literal_edits.is_none()
             && request.spacing_edits.is_none() =>
         {
             let [start, end] = request.selection.ok_or("Select text in the PDF passage.")?;
@@ -565,15 +565,18 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
             if source.get(selection.clone()) != Some(expected) {
                 return Err("The selected source changed. Select the text again.".into());
             }
+            let replacement = if request.action == "replace_plain_range" {
+                Some(request.content.as_deref().ok_or("Provide the composed replacement text.")?)
+            } else { None };
             let edit = texloom_core::inline_flow::project_inline_flows(&request.sources, &request.main)
                 .into_iter()
                 .filter(|(file, _)| *file == request.file)
-                .find_map(|(_, flow)| texloom_core::inline_flow::delete_inline_paragraph_selection(
-                    source, &flow, &selection,
+                .find_map(|(_, flow)| texloom_core::inline_flow::edit_inline_paragraph_selection(
+                    source, &flow, &selection, replacement,
                 ))
-                .ok_or("Delete needs a mapped selection in plain prose.")?;
+                .ok_or("The edit needs a mapped selection in plain prose.")?;
             if request.content.as_deref() != Some(edit.visible.as_str()) {
-                return Err("The resulting text does not match the selected deletion.".into());
+                return Err("The resulting text does not match the selected edit.".into());
             }
             exact_range_crosses_line_boundary = edit.crosses_line_boundary;
             let before = if let Some(origin) = request.inline_origin.as_ref().filter(|origin| origin.delete_end_page.is_some()) {
@@ -708,7 +711,7 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
     let after_probe = if retained_rules > 0 || underline.is_some() {
         let new_rule = underline.as_ref().and_then(|(rule, _)| rule.added.then(|| rule.range.clone()));
         Some(mark_underline_flow(request, &updated, range.clone(), new_rule, list_item)?)
-    } else if matches!(request.action.as_str(), "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break" | "delete_plain_range") {
+    } else if matches!(request.action.as_str(), "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break" | "delete_plain_range" | "replace_plain_range") {
         if request.content.as_deref().is_some_and(|draft| draft.trim().is_empty())
             && !heading.is_some_and(|heading| heading.numbered)
         {
@@ -800,7 +803,7 @@ pub fn plan_object_edit(mut request: ObjectEditRequest) -> Result<ObjectPlan> {
             sources: plan.sources, object_id: request.id, file: request.file, operation: request.action,
         });
     }
-    if matches!(request.action.as_str(), "replace_source" | "append_paragraph" | "move_source" | "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break" | "delete_plain_range") {
+    if matches!(request.action.as_str(), "replace_source" | "append_paragraph" | "move_source" | "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break" | "delete_plain_range" | "replace_plain_range") {
         let plan = plan_direct_text(&request)?;
         return Ok(ObjectPlan {
             sources: plan.sources, object_id: request.id, file: request.file, operation: request.action,

@@ -1,0 +1,60 @@
+const explicitParGap=/(?:[ \t\r]*\n)+[ \t]*\\par(?:\{\})?[ \t]*(?:\r?\n[ \t]*)+/u.source;
+const blankLineGap=/(?:[ \t\r]*\n){2,}[ \t\r]*/u.source;
+export const paragraphGap=new RegExp('^(?:'+explicitParGap+'|'+blankLineGap+')$','u');
+
+const escapedProse=new Map([
+  ['\\textbackslash{}','\\'],['\\textasciitilde{}','~'],['\\textasciicircum{}','^'],
+  ['\\textless{}','<'],['\\textgreater{}','>'],['\\textquotesingle{}',"'"],['\\textasciigrave{}','`'],
+  ['\\textendash{}','–'],['\\textemdash{}','—'],['\\textquotedblleft{}','“'],['\\textquotedblright{}','”'],
+  ['{}-{}','-'],
+]);
+
+const explicitLineGap=/\\{2}\*?(?:\[[^\]\\{}%\r\n]*\])?(?:[ \t]*\r?\n[ \t]*)?/u.source;
+const plainDeleteBreak=new RegExp('('+explicitParGap+'|'+blankLineGap+'|'+explicitLineGap+')','u');
+
+export function buildPlainProjection(entry){
+  const shown=entry.text.split('\n');
+  const raw=entry.content.split(plainDeleteBreak);
+  if(raw.length!==shown.length*2-1)return null;
+  const paragraphs=[];
+  let start=0,editorStart=entry.start;
+  for(const [i,text] of shown.entries()){
+    const spelling=raw[i*2];
+    if(!text)return null;
+    const offsets=[0],editorOffsets=[editorStart];
+    let display='',cursor=0,editorCursor=editorStart;
+    for(const match of spelling.matchAll(
+      /\\(?:text[A-Za-z]+\{\}|[{}%&#_$ ])|\{\}-\{\}|[ \t\r\n]+|[^ \t\r\n\\{}%&#_$~^\x00-\x1f\x7f]+/gu
+    )){
+      if(match.index!==cursor)return null;
+      const token=match[0];
+      if(token[0]==='\\'||token==='{}-{}'){
+        const shown=escapedProse.get(token)??(token.length===2?token[1]:null);
+        if(shown===null)return null;
+        cursor+=token.length;
+        editorCursor+=token.length;
+        display+=shown;
+        offsets.push(cursor);
+        editorOffsets.push(editorCursor);
+      }else if(/[ \t\r\n]/u.test(token[0])){
+        cursor+=token.length;
+        display+=' ';
+        offsets.push(cursor);
+        editorCursor+=token.replaceAll('\r\n','\n').length;
+        editorOffsets.push(editorCursor);
+      }else{
+        display+=token;
+        for(let j=0;j<token.length;j++){
+          offsets.push(++cursor);
+          editorOffsets.push(++editorCursor);
+        }
+      }
+    }
+    if(cursor!==spelling.length||display!==text)return null;
+    paragraphs.push({text,offsets,editorOffsets,start});
+    const gap=raw[i*2+1]??'';
+    start+=spelling.length+gap.length;
+    editorStart=editorCursor+gap.replaceAll('\r\n','\n').length;
+  }
+  return paragraphs;
+}

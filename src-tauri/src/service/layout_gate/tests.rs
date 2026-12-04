@@ -2020,6 +2020,112 @@ fn right_to_left_origin_uses_only_the_unique_target_row() {
 
 #[test]
 #[ignore = "requires installed TeX engines and the pinned Windows verifier"]
+fn exact_composition_real_engine_workflow() {
+    let original = "\\documentclass{article}\r\n\\usepackage[T1]{fontenc}\r\n\\pagestyle{empty}\r\n\\begin{document}\r\nQuiet tail\r\n\r\nhead Quiet stays.\r\n\r\nNeighbor remains.\r\n\\end{document}\r\n";
+    let replaced = "tail\r\n\r\nhead ";
+    let changed = original.replace(replaced, "café \\&\\ ");
+    let byte_start = original.find(replaced).unwrap();
+    let projection = EditorProjection::new(original);
+    let selection = [
+        projection.editor_offset(byte_start).unwrap(),
+        projection.editor_offset(byte_start + replaced.len()).unwrap(),
+    ];
+    for engine in ["pdflatex", "xelatex", "lualatex"] {
+        let mut fixture = Fixture::new(original);
+        prepare_test_verifier(&mut fixture);
+        let path = fixture.root.join("project/main.tex").to_string_lossy().into_owned();
+        let backend = &fixture.backend;
+        let project = backend.open_project_with_profile(Some(path.clone()), Some(ProjectProfile {
+            schema: 1, main: "main.tex".into(), engine: engine.into(),
+        })).unwrap();
+        let id = &project.id;
+        let baseline = backend.compile_document(id, 0, None, None, 1).unwrap();
+        let artifact = backend.layout_build(&baseline.build_id).unwrap();
+        let checked = backend.inspect_layout(&artifact, None, &Cancellation::default()).unwrap();
+        let first = checked.view.glyphs.iter().find(|glyph| glyph.text == "Q").unwrap();
+        let request: ObjectEditRequest = serde_json::from_value(json!({
+            "sources":project.sources, "main":"main.tex", "file":"main.tex",
+            "action":"replace_plain_range", "id":"paragraph-composition", "selection":selection,
+            "expected":replaced, "content":"Quiet café & Quiet stays.", "plain":true,
+            "inline_origin":{"page":first.page+1,"x":first.bounds.x,
+                "y":first.bounds.y+first.bounds.height/2.0},
+        })).unwrap();
+        let plan = visual::plan_object_edit(request.clone()).unwrap();
+        assert_eq!(plan.operation, "replace_plain_range");
+        assert_eq!(plan.sources, sources(&changed));
+        let prepared = backend.document_prepare_visual(
+            id, 0, plan.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
+        ).unwrap();
+        let result = backend.compile_document(id, 0, Some(&prepared.token), None, 2)
+            .unwrap_or_else(|error| panic!("{engine} composition: {error}"));
+        assert!(result.ok && result.verification_eligible, "{engine}: {}", result.log);
+        let edited = backend.document_commit(id, &prepared.token, &result.build_id).unwrap();
+        backend.save_document(id, edited.revision).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+        let undone = backend.document_history(id, edited.revision, false).unwrap();
+        backend.save_document(id, undone.revision).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+}
+
+#[test]
+#[ignore = "requires installed XeLaTeX and the pinned Windows verifier"]
+fn exact_composition_rtl_real_engine_workflow() {
+    let main = "main.tex";
+    for (language, script, environment, source_text, selected, composed) in [
+        ("hebrew", "Hebrew", "hebrew", "שלום עולם", "עולם", "עוֹלם"),
+        ("arabic", "Arabic", "Arabic", "مرحبا بكم", "بكم", "بِكم"),
+        ("hebrew", "Hebrew", "hebrew", "שלום 123 עולם", "123", "456"),
+    ] {
+        let source = format!(
+            "\\documentclass{{article}}\n\\usepackage{{fontspec,polyglossia}}\n\\setdefaultlanguage{{english}}\n\\setotherlanguage{{{language}}}\n\\setmainfont{{Arial}}\n\\newfontfamily\\{language}font[Script={script}]{{Arial}}\n\\pagestyle{{empty}}\n\\begin{{document}}\nBefore stays.\n\n\\begin{{{environment}}}\n{source_text}\n\\end{{{environment}}}\n\nAfter stays.\n\\end{{document}}\n"
+        );
+        let changed = source.replace(selected, composed);
+        let projection = EditorProjection::new(&source);
+        let start = source.find(selected).unwrap();
+        let selection = [projection.editor_offset(start).unwrap(),
+            projection.editor_offset(start + selected.len()).unwrap()];
+        let mut fixture = Fixture::new(&source);
+        prepare_test_verifier(&mut fixture);
+        let backend = &fixture.backend;
+        let path = fixture.root.join("project/main.tex").to_string_lossy().into_owned();
+        let project = backend.open_project_with_profile(Some(path.clone()), Some(ProjectProfile {
+            schema: 1, main: main.into(), engine: "xelatex".into(),
+        })).unwrap();
+        let id = &project.id;
+        let baseline = backend.compile_document(id, 0, None, None, 1).unwrap();
+        assert!(baseline.ok && baseline.verification_eligible, "{language}: {}", baseline.log);
+        let glyphs = backend.inline_glyphs(InlineGlyphRequest { build_id: baseline.build_id.clone(), page: 1 }).unwrap();
+        let first = glyphs.glyphs.iter().filter(|glyph| glyph.text.chars().any(|ch|
+            ('\u{0590}'..='\u{08ff}').contains(&ch)))
+            .min_by(|a,b| a.x.total_cmp(&b.x)).unwrap();
+        let request: ObjectEditRequest = serde_json::from_value(json!({
+            "sources":project.sources,"main":main,"file":main,"action":"replace_plain_range",
+            "id":"rtl-composition","selection":selection,"expected":selected,
+            "content":source_text.replace(selected,composed),"plain":true,
+            "inline_origin":{"page":1,"x":first.x,"y":first.y+first.height/2.0},
+        })).unwrap();
+        let plan = visual::plan_object_edit(request.clone())
+            .unwrap_or_else(|error| panic!("{language} composition plan: {error}"));
+        assert_eq!(plan.sources, sources(&changed));
+        let prepared = backend.document_prepare_visual(
+            id, 0, plan.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
+        ).unwrap();
+        let result = backend.compile_document(
+            id, 0, Some(&prepared.token), None, 2,
+        ).unwrap_or_else(|error| panic!("{language} composition: {error}"));
+        assert!(result.ok && result.verification_eligible, "{language}: {}", result.log);
+        let edited = backend.document_commit(id, &prepared.token, &result.build_id).unwrap();
+        backend.save_document(id, edited.revision).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+        let undone = backend.document_history(id, edited.revision, false).unwrap();
+        backend.save_document(id, undone.revision).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    }
+}
+
+#[test]
+#[ignore = "requires installed TeX engines and the pinned Windows verifier"]
 fn inline_paragraph_delete_real_engine_workflow() {
     let original = "\\documentclass{article}\r\n\\pagestyle{empty}\r\n\\begin{document}\r\nQuiet tail\r\n\r\nhead Quiet stays.\r\n\r\nNeighbor remains.\r\n\\end{document}\r\n";
     let deleted = "tail\r\n\r\nhead ";

@@ -29,7 +29,7 @@ import {validateSelectionProbe} from './core/selection-proof.js';
 import {bidiCaretAtOffset,bidiCaretAtX,moveBidiCaret} from './core/bidi-geometry.js';
 import {bindBidiPage,buildInlineIndex,findBidiCandidates,findInlineFlow,findSplitBullet,insertedAtInlineChange,isRTLLine,precedingBullet} from './core/inline-text.js';
 import {InlineSurface,inlineSelectionMark} from './core/inline-surface.js';
-import {exactPdfParagraph,extendPlainParagraphDelete,inlineRangeParts,literalPdfHistoryRange,moveRangeHead,moveRangeRow,moveRangeWord,planAdjacentPdfDelete,planPlainParagraphDelete,rangePointAtRow,reprojectRangePoint} from './core/inline-range.js';
+import {exactPdfParagraph,extendPlainParagraphDelete,inlineRangeParts,literalPdfHistoryRange,moveRangeHead,moveRangeRow,moveRangeWord,planAdjacentPdfDelete,planPlainParagraphChange,planPlainParagraphDelete,rangePointAtRow,reprojectRangePoint} from './core/inline-range.js';
 import {createWorkspaceInvoke} from './core/workspace-protocol.js';
 import {ProjectControls,renderProjectRecents} from './core/project-controls.js';
 import {HomeLauncher} from './core/home-launcher.js';
@@ -781,11 +781,13 @@ async function prepareResult(result,workerStartup,sources=state.sources,policy=n
         return load;
       };
       const visiblePoints=[savedSelection?.caret,savedSelection?.range?.anchor,savedSelection?.range?.head]
-        .filter(point=>point?.entry.readOnly);
+        .filter(point=>point?.entry.rows.some(row=>row.clusters));
       const priority=new Set([1]);
       for(const [page,candidates] of pages){
-        if(candidates.some(({file,flow})=>visiblePoints.some(({entry})=>file===entry.file&&
-          flow.range[0]===entry.start&&flow.range[1]===entry.end&&flow.text===entry.text)))priority.add(page);
+        if(candidates.some(({file,flow})=>
+          policy?.file===file&&policy.start===flow.range[0]&&policy.text===flow.text||
+          visiblePoints.some(({entry})=>file===entry.file&&flow.range[0]===entry.start&&
+            flow.range[1]===entry.end&&flow.text===entry.text)))priority.add(page);
       }
       for(const page of priority)await view.loadDirectionalPage(page);
     }
@@ -1054,7 +1056,7 @@ async function textOperation(selection,{dx,dy,content,literalEdits,spacingEdits,
   if((literalEdits||spacingEdits)&&!literalEdits?.length&&!spacingEdits?.length){trace?.finish('refused');return true}
   const isEdit=content!==undefined||literalEdits!==undefined||spacingEdits!==undefined||inlineFormat!==null;
   const direct=selection.kind==='source';
-  const action=inlinePolicy?.exactDelete?'delete_plain_range':inlinePolicy?.kind==='inline-list-split'?'split_bullet_item':inlinePolicy?.kind==='inline-list-join'?'join_bullet_items':inlinePolicy?.kind==='inline-soft-break'?'insert_inline_soft_break':inlinePolicy?'edit_plain_flow':detach?'detach':direct?(isEdit?'replace_source':'move_source'):isEdit?'edit':'move';
+  const action=inlinePolicy?.exactReplacement?'replace_plain_range':inlinePolicy?.exactDelete?'delete_plain_range':inlinePolicy?.kind==='inline-list-split'?'split_bullet_item':inlinePolicy?.kind==='inline-list-join'?'join_bullet_items':inlinePolicy?.kind==='inline-soft-break'?'insert_inline_soft_break':inlinePolicy?'edit_plain_flow':detach?'detach':direct?(isEdit?'replace_source':'move_source'):isEdit?'edit':'move';
   let accepted=false;
   try{
     const request={sources:clone(state.sources),main:state.project.main,file:selection.file,
@@ -1389,7 +1391,7 @@ function inlineDirty(context){
   return !!(context.pendingJoin||context.pendingSplit||context.pendingAdjacentDelete||context.surface.value!==context.entry.text);
 }
 function hasInlineDrafts(){
-  return !!inlineTransaction||[...inlineSessions].some(inlineDirty);
+  return !!inlineTransaction||[...inlineSessions].some(context=>context.composing||inlineDirty(context));
 }
 document.addEventListener('selectionchange',()=>{
   if(!inlineEditContext)return;
@@ -1400,10 +1402,14 @@ document.addEventListener('selectionchange',()=>{
 
 function closeInlineEdit(context){
   if(!inlineSessions.delete(context))return;
+  clearTimeout(context.compositionEnd);
   if(pdfTextRange?.owner===context)clearPdfTextRange();
   clearTimeout(context.timer);
+  clearTimeout(context.compositionEnd);
   const node=context.surface.element;
-  node.onblur=node.onfocus=node.oninput=node.onkeydown=node.oncompositionstart=node.oncompositionend=null;
+  node.removeEventListener('compositionstart',context.onCompositionStart);
+  node.removeEventListener('compositionend',context.onCompositionEnd);
+  node.onblur=node.onfocus=node.oninput=node.onkeydown=null;
   node.oncopy=node.oncut=node.onpaste=node.onbeforeinput=null;
   context.surface.dispose();
   if(node.id==='inline-text'){node.hidden=true;node.replaceChildren()}else node.remove();
@@ -1466,6 +1472,8 @@ function openInlineEdit(line,page,x,{extend=false,drag=false,word=false,vertical
     };
     node.onbeforeinput=event=>{if(selectionOnly||context.pendingAdjacentDelete||pdfTextRange?.owner===context)event.preventDefault()};
     node.oninput=event=>{
+      if(context.composing&&event.isTrusted&&event.isComposing&&event.inputType==='insertCompositionText')
+        context.trustedEmptyCompositionInput=event.data===null||event.data==='';
       if(pdfTextRange?.owner===context||context.virtualComposition){
         if(!event.isComposing&&!context.composing)restoreVirtualDraft();
         return;
@@ -1483,23 +1491,73 @@ function openInlineEdit(line,page,x,{extend=false,drag=false,word=false,vertical
         context.pendingSoftBreak=false;
         context.pendingSplit=null;
       }
-      if(!event.isComposing&&!context.composing)queueInlineEdit(context);
-    };
-    node.oncompositionstart=()=>{
-      context.composing=true;
-      context.virtualComposition=pdfTextRange?.owner===context;
-      clearTimeout(context.timer);
-    };
-    node.oncompositionend=()=>{
-      context.composing=false;
-      if(context.virtualComposition){
-        context.virtualComposition=false;
-        restoreVirtualDraft();
-      }else{
-        surface.refresh();
+      if(!event.isComposing&&!context.composing){
+        if(!context.inFlight&&context.pendingComposition?.change.text!==surface.value)
+          context.pendingComposition=null;
         queueInlineEdit(context);
       }
     };
+    context.onCompositionStart=event=>{
+      if(event?.isTrusted===false)return;
+      context.trustedEmptyCompositionInput=false;
+      clearTimeout(context.compositionEnd);context.compositionEnd=null;
+      const baselineCurrent=fresh()||inlineTransaction&&state.revision===state.compiled;
+      const selection=event?.isTrusted&&!selectionOnly&&!pdfTextRange&&baselineCurrent&&
+        !inlineDirty(context)&&state.sources[context.entry.file]===context.entry.expected_source?
+        surface.selection:null;
+      context.compositionSelection=selection?
+        {selection,entry:context.entry,identity:sessionIdentity(state)}:null;
+      context.composing=true;
+      context.virtualComposition=selectionOnly||!!context.pendingAdjacentDelete||pdfTextRange?.owner===context;
+      clearTimeout(context.timer);context.timer=null;
+      updateControls();
+    };
+    context.onCompositionEnd=event=>{
+      // WebView2 can report an untrusted empty end after a trusted deletion
+      // of the preedit. Only the browser's composing input corroborates it.
+      const emptyEnd=event?.data==='';
+      if(emptyEnd&&event.isTrusted===false&&!context.trustedEmptyCompositionInput)return;
+      const cancelled=emptyEnd&&(event.isTrusted||context.trustedEmptyCompositionInput);
+      // Chromium can send the final input event after compositionend.
+      clearTimeout(context.compositionEnd);
+      context.compositionEnd=setTimeout(()=>{
+        context.compositionEnd=null;
+        if(!inlineSessions.has(context))return;
+        context.composing=false;
+        context.trustedEmptyCompositionInput=false;
+        const original=context.compositionSelection;
+        context.compositionSelection=null;
+        if(context.virtualComposition){
+          context.virtualComposition=false;
+          restoreVirtualDraft();
+          updateControls();
+          return;
+        }
+        if(original&&original.entry===context.entry&&original.identity===sessionIdentity(state)&&
+            state.sources[original.entry.file]===original.entry.expected_source){
+          const {selection,entry}=original;
+          const start=Math.min(selection.anchor,selection.head),end=Math.max(selection.anchor,selection.head);
+          const retained=entry.text.slice(0,start)+entry.text.slice(end);
+          if(cancelled&&(surface.value===retained||surface.value===entry.text)){
+            context.lastSelection=selection;
+            restoreVirtualDraft();
+          }else{
+            const replacement=insertedAtInlineChange(retained,surface.value,start);
+            const change=replacement?planPlainParagraphChange(entry,selection,{replacement}):null;
+            if(change?.text===surface.value)context.pendingComposition={entry,selection,change};
+          }
+        }
+        surface.refresh();
+        if(!inlineDirty(context)&&!context.inFlight&&document.activeElement!==node){
+          closeInlineEdit(context);
+          return;
+        }
+        queueInlineEdit(context);
+      },0);
+    };
+    // Chromium exposes these events through EventTarget listeners.
+    node.addEventListener('compositionstart',context.onCompositionStart);
+    node.addEventListener('compositionend',context.onCompositionEnd);
     node.onfocus=()=>{inlineEditContext=context;updateControls()};
     node.onblur=()=>{
       if(pdfTextRange?.owner===context)clearPdfTextRange();
@@ -1519,7 +1577,8 @@ function openInlineEdit(line,page,x,{extend=false,drag=false,word=false,vertical
   }
   inlineEditContext=context;
   if(entry.multiPage&&context.surface.page!==page)context.surface.position(page,entry,state.view.scale,surfaceElements.scroller);
-  const point=row.clusters?bidiCaretAtX(row.clusters,x):null;
+  const clusters=context.surface.mappedRow?.(row)?.clusters??row.clusters;
+  const point=clusters?bidiCaretAtX(clusters,x):null;
   const offset=point?.offset??context.surface.offsetAt(row,x);
   if(offset===null)return;
   const {surface}=context;
@@ -1765,16 +1824,17 @@ function handlePdfRangeKey(event,context){
       return true;
     }
     const index=state.view?.inlineIndex;
-    if((!word&&!isPdfSelectionOnly(context.entry))||!index||!fresh()||hasInlineDrafts())return false;
+    const mapOwnRow=isPdfSelectionOnly(context.entry)||!!context.entry.bidiLayout;
+    if((!word&&!mapOwnRow)||!index||!fresh()||hasInlineDrafts())return false;
     const {surface,entry}=context,selection=surface.selection;
     if(!selection||selection.anchor!==selection.head)return false;
     const row=surface.rowAt?.(selection.head)||entry.rows[0];
     const rtl=isRTLLine(row?.line);
-    const step=event.key===(vertical?'ArrowUp':rtl?'ArrowRight':'ArrowLeft')?-1:1;
+    const step=event.key===(vertical?'ArrowUp':!row?.clusters&&rtl?'ArrowRight':'ArrowLeft')?-1:1;
     const point={entry,offset:selection.head,row,affinity:surface.affinity};
-    if(!isPdfSelectionOnly(entry)&&selection.head!==(step<0?0:entry.text.length))return false;
+    if(!mapOwnRow&&selection.head!==(step<0?0:entry.text.length))return false;
     const target=pdfArrowPoint(index,point,step,{vertical,word,column:surface.verticalX});
-    if(!target||target.entry===entry&&!isPdfSelectionOnly(entry)||!focusMappedPdfPoint(target))return false;
+    if(!target||target.entry===entry&&!mapOwnRow||!focusMappedPdfPoint(target))return false;
     event.preventDefault();
     return true;
   }
@@ -1785,8 +1845,8 @@ function handlePdfRangeKey(event,context){
   const head=selected?.head??{entry:context.entry,offset:own.head,row:context.surface.rowAt?.(own.head),affinity:context.surface.affinity};
   const anchor=selected?.anchor??{entry:context.entry,offset:own.anchor};
   const rtl=isRTLLine(head.row?.line||head.entry.rows[0].line);
-  const step=event.key===(vertical?'ArrowUp':rtl?'ArrowRight':'ArrowLeft')?-1:1;
-  if(horizontal&&!word&&!selected&&!isPdfSelectionOnly(head.entry)&&
+  const step=event.key===(vertical?'ArrowUp':!head.row?.clusters&&rtl?'ArrowRight':'ArrowLeft')?-1:1;
+  if(horizontal&&!word&&!selected&&!isPdfSelectionOnly(head.entry)&&!head.row?.clusters&&
       head.offset!==(step<0?0:head.entry.text.length))return false;
   const next=pdfArrowPoint(index,head,step,{vertical,word,column:head.column??context.surface.verticalX});
   const range=next&&inlineRangeParts(index,anchor,next);
@@ -2201,7 +2261,15 @@ function rebindInlineContext(context,start,text){
     return;
   }
   const {surface}=context,page=state.view.pages.find(p=>p.number===next.page);
+  const previous=context.entry;
   context.entry=next;
+  if(context.compositionSelection?.entry===previous&&previous.text===next.text)
+    context.compositionSelection={...context.compositionSelection,entry:next,identity:sessionIdentity(state)};
+  const pending=context.pendingComposition;
+  if(pending?.entry===previous&&previous.text===next.text){
+    const change=planPlainParagraphChange(next,pending.selection,{replacement:pending.change.replacement});
+    context.pendingComposition=change?{...pending,entry:next,change}:null;
+  }
   const activeRow=surface.adoptPage(page,next,state.view.scale,surfaceElements.scroller,{composing:context.composing});
   if(activeRow)revealInlineRow(page,activeRow.line);
 }
@@ -2228,7 +2296,11 @@ async function flushInlineEdit(context,format=null,{automatic=false,splitAt=null
     updateControls();return false;
   }
   const deletion=candidateDelete;
-  const text=deletion?.text??(deferred?entry.text:draft);
+  const pendingComposition=context.pendingComposition;
+  const composition=pendingComposition?.entry===entry&&pendingComposition.change.text===draft?
+    pendingComposition.change:null;
+  const exact=composition||deletion;
+  const text=exact?.text??(deferred?entry.text:draft);
   const caretBase=pendingSplit?text.slice(0,splitAt)+'\n'+text.slice(splitAt):text;
   const caretBaseOffset=pendingSplit?splitAt+1:(split?splitAt:0);
   if(deferred){
@@ -2245,12 +2317,13 @@ async function flushInlineEdit(context,format=null,{automatic=false,splitAt=null
     context.error='The source changed. Your draft is still on the page.';updateControls();return false;
   }
   const cut=context.cutDraft===text;
-  const line=deletion?.line??entry.rows[0].line;
+  const line=exact?.line??entry.rows[0].line;
   const policy={kind:'inline-text',file:entry.file,page:entry.page,
     line:line.prefixLength?line:(line.originalLine||line),start:entry.start,text};
-  let content=format?undefined:(deletion?.joined??text);
-  if(deletion)policy.exactDelete=true;
-  if(deletion?.joined==='')Object.assign(policy,{emptyPlainParagraph:true,caretAfter:deletion.caretAfter});
+  let content=format?undefined:(exact?.joined??text);
+  if(composition)policy.exactReplacement=true;
+  else if(deletion)policy.exactDelete=true;
+  if(policy.exactDelete&&deletion?.joined==='')Object.assign(policy,{emptyPlainParagraph:true,caretAfter:deletion.caretAfter});
   if(context.pendingSoftBreak)policy.kind='inline-soft-break';
   if(split){
     const left=text.slice(0,splitAt),right=text.slice(splitAt);
@@ -2265,14 +2338,15 @@ async function flushInlineEdit(context,format=null,{automatic=false,splitAt=null
   }
   context.inFlight=true;
   inlineTransaction=(async()=>{
-    if(!await textOperation(deletion?.selection||join?.selection||entry,{
-      content,plain:true,inlinePolicy:policy,inlineFormat:format,historySelection:deletion?.history
+    if(!await textOperation(exact?.selection||join?.selection||entry,{
+      content,plain:true,inlinePolicy:policy,inlineFormat:format,historySelection:exact?.history
     })){
       if(!format)context.error=cut?'Text copied. The cut could not be verified. Your draft is still on the page.':
         'Texloom could not verify this edit. Your draft is still on the page.';
       return false;
     }
     if(context.pendingPlainDelete===pendingDelete)context.pendingPlainDelete=null;
+    if(context.pendingComposition===pendingComposition)context.pendingComposition=null;
     if(context.cutDraft===text)context.cutDraft=null;
     if(policy.kind==='inline-soft-break')context.pendingSoftBreak=false;
     if(deferred){context.pendingSplit=null;context.pendingJoin=null;}

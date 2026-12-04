@@ -1,3 +1,4 @@
+import {buildPlainProjection,paragraphGap} from './inline-plain-source.js';
 import {bidiCaretAtOffset,bidiCaretAtX} from './bidi-geometry.js';
 import {caretOffset, graphemeBoundaries, sourceReader, wordDeletionBoundary} from './inline-text.js';
 
@@ -18,10 +19,6 @@ function neighboringBoundary(length,boundaries,offset,step){
   while(boundaries&&next>=0&&next<=length&&!boundaries.has(next))next+=step;
   return next;
 }
-
-const explicitParGap=/(?:[ \t\r]*\n)+[ \t]*\\par(?:\{\})?[ \t]*(?:\r?\n[ \t]*)+/u.source;
-const blankLineGap=/(?:[ \t\r]*\n){2,}[ \t\r]*/u.source;
-const paragraphGap=new RegExp('^(?:'+explicitParGap+'|'+blankLineGap+')$','u');
 
 function adjacent(a,b,read) {
   return a.file===b.file && a.expected_source===b.expected_source && a.end<=b.start
@@ -128,13 +125,6 @@ export function inlineRangeParts(index, anchor, head) {
   return {parts,start,end,text:parts.map(part=>part.text).join('\n\n')};
 }
 
-const escapedProse=new Map([
-  ['\\textbackslash{}','\\'],['\\textasciitilde{}','~'],['\\textasciicircum{}','^'],
-  ['\\textless{}','<'],['\\textgreater{}','>'],['\\textquotesingle{}',"'"],['\\textasciigrave{}','`'],
-  ['\\textendash{}','–'],['\\textemdash{}','—'],['\\textquotedblleft{}','“'],['\\textquotedblright{}','”'],
-  ['{}-{}','-'],
-]);
-
 // Build source boundaries for plain PDF prose, including the single space
 // TeX displays for indentation or a physical source line break.
 function literalParagraphs(entry){
@@ -147,59 +137,14 @@ function literalParagraphs(entry){
   return paragraphs;
 }
 
-const explicitLineGap=/\\{2}\*?(?:\[[^\]\\{}%\r\n]*\])?(?:[ \t]*\r?\n[ \t]*)?/u.source;
-const plainDeleteBreak=new RegExp('('+explicitParGap+'|'+blankLineGap+'|'+explicitLineGap+')','u');
-
-function buildPlainProjection(entry){
-  const shown=entry.text.split('\n');
-  const raw=entry.content.split(plainDeleteBreak);
-  if(raw.length!==shown.length*2-1)return null;
-  const paragraphs=[];
-  let start=0,editorStart=entry.start;
-  for(const [i,text] of shown.entries()){
-    const spelling=raw[i*2];
-    if(!text)return null;
-    const offsets=[0],editorOffsets=[editorStart];
-    let display='',cursor=0,editorCursor=editorStart;
-    for(const match of spelling.matchAll(
-      /\\(?:text[A-Za-z]+\{\}|[{}%&#_$])|\{\}-\{\}|[ \t\r\n]+|[^ \t\r\n\\{}%&#_$~^\x00-\x1f\x7f]+/gu
-    )){
-      if(match.index!==cursor)return null;
-      const token=match[0];
-      if(token[0]==='\\'||token==='{}-{}'){
-        const shown=escapedProse.get(token)??(token.length===2?token[1]:null);
-        if(shown===null)return null;
-        cursor+=token.length;
-        editorCursor+=token.length;
-        display+=shown;
-        offsets.push(cursor);
-        editorOffsets.push(editorCursor);
-      }else if(/[ \t\r\n]/u.test(token[0])){
-        cursor+=token.length;
-        display+=' ';
-        offsets.push(cursor);
-        editorCursor+=token.replaceAll('\r\n','\n').length;
-        editorOffsets.push(editorCursor);
-      }else{
-        display+=token;
-        for(let j=0;j<token.length;j++){
-          offsets.push(++cursor);
-          editorOffsets.push(++editorCursor);
-        }
-      }
-    }
-    if(cursor!==spelling.length||display!==text)return null;
-    paragraphs.push({text,offsets,editorOffsets,start});
-    const gap=raw[i*2+1]??'';
-    start+=spelling.length+gap.length;
-    editorStart=editorCursor+gap.replaceAll('\r\n','\n').length;
-  }
-  return paragraphs;
+/** Map a PDF Delete or Backspace to an exact source range. */
+export function planPlainParagraphDelete(entry,selection,options){
+  return planPlainParagraphChange(entry,selection,options);
 }
 
-/** Map a PDF Delete or Backspace to an exact source range. */
-export function planPlainParagraphDelete(entry,{anchor,head},{key,word=false}={}){
-  if(key!=='Backspace'&&key!=='Delete')return null;
+export function planPlainParagraphChange(entry,{anchor,head},{key,word=false,replacement=''}={}){
+  if(replacement.length>4096||/[\x00-\x1f\x7f-\x9f]/u.test(replacement)||
+      !replacement&&key!=='Backspace'&&key!=='Delete')return null;
   if(!Number.isInteger(anchor)||!Number.isInteger(head))return null;
   const paragraphs=literalParagraphs(entry);
   if(!paragraphs)return null;
@@ -211,7 +156,7 @@ export function planPlainParagraphDelete(entry,{anchor,head},{key,word=false}={}
     neighboringBoundary(entry.text.length,boundary,head,step);
   const start=collapsed&&key==='Backspace'?edge(-1):Math.min(anchor,head);
   const end=collapsed&&key==='Delete'?edge(1):Math.max(anchor,head);
-  if(start<0||end>entry.text.length||start===end||boundary&&(!boundary.has(start)||!boundary.has(end)))return null;
+  if(start<0||end>entry.text.length||start===end&&!replacement||boundary&&(!boundary.has(start)||!boundary.has(end)))return null;
 
   let displayStart=0,first=null;
   for(let i=0;i<paragraphs.length;i++){
@@ -225,7 +170,7 @@ export function planPlainParagraphDelete(entry,{anchor,head},{key,word=false}={}
     if(displayStart<=end&&end<=displayEnd){
       if(!first?.row||i-first.i>=24)return null;
       const rawTo=rawStart+offsets[end-displayStart];
-      const joined=first.prefix+paragraph.slice(end-displayStart);
+      const joined=first.prefix+replacement+paragraph.slice(end-displayStart);
       // Ordinary TeX space folding would otherwise change the draft width.
       // The normal inline editor can represent intentional extra spacing.
       const lines=joined.split('\n');
@@ -236,10 +181,10 @@ export function planPlainParagraphDelete(entry,{anchor,head},{key,word=false}={}
       const caretAfter=joined?null:paragraphs[first.i-1]?.editorOffsets.at(-1)??
         (right===undefined?null:right-(sourceEnd-sourceStart));
       return {
-        text:entry.text.slice(0,start)+entry.text.slice(end),
-        joined,line:first.row.line,proofStart:first.paragraphStart,caretInParagraph:first.prefix.length,caretAfter,
+        text:entry.text.slice(0,start)+replacement+entry.text.slice(end),
+        joined,replacement,line:first.row.line,proofStart:first.paragraphStart,caretInParagraph:first.prefix.length,caretAfter,
         selection:{...entry,start:sourceStart,end:sourceEnd,content:entry.content.slice(first.rawFrom,rawTo)},
-        separator:collapsed?{start,end}:null,
+        separator:collapsed&&!replacement?{start,end}:null,
         displayRange:{start,end},
         history:{file:entry.file,
           anchor:collapsed?originalCaret:anchor<head?sourceStart:sourceEnd,
@@ -255,7 +200,7 @@ export function planPlainParagraphDelete(entry,{anchor,head},{key,word=false}={}
 // deletion is compiled. Combine it only when the caret and both source
 // edges identify one contiguous deletion.
 export function extendPlainParagraphDelete(entry,previous,draft,selection){
-  if(draft===previous.text||!selection||selection.anchor!==selection.head)return previous;
+  if(previous.replacement||draft===previous.text||!selection||selection.anchor!==selection.head)return previous;
   const start=selection.head,end=start+entry.text.length-draft.length;
   const prior=previous.displayRange;
   if(!Number.isInteger(start)||start<0||start>prior.start||end<prior.end||end>entry.text.length||

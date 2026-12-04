@@ -1888,3 +1888,188 @@ test('a completely erased PDF paragraph commits the exact deletion and reopens a
  assert.equal(requests[0].options.inlinePolicy.caretAfter,7);
  assert.equal(t.run('self.focused'),true);
 });
+
+test('PDF composition settles late input once and keeps the original range for Undo',async()=>{
+ const f=await clipboardPDFDraft(),calls=[];
+ const context=f.t.run('inlineEditContext');
+ const raw='First tail\r\n\r\nhead Second';
+ Object.assign(context.entry,{text:'First tail\nhead Second',content:raw,expected_source:raw,start:0});
+ f.t.run('(raw,calls)=>{state.sources["main.tex"]=raw;$("auto").checked=false;'+
+   'textOperation=async(selection,options)=>{calls.push({selection,options});return false}}')(raw,calls);
+ f.input.value=context.entry.text;
+ f.select(16,6);
+ f.input.listeners.get('compositionstart')(f.event());
+ f.input.value='First מרSecond';
+ f.input.oninput({isComposing:true});
+ assert.equal(context.pendingComposition,undefined);
+ assert.equal(await f.t.run('flushInlineEdit')(context),false);
+ f.input.listeners.get('compositionend')(f.event({data:'מְר'}));
+ f.input.value='First מְרSecond';
+ f.input.oninput({isComposing:false});
+ assert.equal(context.composing,true);
+ f.t.run('self.timers.find(timer=>timer.delay===0&&!timer.canceled).fn()');
+ assert.equal(context.composing,false);
+ assert.deepEqual(calls,[]);
+ assert.equal(await f.t.run('flushInlineEdit')(context),false);
+ assert.equal(calls.length,1);
+ assert.equal(calls[0].selection.content,'tail\r\n\r\nhead ');
+ assert.equal(calls[0].options.content,'First מְרSecond');
+ assert.equal(calls[0].options.inlinePolicy.exactReplacement,true);
+ assert.deepEqual({...calls[0].options.historySelection},{file:'main.tex',anchor:17,head:6});
+ assert.equal(f.input.value,'First מְרSecond');
+ assert.equal(f.t.native.history.length,0);
+});
+
+test('PDF composition cancellation restores any selected text removed provisionally',async()=>{
+ const f=await clipboardPDFDraft();
+ const context=f.t.run('inlineEditContext');
+ f.select(15,9);
+ context.surface.rowAt=()=>context.entry.rows[0];
+ context.surface.select=(head,_row,anchor)=>f.select(anchor,head);
+ f.input.listeners.get('compositionstart')(f.event());
+ f.input.value=f.original.slice(0,9)+f.original.slice(15);
+ f.input.oninput({isComposing:true});
+ f.input.listeners.get('compositionend')(f.event({data:''}));
+ f.t.run('self.timers.find(timer=>timer.delay===0&&!timer.canceled).fn()');
+ assert.equal(f.input.value,f.original);
+ assert.deepEqual(f.input.range,[15,9]);
+ assert.equal(context.pendingComposition,undefined);
+ assert.equal(f.t.run('hasInlineDrafts()'),false);
+ assert.equal(f.builds(),0);
+});
+
+test('WebView cancellation restores the backward selection after trusted empty composing input',async()=>{
+ const f=await clipboardPDFDraft();
+ const context=f.t.run('inlineEditContext');
+ f.select(15,9);
+ context.surface.rowAt=()=>context.entry.rows[0];
+ context.surface.select=(head,_row,anchor)=>f.select(anchor,head);
+ f.input.listeners.get('compositionstart')(f.event());
+ f.input.value=f.original.slice(0,9)+'caf';
+ f.input.oninput(f.event({isComposing:true,inputType:'insertCompositionText',data:'caf'}));
+ f.input.listeners.get('compositionend')({isTrusted:false,data:''});
+ assert.equal(context.composing,true,'an uncorroborated end must leave the preedit alone');
+ assert.equal(f.input.value,f.original.slice(0,9)+'caf');
+ assert.equal(f.t.run('self.timers.some(timer=>timer.delay===0&&!timer.canceled)'),false);
+ f.input.value=f.original.slice(0,9);
+ f.input.oninput(f.event({isComposing:true,inputType:'insertCompositionText',data:null}));
+ f.input.listeners.get('compositionend')({isTrusted:false,data:''});
+ f.t.run('self.timers.find(timer=>timer.delay===0&&!timer.canceled).fn()');
+ assert.equal(context.composing,false);
+ assert.equal(f.input.value,f.original);
+ assert.deepEqual(f.input.range,[15,9]);
+ assert.equal(context.pendingComposition,undefined);
+ assert.equal(f.t.run('hasInlineDrafts()'),false);
+ assert.equal(f.builds(),0);
+ assert.equal(f.t.native.history.length,0);
+});
+
+test('closing an inline PDF editor detaches its composition listeners',async()=>{
+ const f=await clipboardPDFDraft();
+ assert.equal(typeof f.input.listeners.get('compositionstart'),'function');
+ assert.equal(typeof f.input.listeners.get('compositionend'),'function');
+ f.t.run('closeInlineEdit(inlineEditContext)');
+ assert.equal(f.input.listeners.has('compositionstart'),false);
+ assert.equal(f.input.listeners.has('compositionend'),false);
+});
+
+test('PDF composition at a collapsed caret keeps the exact zero-width source range',async()=>{
+ const f=await clipboardPDFDraft();
+ const context=f.t.run('inlineEditContext');
+ f.t.elements.get('auto').checked=false;
+ f.select(9,9);
+ f.input.listeners.get('compositionstart')(f.event());
+ const text=f.original.slice(0,9)+'é'+f.original.slice(9);
+ f.input.value=text;
+ f.input.oninput({isComposing:true});
+ f.input.listeners.get('compositionend')(f.event({data:'é'}));
+ f.t.run('self.timers.find(timer=>timer.delay===0&&!timer.canceled).fn()');
+ const change=context.pendingComposition.change;
+ assert.equal(change.selection.start,9);
+ assert.equal(change.selection.end,9);
+ assert.equal(change.selection.content,'');
+ assert.equal(change.joined,text);
+ assert.equal(f.builds(),0);
+});
+
+test('a previous PDF edit cannot move a new composition caret during its verified repaint',async()=>{
+ const f=await clipboardPDFDraft();
+ const context=f.t.run('inlineEditContext');
+ let finish;
+ f.t.run('(wait)=>{inlineTransaction=wait;state.busy=true}')(new Promise(resolve=>{finish=resolve}));
+ f.select(9,9);
+ f.input.listeners.get('compositionstart')(f.event());
+ assert.equal(f.t.run('hasInlineDrafts()'),true);
+ assert.ok(context.compositionSelection);
+ f.input.value=f.original.slice(0,9)+'e'+f.original.slice(9);
+ f.input.range=[10,10];
+ f.input.oninput({isComposing:true});
+ const next={...context.entry,start:6,end:6+f.original.length,expected_source:'Ahead '+f.original};
+ const adopted=[];
+ context.surface.adoptPage=(page,entry,scale,scroller,mode)=>{
+   adopted.push({page,entry,mode,input:f.input.value,range:f.input.range});
+ };
+ f.t.run(`next=>{
+   state.revision++;state.compiled=state.revision;
+   state.sources['main.tex']=next.expected_source;
+   state.view.inlineIndex={bySource:new Map([['main.tex',new Map([[next.start,next]])]])};
+   rebindInlineContext(inlineEditContext,next.start,next.text);
+   state.busy=false;inlineTransaction=null;
+ }`)(next);
+ finish();
+ assert.equal(adopted[0].mode.composing,true);
+ assert.equal(adopted[0].entry,next);
+ assert.deepEqual(adopted[0].range,[10,10]);
+ const final=f.original.slice(0,9)+'é'+f.original.slice(9);
+ f.input.listeners.get('compositionend')(f.event({data:'é'}));
+ f.input.value=final;
+ f.input.oninput({isComposing:false});
+ f.t.run('self.timers.find(timer=>timer.delay===0&&!timer.canceled).fn()');
+ assert.equal(context.pendingComposition.entry,next);
+ assert.equal(context.pendingComposition.change.selection.start,next.start+9);
+ assert.equal(context.pendingComposition.change.selection.end,next.start+9);
+ assert.equal(f.input.value,final);
+});
+
+test('noncancelable PDF composition cannot overwrite a virtual selection draft',async()=>{
+ const f=await clipboardPDFDraft();
+ const context=f.t.run('inlineEditContext');
+ context.surface.rowAt=()=>context.entry.rows[0];
+ f.select(8,8);
+ f.t.run('pdfTextRange={owner:inlineEditContext,layers:new Map()}');
+ f.input.listeners.get('compositionstart')(f.event());
+ f.input.value='Transient DOM input';
+ f.input.oninput({isComposing:true});
+ f.input.listeners.get('compositionend')(f.event({data:'Transient DOM input'}));
+ f.input.oninput({isComposing:false});
+ f.t.run('self.timers.find(timer=>timer.delay===0&&!timer.canceled).fn()');
+ assert.equal(f.input.value,f.original);
+ assert.equal(context.pendingComposition,undefined);
+ assert.equal(f.builds(),0);
+});
+
+test('explicit compile accepts one settled composition as one history step',async()=>{
+ const f=await clipboardPDFDraft();
+ const calls=[],plan=f.t.control.plan;
+ f.t.control.plan=async request=>{calls.push(request);return plan(request)};
+ f.t.elements.get('auto').checked=false;
+ f.select(15,9);
+ f.input.listeners.get('compositionstart')(f.event());
+ f.input.value='Original café';
+ f.input.range=[13,13];
+ f.input.oninput({isComposing:true});
+ await f.t.elements.get('compile').onclick();
+ assert.equal(f.builds(),0);
+ assert.equal(f.t.native.history.length,0);
+ f.input.listeners.get('compositionend')(f.event({data:'café'}));
+ f.t.run('self.timers.find(timer=>timer.delay===0&&!timer.canceled).fn()');
+ assert.equal(f.t.native.sources['main.tex'],f.original);
+ await f.t.elements.get('compile').onclick();
+ assert.equal(calls.length,1);
+ assert.equal(calls[0].action,'replace_plain_range');
+ assert.equal(calls[0].expected,'source');
+ assert.equal(f.builds(),1);
+ assert.equal(f.t.native.sources['main.tex'],'Original café');
+ assert.equal(f.t.native.history.length,1);
+ assert.equal(f.input.value,'Original café');
+});

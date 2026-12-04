@@ -931,7 +931,8 @@ fn plain_paragraph(source: &str, part: &InlineFlow) -> bool {
         let mut characters = piece.text.chars();
         let escaped = characters.next().is_some_and(|_| characters.next().is_none()
             && (raw.strip_suffix("{}").and_then(explicit_text_symbol) == Some(piece.text.as_str())
-                || (raw.starts_with('\\') && escape_text(&piece.text) == raw)));
+                || (raw.starts_with('\\') && escape_text(&piece.text) == raw)
+                || (raw == r"\ " && piece.text == " ")));
         (piece.style.is_none() && head == piece.source.start
             && (raw == piece.text || folded_space || escaped))
             .then_some(piece.source.end)
@@ -980,7 +981,16 @@ pub fn delete_inline_paragraph_selection(
     flow: &InlineFlow,
     selection: &Range<usize>,
 ) -> Option<PlainParagraphEdit> {
-    if flow.heading.is_some() || flow.list_item || flow.partial_start || selection.is_empty() {
+    edit_inline_paragraph_selection(source, flow, selection, None)
+}
+
+pub fn edit_inline_paragraph_selection(
+    source: &str,
+    flow: &InlineFlow,
+    selection: &Range<usize>,
+    joined: Option<&str>,
+) -> Option<PlainParagraphEdit> {
+    if flow.heading.is_some() || flow.list_item || flow.partial_start || (selection.is_empty() && joined.is_none()) {
         return None;
     }
     let segments = split_inline_flow(source, flow, |raw, piece| {
@@ -1016,21 +1026,50 @@ pub fn delete_inline_paragraph_selection(
     source.get(selection.clone())?;
     let prefix = &left.text[..plain_paragraph_boundary(left, selection.start)?];
     let suffix = &right.text[plain_paragraph_boundary(right, selection.end)?..];
-    let visible = format!("{prefix}{suffix}");
+    let visible = joined.map_or_else(|| format!("{prefix}{suffix}"), str::to_owned);
     if visible.len() > 4096 || visible.split('\n').count() > 24
         || !visible.is_empty() && visible.split('\n').any(|line| line.trim().is_empty()
             || line.starts_with(' ') || line.ends_with(' ') || line.contains("  "))
     {
         return None;
     }
+    let replacement = if let Some(joined) = joined {
+        let inserted = joined.strip_prefix(prefix)?.strip_suffix(suffix)?;
+        if inserted.is_empty() || inserted.chars().any(char::is_control) {
+            return None;
+        }
+        encode(inserted, false, if source.contains("\r\n") { "\r\n" } else { "\n" })
+    } else { String::new() };
     let mut updated = source.to_owned();
-    updated.replace_range(selection.clone(), "");
+    updated.replace_range(selection.clone(), &replacement);
     let before = left.range.start..right.range.end;
-    let after = before.start..before.end - selection.len();
+    let after = before.start..before.end - selection.len() + replacement.len();
     Some(PlainParagraphEdit {
         source: updated, before, before_paragraphs: parts.iter().map(|flow| flow.range.clone()).collect(),
         after, visible, crosses_line_boundary: first != last,
     })
+}
+
+#[test]
+fn exact_composition_preserves_surrounding_bytes_for_replacement_and_insertion() {
+    let source = "\\begin{document}\r\nFirst tail\r\n\r\nhead Next.\r\n\r\nUnchanged.\r\n\\end{document}";
+    let from = source.find("tail").unwrap();
+    let to = source.find("Next").unwrap();
+    let flow = &inline_flows(source)[0];
+    let edit = edit_inline_paragraph_selection(source, flow, &(from..to), Some("First מְר & Next.")).unwrap();
+    assert_eq!(edit.visible, "First מְר & Next.");
+    assert_eq!(edit.source, source.replace(&source[from..to], "מְר \\&\\ "));
+    assert!(edit.crosses_line_boundary);
+    let subsequent = edit.source.find("Next").unwrap();
+    let parsed = &inline_flows(&edit.source)[0];
+    let insert = edit_inline_paragraph_selection(
+        &edit.source, parsed, &(subsequent..subsequent), Some("First מְר & éNext."),
+    ).unwrap();
+    assert_eq!(insert.source, edit.source.replace("Next.", "éNext."));
+    let insertion = edit_inline_paragraph_selection(source, flow, &(from..from), Some("First étail")).unwrap();
+    assert_eq!(&insertion.source[insertion.after], "First étail");
+    assert!(edit_inline_paragraph_selection(source, flow, &(from..from), Some("Changed étail")).is_none());
+    assert!(edit_inline_paragraph_selection(source, flow, &(from..from), Some("First \ttail")).is_none());
 }
 
 #[test]

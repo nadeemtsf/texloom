@@ -9,16 +9,17 @@ function visualOrder(range,text,base){
   const node=range.startContainer;
   const parent=node.parentElement;
   parent.dir=base;
+  const origin=parent.getBoundingClientRect().left;
   const xAt=index=>{
     range.setStart(node,index);range.collapse(true);
-    return range.getBoundingClientRect().left;
+    return range.getBoundingClientRect().left-origin;
   };
   const ordered=[];
   for(const {segment,index:start} of segmenter.segment(text)){
     if(whitespace.test(segment))continue;
     const end=start+segment.length;
     range.setStart(node,start);range.setEnd(node,end);
-    const {left,right}=range.getBoundingClientRect();
+    const bounds=range.getBoundingClientRect(),left=bounds.left-origin,right=bounds.right-origin;
     if(right-left<0.2||range.getClientRects().length!==1)return null;
     const before=xAt(start),after=xAt(end);
     const leftToRight=close(before,left)||close(after,right);
@@ -37,32 +38,36 @@ function visualOrder(range,text,base){
 /** Compute the source's visual order in an isolated, unwrapped browser line.
     The browser's widths and positions are used only for order and direction.
     Actual caret and selection geometry must come from the compiled PDF. */
-export function measureBidiOrders(document,text){
+export function measureBidiOrders(document,text,{font='20px Arial',bases=['ltr','rtl']}={}){
   if(!text||text.length>320||/[\r\n\t\p{Bidi_Control}]/u.test(text))return [];
   const parent=document.createElement('div');
   Object.assign(parent.style,{position:'fixed',top:'0',left:'0',visibility:'hidden',pointerEvents:'none',
-    contain:'layout',whiteSpace:'pre',width:'max-content',font:'20px Arial',unicodeBidi:'isolate'});
+    contain:'layout',whiteSpace:'pre',width:'max-content',font,unicodeBidi:'isolate'});
   const node=document.createTextNode(text),range=document.createRange();
   parent.append(node);document.body.append(parent);
   try{
     range.setStart(node,0);
-    return ['ltr','rtl'].map(base=>visualOrder(range,text,base)).filter(Boolean);
+    return bases.map(base=>{
+      const order=visualOrder(range,text,base);
+      return order&&Object.assign(order,{base});
+    }).filter(Boolean);
   }finally{parent.remove()}
 }
 
 /** Require every non-space authored grapheme to account for one independently
     positioned glyph, in visual order. Refuse a second plausible source order. */
-export function bindBidiGlyphs(orders,glyphs){
+export function bindBidiGlyphLayout(orders,glyphs){
   if(!glyphs.length||glyphs.length>320)return null;
   const positioned=glyphs.map(({text,x,width})=>({text:text.normalize('NFC'),left:x,right:x+width}))
     .sort((a,b)=>(a.left+a.right)-(b.left+b.right));
   if(positioned.some(({left,right},i)=>!Number.isFinite(left)||!Number.isFinite(right)||left<0||left>=right||
     i>0&&left+right-positioned[i-1].left-positioned[i-1].right<0.1))return null;
-  let identity=null,bound=null;
+  let identity=null,bound=null,base=null;
   for(const order of orders){
     if(order.length!==positioned.length||order.some(({text},i)=>text!==positioned[i].text))continue;
     const key=order.map(({start,end,direction})=>start+':'+end+':'+direction).join(',');
     if(identity!==null&&key!==identity)return null;
+    base=identity===null?order.base??null:base===order.base?base:null;
     identity=key;
     bound=order.map(({start,end,direction},i)=>({...positioned[i],start,end,direction}));
   }
@@ -77,7 +82,11 @@ export function bindBidiGlyphs(orders,glyphs){
       before.right=after.left=mid;
     }
   }
-  return bound;
+  return {clusters:bound,base};
+}
+
+export function bindBidiGlyphs(orders,glyphs){
+  return bindBidiGlyphLayout(orders,glyphs)?.clusters??null;
 }
 
 export function bidiCaretStops(clusters){

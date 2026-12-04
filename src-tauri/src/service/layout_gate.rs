@@ -210,7 +210,7 @@ impl Plan {
                 if request.sources != *before || request.main != main {
                     return Err("The visual request does not match the current document".into());
                 }
-                if matches!(request.action.as_str(), "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break" | "delete_plain_range") {
+                if matches!(request.action.as_str(), "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break" | "delete_plain_range" | "replace_plain_range") {
                     // The marker is private to this project session. Reusing its
                     // spelling lets the next edit request the exact same bytes.
                     request.id = format!("inline-{}", baseline.project_id);
@@ -222,8 +222,8 @@ impl Plan {
                         original_order: plan.original_order, new_order: plan.new_order,
                         before_probe: plan.before_probe, after_probe: plan.after_probe,
                     })
-                } else if matches!(request.action.as_str(), "replace_source" | "append_paragraph" | "move_source" | "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break" | "delete_plain_range") {
-                    let origin = (matches!(request.action.as_str(), "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break" | "delete_plain_range")).then(|| {
+                } else if matches!(request.action.as_str(), "replace_source" | "append_paragraph" | "move_source" | "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break" | "delete_plain_range" | "replace_plain_range") {
+                    let origin = (matches!(request.action.as_str(), "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break" | "delete_plain_range" | "replace_plain_range")).then(|| {
                         request.inline_origin.clone().ok_or("The edit needs a location in the displayed PDF")
                     }).transpose()?;
                     let plan = visual::plan_direct_text(&request)?;
@@ -355,6 +355,7 @@ fn underline_windows_cover_first_middle_last_and_batch_edges() {
 struct InlineOriginEvidence {
     page: usize,
     first: Rect,
+    visual_left: Rect,
     list_label: Option<Rect>,
     overlapping: Vec<Rect>,
 }
@@ -387,14 +388,19 @@ impl InlineOriginEvidence {
     fn from_window(glyphs: &[verification::Glyph], window_start: usize) -> Option<Self> {
         let first = glyphs.iter().find(|glyph| glyph.target)?;
         let a = rtl_origin(glyphs, first).unwrap_or(first).bounds;
+        let visual_left = glyphs.iter().filter(|glyph| {
+            let b = glyph.bounds;
+            let vertical = (a.y + a.height).min(b.y + b.height) - a.y.max(b.y);
+            glyph.target && glyph.page == first.page && vertical > a.height.min(b.height) * 0.5
+        }).map(|glyph| glyph.bounds).min_by(|left, right| left.x.total_cmp(&right.x)).unwrap_or(a);
         let overlapping = glyphs.iter().filter(|glyph| !glyph.target && glyph.page == first.page)
             .map(|glyph| glyph.bounds)
-            .filter(|b| {
-                let overlap_x = (a.x + a.width).min(b.x + b.width) - a.x.max(b.x);
-                let overlap_y = (a.y + a.height).min(b.y + b.height) - a.y.max(b.y);
-                overlap_x > a.width.min(b.width) * 0.5 && overlap_y > a.height.min(b.height) * 0.5
-            }).collect();
-        Some(Self { page: window_start.checked_add(first.page)?.checked_add(1)?, first: a, list_label: None, overlapping })
+            .filter(|b| [a, visual_left].into_iter().any(|anchor| {
+                let overlap_x = (anchor.x + anchor.width).min(b.x + b.width) - anchor.x.max(b.x);
+                let overlap_y = (anchor.y + anchor.height).min(b.y + b.height) - anchor.y.max(b.y);
+                overlap_x > anchor.width.min(b.width) * 0.5 && overlap_y > anchor.height.min(b.height) * 0.5
+            })).collect();
+        Some(Self { page: window_start.checked_add(first.page)?.checked_add(1)?, first: a, visual_left, list_label: None, overlapping })
     }
 
     fn verify(&self, origin: &visual::InlineOrigin) -> Result<()> {
@@ -402,7 +408,7 @@ impl InlineOriginEvidence {
         let matches = |bounds: Rect| (bounds.x - origin.x).abs() <= 4.0
             && origin.y >= bounds.y - 4.0 && origin.y <= bounds.y + bounds.height + 4.0;
         let at_label = self.list_label.is_some_and(matches);
-        if self.page != origin.page || (!matches(self.first) && !at_label) {
+        if self.page != origin.page || (!matches(self.first) && !matches(self.visual_left) && !at_label) {
             return Err("The edit did not match the clicked text in the compiled PDF".into());
         }
         if self.overlapping.iter().copied().any(|bounds| at_label || matches(bounds)) {

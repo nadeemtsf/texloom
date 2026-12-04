@@ -1,3 +1,4 @@
+import {measureBidiOrders} from './bidi-geometry.js';
 import {isRTLLine} from './inline-text.js';
 
 function replacement(before,after) {
@@ -5,6 +6,29 @@ function replacement(before,after) {
   while(start<oldEnd&&start<end&&before[start]===after[start])start++;
   while(oldEnd>start&&end>start&&before[oldEnd-1]===after[end-1]){oldEnd--;end--}
   return {start,oldEnd,text:after.slice(start,end)};
+}
+
+function prepareDraftCanvas(canvas,context,page,line,leftEdge,right,scale,direction){
+  const left=Math.max(0,leftEdge-0.5), top=Math.max(0,line.y-0.5);
+  const bottom=line.y+line.height+0.5, edge=Number(page.shell.dataset.pdfWidth);
+  const width=right+0.5-left, height=bottom-top;
+  const overlaps=other=>other!==line&&other!==line.originalLine&&other.x<right+0.5&&other.x+other.width>left&&
+    other.y<bottom&&other.y+other.height>top;
+  if(!Number.isFinite(edge)||leftEdge<0||right+0.5>edge||page.lines.some(overlaps))return null;
+
+  const ratio=globalThis.devicePixelRatio||1;
+  const pixelsPerPoint=ratio*scale;
+  canvas.width=Math.ceil(width*pixelsPerPoint);
+  canvas.height=Math.ceil(height*pixelsPerPoint);
+  Object.assign(canvas.style,{left:left*scale+'px',top:top*scale+'px',width:width*scale+'px',height:height*scale+'px'});
+  context.setTransform(pixelsPerPoint,0,0,pixelsPerPoint,-left*pixelsPerPoint,-top*pixelsPerPoint);
+  context.fillStyle='#fff';
+  context.fillRect(left,top,width,height);
+  context.fillStyle='#111';
+  context.textBaseline='alphabetic';
+  context.direction=direction;
+  context.textAlign='left';
+  return true;
 }
 
 // Keep ordinary character edits on the verified line. Breaks, tabs and edits
@@ -17,6 +41,7 @@ export function paintInlineDraft(canvas,page,entry,value,scale,preferredRow) {
   if(!row)return null;
   const line=row.line,rtl=isRTLLine(line),context=canvas.getContext('2d');
   if(!context)return null;
+  if(entry.bidiLayout)return paintMixedDraft(canvas,context,page,entry,row,value,scale);
   const runs=[];
   let column=0;
   for(const [index,run] of line.runs.entries()){
@@ -53,25 +78,8 @@ export function paintInlineDraft(canvas,page,entry,value,scale,preferredRow) {
     if(rtl)leftEdge=Math.min(leftEdge,item.anchor-width);
     else right=Math.max(right,item.anchor+width);
   }
-  const left=Math.max(0,leftEdge-0.5), top=Math.max(0,line.y-0.5);
-  const bottom=line.y+line.height+0.5, edge=Number(page.shell.dataset.pdfWidth);
-  const width=right+0.5-left, height=bottom-top;
-  const overlaps=other=>other!==line&&other!==line.originalLine&&other.x<right+0.5&&other.x+other.width>left&&
-    other.y<bottom&&other.y+other.height>top;
-  if(!Number.isFinite(edge)||leftEdge<0||right+0.5>edge||page.lines.some(overlaps))return null;
-
-  const ratio=globalThis.devicePixelRatio||1;
-  const pixelsPerPoint=ratio*scale;
-  canvas.width=Math.ceil(width*pixelsPerPoint);
-  canvas.height=Math.ceil(height*pixelsPerPoint);
-  Object.assign(canvas.style,{left:left*scale+'px',top:top*scale+'px',width:width*scale+'px',height:height*scale+'px'});
-  context.setTransform(pixelsPerPoint,0,0,pixelsPerPoint,-left*pixelsPerPoint,-top*pixelsPerPoint);
-  context.fillStyle='#fff';
-  context.fillRect(left,top,width,height);
-  context.fillStyle='#111';
-  context.textBaseline='alphabetic';
-  context.direction=rtl?'rtl':'ltr';
-  context.textAlign=rtl?'right':'left';
+  if(!prepareDraftCanvas(canvas,context,page,line,leftEdge,right,scale,rtl?'rtl':'ltr'))return null;
+  if(rtl)context.textAlign='right';
   const offsets=[],stops=[];
   for(const item of runs){
     context.font=item.font;
@@ -91,4 +99,25 @@ export function paintInlineDraft(canvas,page,entry,value,scale,preferredRow) {
     if(item.start<row.end)return item;
     return {...item,start:item.start+delta,end:item.end+delta,offsets:item.offsets.map(offset=>offset+delta)};
   });
+}
+
+// Draw at the same baseline as the compiled line. Keep the other lines on
+// the original PDF while the candidate is typeset and independently checked.
+function paintMixedDraft(canvas,context,page,entry,row,value,scale){
+  const {font,base,ratio,left,right}=entry.bidiLayout,{line}=row;
+  const [order]=measureBidiOrders(canvas.ownerDocument,value,{font,bases:[base]});
+  if(!order?.length)return null;
+  context.font=font;
+  const width=context.measureText(value).width*ratio;
+  const anchor=base==='rtl'?right-width:left;
+  if(!Number.isFinite(width)||width<=0||!prepareDraftCanvas(
+      canvas,context,page,line,Math.min(line.x,anchor),Math.max(line.x+line.width,anchor+width),scale,base))return null;
+  context.font=font;
+  context.save();
+  context.translate(anchor,line.baseline);
+  context.scale(ratio,1);
+  context.fillText(value,0,0);
+  context.restore();
+  const clusters=order.map(glyph=>({...glyph,left:anchor+glyph.left*ratio,right:anchor+glyph.right*ratio}));
+  return [{...row,end:value.length,clusters}];
 }
