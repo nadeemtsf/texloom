@@ -10,6 +10,34 @@ use texloom_build::{
 };
 type Sources = BTreeMap<String, String>;
 
+const MAX_INLINE_GLYPHS: usize = 8_192;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(feature = "typegen", derive(ts_rs::TS))]
+pub struct InlineGlyphRequest {
+    pub build_id: String,
+    pub page: usize,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(feature = "typegen", derive(ts_rs::TS))]
+pub struct InlineGlyph {
+    text: String,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+#[derive(Serialize)]
+#[cfg_attr(feature = "typegen", derive(ts_rs::TS))]
+pub struct InlineGlyphPage {
+    build_id: String,
+    page: usize,
+    glyphs: Vec<InlineGlyph>,
+}
+
 #[derive(Serialize,Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[cfg_attr(feature="typegen",derive(ts_rs::TS))]
@@ -319,10 +347,34 @@ struct InlineOriginEvidence {
     overlapping: Vec<Rect>,
 }
 
+// PDFium glyph order can start at the right of a Hebrew or Arabic row.
+// The frontend's PDF rectangle starts at the visual left. Infer the anchor
+// from the independently marked row and keep the overlap check at that anchor.
+fn rtl_origin<'a>(
+    glyphs: &'a [verification::Glyph], first: &verification::Glyph,
+) -> Option<&'a verification::Glyph> {
+    let rtl = |ch: char| matches!(ch, '\u{0590}'..='\u{08ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{feff}');
+    if !first.text.chars().any(|ch| ch.is_alphabetic() && rtl(ch)) {
+        return None;
+    }
+    let same_row = |glyph: &&verification::Glyph| {
+        let a = first.bounds;
+        let b = glyph.bounds;
+        let overlap = (a.y + a.height).min(b.y + b.height) - a.y.max(b.y);
+        glyph.target && glyph.page == first.page && overlap > a.height.min(b.height) * 0.5
+    };
+    if glyphs.iter().filter(same_row).flat_map(|glyph| glyph.text.chars())
+        .any(|ch| ch.is_numeric() || (ch.is_alphabetic() && !rtl(ch)))
+    {
+        return None;
+    }
+    glyphs.iter().filter(same_row).min_by(|a, b| a.bounds.x.total_cmp(&b.bounds.x))
+}
+
 impl InlineOriginEvidence {
     fn from_window(glyphs: &[verification::Glyph], window_start: usize) -> Option<Self> {
         let first = glyphs.iter().find(|glyph| glyph.target)?;
-        let a = first.bounds;
+        let a = rtl_origin(glyphs, first).unwrap_or(first).bounds;
         let overlapping = glyphs.iter().filter(|glyph| !glyph.target && glyph.page == first.page)
             .map(|glyph| glyph.bounds)
             .filter(|b| {
@@ -646,6 +698,36 @@ impl Backend {
             .cloned()
             .ok_or("The compiled artifact expired".into())
     }
+    /// Read one page of the immutable compiled build. This evidence only
+    /// supplies caret geometry. It grants no permission to alter source.
+    pub fn inline_glyphs(&self, request: InlineGlyphRequest) -> Result<InlineGlyphPage> {
+        let page = request.page;
+        if !(1..=5_000).contains(&page) {
+            return Err("The glyph page is outside the reading limit".into());
+        }
+        let build = self.layout_build(&request.build_id)?;
+        if !build.eligible {
+            return Err("Compile the current document before mapping its glyphs".into());
+        }
+        build.receipt.verify()?;
+        let sha = &build.receipt.outputs.get(".out/preview.pdf").ok_or("PDF receipt is missing")?.sha256;
+        let verifier = self.verifier.as_ref().ok_or("Independent PDF geometry is unavailable")?
+            .as_ref().map_err(Clone::clone)?;
+        let inspection = verifier.inspect_digest_window(
+            &build.directory.join(".out/preview.pdf"), sha, None, page - 1, 1, &build.cancel,
+        )?;
+        if inspection.view.glyphs.len() > MAX_INLINE_GLYPHS {
+            return Err("The page exceeds the glyph mapping limit".into());
+        }
+        let glyphs = inspection.view.glyphs.into_iter().map(|glyph| {
+            let Rect { x, y, width, height } = glyph.bounds;
+            InlineGlyph { text: glyph.text, x, y, width, height }
+        }).collect();
+        build.receipt.verify()?;
+        build.cancel.check()?;
+        Ok(InlineGlyphPage { build_id: request.build_id, page, glyphs })
+    }
+
     pub(super) fn plan_visual(
         &self,
         project: &str,

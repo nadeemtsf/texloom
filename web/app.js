@@ -26,8 +26,10 @@ import {TypingRecoveryController} from './core/typing-recovery.js';
 import {CloseController} from './core/close-controller.js';
 import draftRecoveryEnabled from './draft-recovery.json';
 import {validateSelectionProbe} from './core/selection-proof.js';
-import {buildInlineIndex,findInlineFlow,findSplitBullet,insertedAtInlineChange,precedingBullet} from './core/inline-text.js';
-import {InlineSurface} from './core/inline-surface.js';
+import {bidiCaretAtOffset,bidiCaretAtX,moveBidiCaret} from './core/bidi-geometry.js';
+import {bindBidiPage,buildInlineIndex,findBidiCandidates,findInlineFlow,findSplitBullet,insertedAtInlineChange,isRTLLine,precedingBullet} from './core/inline-text.js';
+import {InlineSurface,inlineSelectionMark} from './core/inline-surface.js';
+import {inlineRangeParts,moveRangeHead,moveRangeRow,moveRangeWord,rangePointAtRow,reprojectRangePoint} from './core/inline-range.js';
 import {createWorkspaceInvoke} from './core/workspace-protocol.js';
 import {ProjectControls,renderProjectRecents} from './core/project-controls.js';
 import {HomeLauncher} from './core/home-launcher.js';
@@ -80,7 +82,7 @@ const state={
   recovery:null,restoredDirty:false,
   busy:false,pending:false,previewZooming:false,zoom:0,mode:'inline',compileTimer:null,renderSerial:0,renderAbort:null,dialog:null,compileApproved:false
 };
-let inlineEditContext=null,inlineTransaction=null;
+let inlineEditContext=null,inlineTransaction=null,pdfTextRange=null;
 let inlineSessions=new Set();
 const projectSessions=new ProjectSessions();
 let closingTabs=false,closingProjectTab=false;
@@ -119,6 +121,8 @@ const canvas=new CanvasController({
   reorder:(selection,destination)=>reorderText(selection,destination),
   edit:selection=>editText(selection),
   inlineEdit:openInlineEdit,
+  restoreInlineRangePage,
+  releaseInlineRangePage,
   revealSource:revealPDFSource,
   selected:selection=>showObjectInspector(selection),
   notify:text=>toast(text)
@@ -158,7 +162,10 @@ function toast(text){
 function dirty(){return state.restoredDirty||!!state.client?.pending||!!state.client?.error||!sameSources(state.sources,state.saved)||!!state.savedProfile&&(state.project?.main!==state.savedProfile.main||state.engine!==state.savedProfile.engine)}
 function status(text){$('status').textContent=text||(dirty()?'Unsaved changes':'All changes saved')}
 function acceptDocument(snapshot){
-  if(snapshot.revision!==state.revision||snapshot.engine!==state.engine||snapshot.main!==state.project?.main)preliminary?.clear();
+  if(snapshot.revision!==state.revision||snapshot.engine!==state.engine||snapshot.main!==state.project?.main){
+    clearPdfTextRange();
+    preliminary?.clear();
+  }
   state.sources={...snapshot.sources};state.revision=snapshot.revision;
   state.project.main=snapshot.main;state.engine=snapshot.engine;
   state.canUndo=snapshot.can_undo;state.canRedo=snapshot.can_redo;
@@ -229,7 +236,9 @@ function updateControls(){
   const label=Number.isFinite(seconds)&&seconds>=0?`Last compile ${seconds.toFixed(2)} s`:'';
   if(timing.textContent!==label)timing.textContent=label;
   $('pages').classList.toggle('stale',state.revision!==state.compiled||state.busy);
-  $('selection-hint').textContent=inlineEditContext?.error||(inlinePending&&!$('auto').checked&&!state.busy?
+  const readOnlyPassage=inlineEditContext&&isPdfSelectionOnly(inlineEditContext.entry);
+  $('selection-hint').textContent=pdfTextRange?'Text selected. Use Copy or press Escape.':inlineEditContext?.error||
+    (readOnlyPassage?'Select or copy this text. Ctrl+click to edit its source.':inlinePending&&!$('auto').checked&&!state.busy?
     'PDF edits waiting for Compile or Save.':state.mode==='read'?'Drag over text to highlight and copy it.':
     state.mode==='inline'?'Click to type. Drag to select text.':
     state.result&&!state.result.objects?.length?
@@ -387,6 +396,7 @@ function renderProjectTabs(){
   restoreFocus?.focus({preventScroll:true});
 }
 function parkInlineDrafts(){
+  clearPdfTextRange();
   const fragment=document.createDocumentFragment();
   const current=inlineEditContext;
   const selection=current?.surface.selection||current?.lastSelection||null;
@@ -738,13 +748,41 @@ const inlinePublicationKinds=new Set(['inline-text','inline-soft-break','inline-
 function previewConfiguration(){
   return {main:state.project.main,width:$('preview-scroll').clientWidth,zoom:state.zoom,mode:state.mode};
 }
-async function prepareResult(result,workerStartup,sources=state.sources,policy=null,configuration=previewConfiguration()){
+async function prepareResult(result,workerStartup,sources=state.sources,policy=null,configuration=previewConfiguration(),savedSelection=null){
   // Prepare the character map alongside PDF painting, before the page accepts input.
   const projection=invoke('inline_flows',{main:configuration.main,sources}).catch(error=>({error:message(error)}));
   const view=await preparePDFView(pdfViewLibrary,result,{...configuration,lazy:true,inlineGeometry:true,workerStartup});
   const flows=await projection;
   view.inlineIndex=buildInlineIndex(view,Array.isArray(flows)?flows:[],sources,document.createElement('canvas').getContext?.('2d'));
   if(flows.error)view.inlineIndex.error=flows.error;
+  if(result.verification_eligible!==false&&Array.isArray(flows)&&flows.length){
+    const pages=findBidiCandidates(view,flows);
+    if(pages.size){
+      let pending=Promise.resolve(),disposed=false;
+      const dispose=view.dispose;
+      view.dispose=()=>{disposed=true;dispose()};
+      view.loadDirectionalPage=number=>{
+        const candidates=pages.get(number);
+        if(!candidates)return Promise.resolve([]);
+        pages.delete(number);
+        const load=pending.then(async()=>{
+          if(disposed)return [];
+          const {glyphs}=await invoke('inline_glyphs',{buildId:result.build_id,page:number});
+          return disposed?[]:bindBidiPage(view.inlineIndex,sources,document,candidates,glyphs);
+        }).catch(()=>[]);
+        pending=load;
+        return load;
+      };
+      const visiblePoints=[savedSelection?.caret,savedSelection?.range?.anchor,savedSelection?.range?.head]
+        .filter(point=>point?.entry.readOnly);
+      const priority=new Set([1]);
+      for(const [page,candidates] of pages){
+        if(candidates.some(({file,flow})=>visiblePoints.some(({entry})=>file===entry.file&&
+          flow.range[0]===entry.start&&flow.range[1]===entry.end&&flow.text===entry.text)))priority.add(page);
+      }
+      for(const page of priority)await view.loadDirectionalPage(page);
+    }
+  }
   if(view.lazy&&inlinePublicationKinds.has(policy?.kind)){
     try{
       const target=policy.kind==='inline-list-split'?findSplitBullet(view,policy).entry:
@@ -757,6 +795,7 @@ async function prepareResult(result,workerStartup,sources=state.sources,policy=n
   return view;
 }
 function publishPrepared(prepared,result,{preserveAnchor=false}={}){
+  clearPdfTextRange();
   preliminary?.clear();
   const previous=state.pdf;
   state.renderSerial++;state.renderAbort?.abort();
@@ -797,13 +836,18 @@ async function compile(reason='manual'){
   if(closingTabs||!state.project)return;clearTimeout(state.compileTimer);
   if(state.composing||state.saving||state.opening||state.mutating)return;
   if(reason==='auto'&&!$('auto').checked)return;
+  let selection=null,focusAfterClose;
   if(inlineEditContext){
     if(reason!=='manual')return;
     if(hasInlineDrafts()){
       await finishInlineEdit({verify:true,keepFocus:true});
       return;
     }
+    selection=capturePdfSelection();
+    const originalFocus=document.activeElement;
     for(const context of inlineSessions)closeInlineEdit(context);
+    if(selection&&document.activeElement===originalFocus)originalFocus.blur();
+    focusAfterClose=document.activeElement;
   }
   if(!state.compileApproved&&reason!=='manual')return;
   if(reason==='manual')state.compileApproved=true;
@@ -829,6 +873,16 @@ async function compile(reason='manual'){
   session.previewJob=job;
   const target=()=>projectSessions.stateFor(session,state);
   const identity={session,revision,main,engine};
+  const selectionAbort=new AbortController();
+  if(selection){
+    const cancel=()=>selectionAbort.abort(),signal=selectionAbort.signal;
+    if(document.activeElement!==focusAfterClose||selection.view!==state.view)cancel();
+    else{
+      document.addEventListener('pointerdown',cancel,{capture:true,signal});
+      document.addEventListener('keydown',cancel,{capture:true,signal});
+      window.addEventListener('blur',cancel,{signal});
+    }
+  }
   const getIdentity=()=>{
     const destination=target(),snapshot=client.snapshot;
     return session.previewJob===job&&!job.cancelled&&destination&&
@@ -836,7 +890,7 @@ async function compile(reason='manual'){
       snapshot.main===main&&snapshot.engine===engine?identity:null;
   };
   state.busy=true;state.cancelRequested=false;updateControls();
-  let prepared=null,workerStartup=null;
+  let prepared=null,workerStartup=null,published=null;
   try{
     const candidate=await stageCandidate({revision,identity,getIdentity,
         compile:()=>{
@@ -844,14 +898,16 @@ async function compile(reason='manual'){
           workerStartup=startPDFWorker(pdfViewLibrary);
           return compilation;
         },
-        prepare:result=>prepareResult(result,workerStartup,sources,null,configuration),
+        prepare:result=>prepareResult(result,workerStartup,sources,null,configuration,
+          selectionAbort.signal.aborted?null:selection),
         policy:null,verify:result=>client.verify(result.build_id),trace});
     prepared=candidate.prepared;
     if(getIdentity()!==identity)throw new StaleCandidate();
     const destination=target();
     if(destination===state){
-      publishPrepared(prepared,candidate.result);
+      publishPrepared(prepared,candidate.result,{preserveAnchor:!!selection&&!selectionAbort.signal.aborted});
       const view=state.view;
+      published=view;
       trace?.mark('published');trace?.finish('published',{paint:!view.lazy,isCurrent:()=>state.view===view&&state.client===client&&state.revision===revision&&!job.cancelled});
     }else{
       publishParkedPreview(session,destination,prepared,candidate.result);
@@ -883,9 +939,14 @@ async function compile(reason='manual'){
       const destination=target();
       if(session.previewJob===job)session.previewJob=null;
       try{
-        if(destination===state){preliminary?.clear();finishJob()}
-        else if(destination)destination.busy=false;
-      }finally{settled()}
+        if(destination===state){
+          preliminary?.clear();finishJob();
+          if(selection&&published&&state.view===published&&!job.cancelled&&!selectionAbort.signal.aborted&&
+              state.client===client&&state.buildEpoch===epoch&&state.revision===revision&&
+              document.activeElement===focusAfterClose&&!inlineEditContext&&fresh())
+            restorePdfSelection(selection);
+        }else if(destination)destination.busy=false;
+      }finally{selectionAbort.abort();settled()}
     }
   }
 }
@@ -1099,12 +1160,29 @@ function showSource(selection){
   editor.setSelection(new monaco.Selection(start.lineNumber,start.column,end.lineNumber,end.column));
   editor.revealRangeInCenter(new monaco.Range(start.lineNumber,start.column,end.lineNumber,end.column));editor.focus();
 }
+function hasCurrentPdfCaret(){
+  const context=inlineEditContext;
+  if(!context||!inlineSessions.has(context)||context.composing||hasInlineDrafts())return false;
+  const {entry}=context,line=entry.rows[0].line;
+  return state.revision===state.compiled&&state.mode==='inline'&&state.sources[entry.file]===entry.expected_source&&
+    state.view?.inlineIndex?.byLine.get(line.originalLine||line)?.entry===entry;
+}
 function zoomPDF(scale,origin,fit=false){
-  const view=state.view;if(!view?.zoomTo||state.busy||inlineEditContext)return;
+  const view=state.view;
+  if(!view?.zoomTo||state.busy||inlineEditContext&&!hasCurrentPdfCaret())return;
+  const context=inlineEditContext,range=pdfTextRange;
   if(!state.previewZooming){canvas.clear();state.previewZooming=true;surfaceElements.pages.classList.add('zooming')}
   state.zoom=fit?0:scale;
   // PDF.js stretches its existing canvas synchronously; no compilation or view replacement.
   view.zoomTo(scale,surfaceElements,origin);
+  if(context){
+    const {surface,entry}=context;
+    surface.adoptPage(surface.page,entry,view.scale,surfaceElements.scroller);
+    if(range?.view===view&&range.revision===state.revision&&range.owner===context){
+      surface.clearSelection();
+      paintPdfTextRange(context,range.anchor,range.head,range.range,{reveal:false});
+    }
+  }
   $('fit').textContent=fit?'Fit':Math.round(scale*100)+'%';updateControls();
   return true;
 }
@@ -1230,6 +1308,7 @@ async function undo(redo=false){
     }
   }catch(error){syncFailed(error)}finally{state.mutating=false;editorReadOnly();updateControls()}
 }
+function isPdfSelectionOnly(entry){return !!(entry.multiPage||entry.readOnly)}
 function inlineDirty(context){
   return !!(context.pendingJoin||context.pendingSplit||context.surface.value!==context.entry.text);
 }
@@ -1240,15 +1319,16 @@ document.addEventListener('selectionchange',()=>{
   if(!inlineEditContext)return;
   const {surface}=inlineEditContext;
   inlineEditContext.lastSelection=surface.selection||inlineEditContext.lastSelection;
-  surface.drawSelection();
+  if(!pdfTextRange)surface.drawSelection();
 });
 
 function closeInlineEdit(context){
   if(!inlineSessions.delete(context))return;
+  if(pdfTextRange?.owner===context)clearPdfTextRange();
   clearTimeout(context.timer);
   const node=context.surface.element;
   node.onblur=node.onfocus=node.oninput=node.onkeydown=node.oncompositionstart=node.oncompositionend=null;
-  node.oncopy=node.oncut=node.onpaste=null;
+  node.oncopy=node.oncut=node.onpaste=node.onbeforeinput=null;
   context.surface.dispose();
   if(node.id==='inline-text'){node.hidden=true;node.replaceChildren()}else node.remove();
   if(inlineEditContext===context)inlineEditContext=[...inlineSessions].at(-1)||null;
@@ -1267,17 +1347,53 @@ function openInlineEdit(line,page,x,{extend=false,drag=false,word=false,vertical
       ? 'Ctrl+click to find the list item in the source.'
       : 'Ctrl+click to find the heading source.');
   }
+  const active=inlineEditContext;
+  const previous=pdfTextRange?.owner===active&&pdfTextRange?.view===state.view&&
+    pdfTextRange?.revision===state.revision?pdfTextRange:null;
+  let originalAnchor;
+  if(extend&&!word&&active&&document.activeElement===active.surface.element&&fresh()&&!hasInlineDrafts()){
+    const anchorOffset=previous?.anchor.offset??active.surface.selection?.anchor;
+    if(Number.isInteger(anchorOffset)){
+      const anchor=previous?.anchor??{entry:active.entry,offset:anchorOffset,row:active.surface.rowAt(anchorOffset)};
+      if(anchor.entry!==entry||entry.multiPage){
+        const head=rangePointAtRow(entry,row,x);
+        const range=head&&inlineRangeParts(index,anchor,head);
+        if(range)paintPdfTextRange(active,anchor,head,range);
+        else toast('These passages cannot be selected together.');
+        return true;
+      }
+      originalAnchor=anchorOffset;
+    }
+  }
+  clearPdfTextRange();
   let context=[...inlineSessions].find(c=>c.entry===entry);
   if(!context){
     const template=$('inline-text'),node=template.hidden?template:template.cloneNode(false);
     if(node!==template){node.removeAttribute('id');surfaceElements.scroller.append(node)}
     node.hidden=false;
+    const selectionOnly=isPdfSelectionOnly(entry);
+    node.contentEditable=selectionOnly?'false':'plaintext-only';
+    node.tabIndex=-1;
+    node.setAttribute('aria-readonly',String(!!selectionOnly));
     const surface=new InlineSurface(node);
     context={entry,surface,error:'',composing:false};
     inlineSessions.add(context);
     surface.initialize(entry,state.view.scale);
     surface.position(page,entry,state.view.scale,surfaceElements.scroller);
+    const restoreVirtualDraft=()=>{
+      const {page,scale}=surface,{entry,lastSelection}=context;
+      surface.initialize(entry,scale);
+      surface.position(page,entry,scale,surfaceElements.scroller);
+      if(lastSelection&&document.activeElement===node)
+        surface.select(lastSelection.head,surface.rowAt(lastSelection.head),lastSelection.anchor);
+      if(!pdfTextRange)surface.drawSelection();
+    };
+    node.onbeforeinput=event=>{if(selectionOnly||pdfTextRange?.owner===context)event.preventDefault()};
     node.oninput=event=>{
+      if(pdfTextRange?.owner===context||context.virtualComposition){
+        if(!event.isComposing&&!context.composing)restoreVirtualDraft();
+        return;
+      }
       surface.verticalX=null;
       surface.refresh();
       if(surface.value.split('\n').length<=context.entry.text.split('\n').length){
@@ -1286,10 +1402,24 @@ function openInlineEdit(line,page,x,{extend=false,drag=false,word=false,vertical
       }
       if(!event.isComposing&&!context.composing)queueInlineEdit(context);
     };
-    node.oncompositionstart=()=>{context.composing=true;clearTimeout(context.timer)};
-    node.oncompositionend=()=>{context.composing=false;surface.refresh();queueInlineEdit(context)};
+    node.oncompositionstart=()=>{
+      context.composing=true;
+      context.virtualComposition=pdfTextRange?.owner===context;
+      clearTimeout(context.timer);
+    };
+    node.oncompositionend=()=>{
+      context.composing=false;
+      if(context.virtualComposition){
+        context.virtualComposition=false;
+        restoreVirtualDraft();
+      }else{
+        surface.refresh();
+        queueInlineEdit(context);
+      }
+    };
     node.onfocus=()=>{inlineEditContext=context;updateControls()};
     node.onblur=()=>{
+      if(pdfTextRange?.owner===context)clearPdfTextRange();
       context.lastSelection=surface.selection||context.lastSelection;
       surface.clearSelection();
       // Pointer focus can move to another passage while verification is pending.
@@ -1305,32 +1435,60 @@ function openInlineEdit(line,page,x,{extend=false,drag=false,word=false,vertical
     node.onpaste=event=>pasteInlineText(event,context);
   }
   inlineEditContext=context;
-  const offset=context.surface.offsetAt(row,x);
+  if(entry.multiPage&&context.surface.page!==page)context.surface.position(page,entry,state.view.scale,surfaceElements.scroller);
+  const point=row.clusters?bidiCaretAtX(row.clusters,x):null;
+  const offset=point?.offset??context.surface.offsetAt(row,x);
   if(offset===null)return;
   const {surface}=context;
   if(word&&context.composing)return;
   const range=word?surface.wordAt(row,x):null;
   const head=range?.end??Math.min(offset,surface.value.length);
-  const anchor=range?.start??(extend&&document.activeElement===surface.element?surface.selection?.anchor:undefined)??head;
-  surface.select(head,row,anchor,verticalX);
-  surface.drawSelection();
+  const anchor=range?.start??originalAnchor??(extend&&document.activeElement===surface.element?surface.selection?.anchor:undefined)??head;
+  surface.select(head,row,anchor,verticalX,point?.affinity??null);
+  if(entry.multiPage&&anchor!==head){
+    const start={entry,offset:anchor,row:surface.rowAt(anchor)},end={entry,offset:head,row:surface.rowAt(head)};
+    const selection=inlineRangeParts(index,start,end);
+    if(selection)paintPdfTextRange(context,start,end,selection,{reveal:false});
+  }else surface.drawSelection();
   editorReadOnly();updateControls();
   if(!drag)return true;
   const initialView=state.view,initialRevision=state.revision;
+  const mappedPages=new WeakMap();
+  const origin={entry,offset:anchor,row};
   let lastHead=head,lastRow=row;
-  return (x,y)=>{
+  return (x,y,destination=page)=>{
     if(state.view!==initialView||!inlineSessions.has(context)||context.entry!==entry||
         state.revision!==initialRevision||state.opening||state.mode!=='inline'||
         state.previewZooming||document.activeElement!==surface.element)return false;
-    const rows=surface.draftRows||entry.rows;
+    const rows=surface.draftRows||entry.rowsByPage?.get(page.number)||entry.rows;
     const distance=row=>Math.abs(y-(row.line.y+row.line.height/2));
-    const target=rows.reduce((nearest,row)=>distance(row)<distance(nearest)?row:nearest);
+    const target=destination===page?rows.reduce((nearest,row)=>distance(row)<distance(nearest)?row:nearest):null;
+    if(!surface.draftRows&&fresh()&&!hasInlineDrafts()){
+      if(!mappedPages.has(destination))mappedPages.set(destination,
+        (destination.lines||[]).map(line=>index.byLine.get(line)).filter(Boolean));
+      const neighbor=mappedPages.get(destination).reduce((nearest,hit)=>
+        !nearest||distance(hit.row)<distance(nearest.row)?hit:nearest,target?{entry,row:target}:null);
+      if(neighbor&&(neighbor.entry!==entry||entry.multiPage)){
+        const end=rangePointAtRow(neighbor.entry,neighbor.row,x),previous=pdfTextRange?.owner===context?pdfTextRange:null;
+        if(end&&previous&&end.row===previous.head.row&&end.offset===previous.head.offset)return true;
+        const selection=end&&inlineRangeParts(index,origin,end);
+        if(selection)paintPdfTextRange(context,origin,end,selection,{reveal:false});
+        // A drag may stop at a structural boundary between two source ranges.
+        if(selection||previous)return true;
+      }
+    }
+    if(!target)return true;
+    if(pdfTextRange?.owner===context){
+      clearPdfTextRange();
+      lastHead=null;
+    }
     const offset=surface.offsetAt(target,x);
     if(offset!==null){
       const next=Math.min(offset,surface.value.length);
       if(next!==lastHead||target!==lastRow){
         lastHead=next;lastRow=target;
-        surface.select(next,target,anchor);
+        const caret=target.clusters?bidiCaretAtX(target.clusters,x):null;
+        surface.select(next,target,anchor,null,caret?.affinity??null);
         surface.drawSelection();
       }
     }
@@ -1357,8 +1515,226 @@ function selectedInlineText(context){
   return {...selection,value,text:value.slice(start,end)};
 }
 
+function clearPdfTextRange(){
+  if(!pdfTextRange)return;
+  for(const {element} of pdfTextRange.layers.values())element.remove();
+  pdfTextRange=null;
+  updateControls();
+}
+
+function drawPdfRangeLayer(element,rows,from,to,scale){
+  const marks=[];
+  for(const row of rows){
+    const start=Math.max(row.start,from),end=Math.min(row.end,to);
+    if(end>start)marks.push(inlineSelectionMark(document,row,start,end,scale));
+  }
+  element.replaceChildren(...marks);
+}
+
+function restoreInlineRangePage(view,page){
+  if(state.view!==view)return;
+  const current=pdfTextRange;
+  if(!current){
+    const surface=inlineEditContext?.surface;
+    if(state.revision===state.compiled&&surface?.page===page&&document.activeElement===surface.element)
+      surface.drawSelection();
+    return;
+  }
+  if(current.view!==view||current.revision!==state.revision||current.scale!==view.scale)return;
+  drawPdfRangePage(current,page);
+}
+
+function releaseInlineRangePage(view,page){
+  const current=pdfTextRange;
+  if(state.view!==view||current?.view!==view)return;
+  for(const {rows} of current.partsByPage.get(page.number)||[]){
+    current.layers.get(rows[0])?.element.remove();
+    current.layers.delete(rows[0]);
+  }
+}
+
+// Reuse unchanged highlights during selection. Recompute them on a paint
+// callback because PDF fonts can have settled since the last measurement.
+function drawPdfRangePage(current,page,reusable=null){
+  for(const {rows,from,to} of current.partsByPage.get(page.number)||[]){
+    const key=rows[0],old=reusable?.get(key);
+    let layer=old?.from===from&&old.to===to?old:current.layers.get(key);
+    if(!layer){
+      const element=document.createElement('div');
+      element.className='pdf-typing-selection';
+      element.setAttribute('aria-hidden','true');
+      layer={element,from,to};
+    }
+    if(layer!==old)drawPdfRangeLayer(layer.element,rows,from,to,current.scale);
+    if(layer.element.parentNode!==page.shell)page.shell.append(layer.element);
+    current.layers.set(key,layer);
+  }
+}
+
+function paintPdfTextRange(context,anchor,head,range,{reveal=true}={}){
+  if(anchor.entry===head.entry&&anchor.offset===head.offset){
+    clearPdfTextRange();
+    focusMappedPdfPoint(head,{reveal});
+    return;
+  }
+  const {view,revision}=state,layers=new Map(),partsByPage=new Map();
+  const previous=pdfTextRange;
+  const reusable=previous?.view===view&&previous.revision===revision&&previous.scale===view.scale;
+  if(previous?.owner!==context)context.surface.clearSelection();
+  for(const {entry,from,to} of range.parts){
+    if(to<=from)continue;
+    const pages=entry.rowsByPage||[[entry.page,entry.rows]];
+    for(const [number,rows] of pages){
+      if(!rows.some(row=>row.start<to&&from<row.end))continue;
+      if(!partsByPage.has(number))partsByPage.set(number,[]);
+      partsByPage.get(number).push({rows,from,to});
+    }
+  }
+  const current={owner:context,view,revision,scale:view.scale,anchor,head,range,layers,partsByPage};
+  for(const number of partsByPage.keys()){
+    const page=view.pages[number-1];
+    if(page&&(!view.lazy||page.paintedVersion>=0))drawPdfRangePage(current,page,reusable?previous.layers:null);
+  }
+  for(const [key,old] of previous?.layers||[]){
+    if(layers.get(key)!==old)old.element.remove();
+  }
+  pdfTextRange=current;
+  const row=head.row||head.entry.rows.find(row=>row.start<=head.offset&&head.offset<=row.end)||head.entry.rows.at(-1);
+  const page=view.pages[(row.line.page??head.entry.page)-1];
+  if(reveal&&page&&row)revealInlineRow(page,row.line);
+  updateControls();
+}
+
+function capturePdfSelection(){
+  const context=inlineEditContext;
+  if(!hasCurrentPdfCaret()||!fresh()||context.surface.element!==document.activeElement)return null;
+  const {surface,entry}=context,own=surface.selection;
+  if(!own)return null;
+  const caret={entry,offset:own.head,row:surface.rowAt(own.head),affinity:surface.affinity};
+  const range=pdfTextRange?.owner===context&&pdfTextRange.view===state.view&&pdfTextRange.revision===state.revision
+    ? {anchor:pdfTextRange.anchor,head:pdfTextRange.head}:null;
+  return {view:state.view,caret,anchor:{entry,offset:own.anchor},range};
+}
+
+function restorePdfSelection(saved){
+  const index=state.view.inlineIndex;
+  if(!index)return;
+  const caret=reprojectRangePoint(index,saved.caret);
+  const anchor=reprojectRangePoint(index,saved.anchor);
+  if(!caret||!anchor)return;
+  let start,end,range;
+  if(saved.range){
+    start=reprojectRangePoint(index,saved.range.anchor);
+    end=reprojectRangePoint(index,saved.range.head);
+    range=start&&end&&inlineRangeParts(index,start,end);
+    if(!range)return;
+  }
+  if(!focusMappedPdfPoint(caret,{reveal:!range})||inlineEditContext?.entry!==caret.entry)return;
+  if(range)paintPdfTextRange(inlineEditContext,start,end,range);
+  else{
+    const {surface}=inlineEditContext;
+    surface.select(caret.offset,caret.row,anchor.offset,null,caret.affinity);
+    surface.drawSelection();
+  }
+}
+
+function focusMappedPdfPoint(point,{reveal=true}={}){
+  const {entry,offset}=point;
+  const contains=row=>row.start<=offset&&offset<=row.end;
+  const row=entry.rows.includes(point.row)&&contains(point.row)
+    ? point.row
+    : entry.rows.find(contains)||entry.rows.at(-1);
+  if(!row)return false;
+  const page=state.view.pages.find(page=>page.number===(row.line.page??entry.page));
+  if(!page)return false;
+  const column=row.offsets?.findIndex(offset=>offset>=point.offset);
+  const x=row.clusters?bidiCaretAtOffset(row.clusters,point.offset,point.affinity)?.x:row.stops[column]??row.line.x;
+  if(!Number.isFinite(x)||!openInlineEdit(row.line,page,x))return false;
+  if(inlineEditContext?.entry===point.entry){
+    const {surface}=inlineEditContext;
+    surface.select(point.offset,row,point.offset,point.column??null,point.affinity);
+    surface.drawSelection();
+  }
+  if(reveal)revealInlineRow(page,row.line);
+  return true;
+}
+
+function handlePdfRangeKey(event,context){
+  const selected=pdfTextRange?.owner===context?pdfTextRange:null;
+  const horizontal=event.key==='ArrowLeft'||event.key==='ArrowRight';
+  const vertical=event.key==='ArrowUp'||event.key==='ArrowDown';
+  const plain=!event.ctrlKey&&!event.metaKey&&!event.altKey;
+  const word=horizontal&&event.ctrlKey&&!event.metaKey&&!event.altKey;
+  if(selected&&(selected.view!==state.view||selected.revision!==state.revision)){
+    clearPdfTextRange();
+    return false;
+  }
+  if((!horizontal&&!vertical)||(!plain&&!word))return false;
+  if(!event.shiftKey){
+    if(selected){
+      event.preventDefault();
+      const {entry,offset,row}=selected.head;
+      const rtl=isRTLLine((row||entry.rows.find(line=>line.start<=offset&&offset<=line.end))?.line);
+      const start=vertical?event.key==='ArrowUp':event.key===(rtl?'ArrowRight':'ArrowLeft');
+      const point=start?selected.range.start:selected.range.end;
+      clearPdfTextRange();
+      focusMappedPdfPoint(point);
+      return true;
+    }
+    const index=state.view?.inlineIndex;
+    if((!word&&!isPdfSelectionOnly(context.entry))||!index||!fresh()||hasInlineDrafts())return false;
+    const {surface,entry}=context,selection=surface.selection;
+    if(!selection||selection.anchor!==selection.head)return false;
+    const row=surface.rowAt?.(selection.head)||entry.rows[0];
+    const rtl=isRTLLine(row?.line);
+    const step=event.key===(vertical?'ArrowUp':rtl?'ArrowRight':'ArrowLeft')?-1:1;
+    const point={entry,offset:selection.head,row,affinity:surface.affinity};
+    if(!isPdfSelectionOnly(entry)&&selection.head!==(step<0?0:entry.text.length))return false;
+    const target=pdfArrowPoint(index,point,step,{vertical,word,column:surface.verticalX});
+    if(!target||target.entry===entry&&!isPdfSelectionOnly(entry)||!focusMappedPdfPoint(target))return false;
+    event.preventDefault();
+    return true;
+  }
+  const index=state.view?.inlineIndex;
+  if(!index||!fresh()||hasInlineDrafts())return false;
+  const own=context.surface.selection;
+  if(!selected&&!own)return false;
+  const head=selected?.head??{entry:context.entry,offset:own.head,row:context.surface.rowAt?.(own.head),affinity:context.surface.affinity};
+  const anchor=selected?.anchor??{entry:context.entry,offset:own.anchor};
+  const rtl=isRTLLine(head.row?.line||head.entry.rows[0].line);
+  const step=event.key===(vertical?'ArrowUp':rtl?'ArrowRight':'ArrowLeft')?-1:1;
+  if(horizontal&&!word&&!selected&&!isPdfSelectionOnly(head.entry)&&
+      head.offset!==(step<0?0:head.entry.text.length))return false;
+  const next=pdfArrowPoint(index,head,step,{vertical,word,column:head.column??context.surface.verticalX});
+  const range=next&&inlineRangeParts(index,anchor,next);
+  if(!range){
+    if(selected)event.preventDefault();
+    return !!selected;
+  }
+  event.preventDefault();
+  if(next.entry===context.entry&&!next.entry.multiPage){
+    clearPdfTextRange();
+    const row=next.row||context.surface.rowAt(next.offset);
+    context.surface.select(next.offset,row,anchor.offset,next.column??null,next.affinity);
+    context.surface.drawSelection();
+    if(vertical)revealInlineRow(context.surface.page,row.line);
+    return true;
+  }
+  paintPdfTextRange(context,anchor,next,range);
+  return true;
+}
+
+function pdfArrowPoint(index,point,step,{vertical,word,column}){
+  if(vertical)return moveRangeRow(index,point,step,column);
+  if(point.row?.clusters&&!word){
+    const stop=moveBidiCaret(point.row.clusters,point,step);
+    return stop?{entry:point.entry,row:point.row,offset:stop.offset,affinity:stop.affinity}:null;
+  }
+  return word?moveRangeWord(index,point,step):moveRangeHead(index,point,step);
+}
+
 function copyInlineText(event,context){
-  const selected=selectedInlineText(context);
+  const selected=pdfTextRange?.owner===context?pdfTextRange.range:selectedInlineText(context);
   if(!selected||!event.clipboardData)return;
   event.clipboardData.setData('text/plain',selected.text);
   event.preventDefault();
@@ -1366,6 +1742,8 @@ function copyInlineText(event,context){
 
 async function cutInlineText(event,context){
   event.preventDefault();
+  if(isPdfSelectionOnly(context.entry))return toast('Use the source editor to change this passage.');
+  if(pdfTextRange?.owner===context)return toast('Use Copy for a multi-passage PDF selection.');
   if(!event.isTrusted||context.composing)return;
   const selected=selectedInlineText(context);
   if(!selected)return;
@@ -1394,6 +1772,8 @@ async function cutInlineText(event,context){
 
 function pasteInlineText(event,context){
   event.preventDefault();
+  if(isPdfSelectionOnly(context.entry))return toast('Use the source editor to change this passage.');
+  if(pdfTextRange?.owner===context)return toast('Select one editable PDF passage before pasting.');
   if(!event.isTrusted||context.composing)return;
   const text=event.clipboardData?.getData('text/plain');
   if(text&&context.surface.insert(text.replace(/\r\n?/gu,'\n'))===false)
@@ -1402,11 +1782,35 @@ function pasteInlineText(event,context){
 
 function inlineKeydown(event,context){
   const vertical=event.key==='ArrowUp'||event.key==='ArrowDown';
-  if(!vertical||event.shiftKey||event.altKey||event.ctrlKey||event.metaKey)
+  if(!vertical||event.altKey||event.ctrlKey||event.metaKey)
     context.surface.verticalX=null;
   if(event.isComposing||context.composing)return;
-  const shortcut=(event.ctrlKey||event.metaKey)&&!event.altKey&&!event.shiftKey;
+  if(handlePdfRangeKey(event,context))return;
   const key=event.key.toLowerCase();
+  const command=(event.ctrlKey||event.metaKey)&&!event.altKey;
+  const workspaceCommand=command&&['s','enter','z','y'].includes(key);
+  if(isPdfSelectionOnly(context.entry)&&!workspaceCommand&&(key==='backspace'||key==='delete'||key==='tab'||key==='enter'||
+      command&&['b','i','u','v','x'].includes(key)||!command&&!event.altKey&&event.key.length===1)){
+    if(key==='tab')return;
+    event.preventDefault();
+    return toast('Use the source editor to change this passage.');
+  }
+  if(pdfTextRange?.owner===context&&!workspaceCommand){
+    if(event.key==='Escape'){
+      event.preventDefault();clearPdfTextRange();context.surface.drawSelection();
+    }else{
+      event.preventDefault();
+      if(command&&key==='c'){
+        const text=pdfTextRange.range.text;
+        void navigator.clipboard.writeText(text).catch(()=>toast('Clipboard write failed. Try Copy again.'));
+      }else if(key==='backspace'||key==='delete'||['x','v'].includes(key)&&command||
+          !command&&!event.altKey&&event.key.length===1){
+        toast('Copy this range or select text in one editable PDF passage.');
+      }
+    }
+    return;
+  }
+  const shortcut=command&&!event.shiftKey;
   const style=shortcut?inlineStyleShortcuts.get(key):undefined;
   if(style){
     event.preventDefault();
@@ -1513,14 +1917,16 @@ function inlineKeydown(event,context){
     return;
   }
   if(!plainNavigation)return;
-  const backwards=event.key==='ArrowLeft'||event.key==='ArrowUp';
+  if(!vertical&&event.key!=='ArrowLeft'&&event.key!=='ArrowRight')return;
+  let backwards=event.key==='ArrowUp';
   if(vertical){
     if(!Number.isFinite(transition?.edgeX))return;
   }else{
-    if(!backwards&&event.key!=='ArrowRight')return;
-    const selection=context.surface.selection;
-    if(!selection||selection.anchor!==selection.head||
-       selection.head!==(backwards?0:context.surface.value.length))return;
+    const {surface,entry}=context,selection=surface.selection;
+    if(!selection||selection.anchor!==selection.head)return;
+    const row=surface.rowAt?.(selection.head)||entry.rows[0];
+    backwards=event.key===(isRTLLine(row.line)?'ArrowRight':'ArrowLeft');
+    if(selection.head!==(backwards?0:surface.value.length))return;
   }
   const entries=state.view.inlineIndex?.entries;
   const i=entries?.indexOf(context.entry)??-1;
@@ -1529,12 +1935,15 @@ function inlineKeydown(event,context){
   if(!neighbor||(vertical&&Math.abs(neighbor.page-context.entry.page)>1))return;
   const row=backwards?neighbor.rows.at(-1):neighbor.rows[0];
   if(!vertical&&(backwards?context.entry.rows[0].line.prefixLength:row.line.prefixLength))return;
+  if(!vertical){
+    const offset=backwards?row.end:row.start;
+    if(focusMappedPdfPoint({entry:neighbor,offset,row}))event.preventDefault();
+    return;
+  }
   const page=state.view.pages.find(p=>p.number===neighbor.page);
   if(!page)return;
-  const x=vertical?Math.max(row.line.x,transition.edgeX):row.line.x+(backwards?row.line.width:0);
-  if(openInlineEdit(row.line,page,x,{verticalX:vertical?transition.edgeX:null})){
-    event.preventDefault();
-    if(vertical)revealInlineRow(page,row.line);
+  if(openInlineEdit(row.line,page,Math.max(row.line.x,transition.edgeX),{verticalX:transition.edgeX})){
+    event.preventDefault();revealInlineRow(page,row.line);
   }
 }
 
@@ -1707,7 +2116,7 @@ async function finishInlineEdit({verify=false,keepFocus=false}={}){
 function setMode(value){
   const changed=state.mode!==value;
   state.mode=value;
-  if(changed)canvas.clear();
+  if(changed){clearPdfTextRange();canvas.clear()}
   $('pages').classList.toggle('read-mode',value==='read');
   $('pages').classList.toggle('inline-mode',value==='inline');
   if(value==='select')sourceHighlight.update(state.objectSelection);else sourceHighlight.clear();
@@ -1869,6 +2278,12 @@ $('object-apply').onclick=()=>{const selection=state.objectSelection;if(!selecti
   moveText(selection,Number($('object-dx').value)*PT_PER_MM-(selection.dx||0),Number($('object-dy').value)*PT_PER_MM-(selection.dy||0))};
 for(const mode of ['select','inline','read']){
   $(mode+'-mode').onclick=async()=>{if(await finishInlineEdit())setMode(mode)};
+}
+for(const id of ['compile','zoom-in','zoom-out','fit']){
+  $(id).addEventListener('mousedown',event=>{
+    if(event.button===0&&document.activeElement===inlineEditContext?.surface.element&&hasCurrentPdfCaret())
+      event.preventDefault();
+  });
 }
 $('zoom-in').onclick=()=>renderPDF(Math.min(2.5,(state.zoom||state.view?.scale||1)+0.1));
 $('zoom-out').onclick=()=>renderPDF(Math.max(0.2,(state.zoom||state.view?.scale||1)-0.1));

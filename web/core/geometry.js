@@ -1,4 +1,4 @@
-import {findInlineFlow,findSplitBullet} from './inline-text.js';
+import {findInlineFlow,findSplitBullet,isRTLLine} from './inline-text.js';
 
 /** Geometry is expressed in PDF points with a top-left origin. */
 export function union(rectangles) {
@@ -18,15 +18,19 @@ export function normalizedRectangle(a,b) {return {x:Math.min(a.x,b.x),y:Math.min
 /** Preserve columns and separate fragments interrupted by a large horizontal gap. */
 export function groupTextRuns(runs,page) {
   const lines=[];
-  // Font ascents can differ on a single baseline. Read its fragments left to
-  // right so punctuation is joined after the styled run next to it.
+  // Font ascents can differ on the same baseline.
   for(const run of [...runs].sort((a,b)=>a.baseline-b.baseline||a.x-b.x)) {
     if(!run.text.trim()||run.width<=0||run.height<=0)continue;
     const line=lines.find(l=>Math.abs(l.baseline-run.baseline)<=Math.max(1,Math.min(l.height,run.height)*0.25) && run.x<=l.x+l.width+Math.max(12,run.height*1.5) && run.x+run.width>=l.x-2);
-    if(line){const bounds=union([line,run]);Object.assign(line,bounds);line.runs.push(run);line.text=line.runs.sort((a,b)=>a.x-b.x).map(r=>r.text).join(' ')}
+    if(line){const bounds=union([line,run]);Object.assign(line,bounds);line.runs.push(run)}
     else lines.push({...run,page,runs:[run]});
   }
-  return lines.map((l,index)=>({...l,id:`p${page}-line${index}`}));
+  return lines.map((line,index)=>{
+    const leftToRight=line.runs.sort((a,b)=>a.x-b.x);
+    const rightToLeft=leftToRight[0].direction==='rtl'?[...leftToRight].reverse():null;
+    const runs=isRTLLine({runs:rightToLeft})?rightToLeft:leftToRight;
+    return {...line,runs,text:runs.map(run=>run.text).join(' '),id:`p${page}-line${index}`};
+  });
 }
 
 /** Read source object identities from PDF marked-content, including nested tags. */
@@ -42,7 +46,7 @@ export function extractTextGeometry(items,styles,page,pageHeight) {
     const [a,b,c,d,e,f]=item.transform;
     if(Math.abs(b)>0.01||Math.abs(c)>0.01)continue; // Rotated text needs its own adapter.
     const height=Math.hypot(c,d),ascent=styles[item.fontName]?.ascent??0.8;
-    const run={text:item.str,x:e,y:pageHeight-f-height*ascent,width:Math.abs(item.width),height,baseline:pageHeight-f,font:item.fontName,size:height,page};
+    const run={text:item.str,x:e,y:pageHeight-f-height*ascent,width:Math.abs(item.width),height,baseline:pageHeight-f,font:item.fontName,size:height,page,direction:item.dir};
     runs.push(run);
     for(const id of stack.filter(Boolean)){if(!objects.has(id))objects.set(id,[]);objects.get(id).push(run)}
   }

@@ -4,8 +4,8 @@ import {measuredCaretStops} from './inline-text.js';
 
 /** DOM gestures are isolated from source edits and compilation. */
 export class CanvasController {
-  constructor({getSession,resolve,move,reorder,edit,inlineEdit,revealSource,selected,notify,eventWindow=globalThis.window,diagnostics=null}) {
-    Object.assign(this,{getSession,resolve,move,reorder,edit,inlineEdit,revealSource,onSelected:selected,notify,eventWindow,diagnostics});
+  constructor({getSession,resolve,move,reorder,edit,inlineEdit,restoreInlineRangePage,releaseInlineRangePage,revealSource,selected,notify,eventWindow=globalThis.window,diagnostics=null}) {
+    Object.assign(this,{getSession,resolve,move,reorder,edit,inlineEdit,restoreInlineRangePage,releaseInlineRangePage,revealSource,onSelected:selected,notify,eventWindow,diagnostics});
     this.view=null;this.selection=null;this.pending=0;this.hits=[];
     this.cancelGesture=null;this.pageHandlers=new Map();
     this.onEscape=e=>{if(e.key==='Escape'){this.cancelGesture?.();this.clear()}};
@@ -18,17 +18,30 @@ export class CanvasController {
   clear(){this.cancelGesture?.();this.pending++;this.selection=null;this.hits=[];this.drawFrame();this.onSelected(null)}
   bind(view) {
     this.cancelGesture?.();this.unbindPages();this.view=view;this.pending++;this.hits=[];
+    if(view.loadDirectionalPage)view.pageVisible=page=>{
+      void view.loadDirectionalPage(page.number).then(lines=>{
+        if(this.view!==view)return;
+        for(const line of lines){
+          const item=view.inlineIndex.byLine.get(line);
+          if(item)page.inlineLineHits?.get(line)?.setAttribute('data-inline-source',item.entry.file);
+        }
+      });
+    };
     if(view.lazy){
       const measure=document.createElement('canvas').getContext?.('2d');
       view.pagePainted=page=>{
         if(this.view!==view)return;
         for(const line of page.lines){
           const mapped=view.inlineIndex?.byLine.get(line);
-          if(mapped)mapped.row.stops=measuredCaretStops(mapped.row.line,measure);
+          if(mapped&&!mapped.row.clusters)mapped.row.stops=measuredCaretStops(mapped.row.line,measure);
         }
         this.bindPage(view,page);
+        this.restoreInlineRangePage?.(view,page);
       };
-      view.pageEvicted=page=>this.unbindPage(page.shell);
+      view.pageEvicted=page=>{
+        this.unbindPage(page.shell);
+        this.releaseInlineRangePage?.(view,page);
+      };
       for(const page of view.pages)if(page.paintedVersion>=0)view.pagePainted(page);
     }else for(const page of view.pages)this.bindPage(view,page);
     if(this.selection?.kind==='object'){
@@ -45,10 +58,8 @@ export class CanvasController {
         const hit=document.createElement('button');hit.type='button';hit.className='line-hit';hit.tabIndex=-1;
         hit.setAttribute('aria-label','Select text: '+line.text);
         const editable=view.inlineIndex?.byLine.get(line);
-        if(editable){
-          hit.setAttribute('data-inline-source',editable.entry.file);
-          page.inlineLineHits.set(line,hit);
-        }
+        if(editable)hit.setAttribute('data-inline-source',editable.entry.file);
+        page.inlineLineHits.set(line,hit);
         this.position(hit,line,view.scale);shell.append(hit);
         let plainClicks=0;
         const unmodified=e=>!e.ctrlKey&&!e.metaKey&&!e.shiftKey&&!e.altKey;
@@ -99,6 +110,7 @@ export class CanvasController {
     this.pageHandlers.delete(shell);
   }
   unbindPages(){
+    if(this.view?.pageVisible)this.view.pageVisible=null;
     if(this.view?.lazy){this.view.pagePainted=null;this.view.pageEvicted=null}
     for(const shell of this.pageHandlers.keys())this.unbindPage(shell);
   }
@@ -108,13 +120,44 @@ export class CanvasController {
     const x=(clientX-shell.getBoundingClientRect().left)/view.scale;
     const select=this.inlineEdit(line,page,x,{extend:event.shiftKey,drag:true});
     if(typeof select!=='function'){recordClick();return}
-    let moved=false;
+    const scroller=shell.closest?.('#preview-scroll');
+    const animation=this.eventWindow;
+    let moved=false,lastPoint=null,frame=null;
+    const selectPoint=(x,y)=>{
+      if(this.view!==view){cancel();return}
+      // Pointer capture keeps events on the first page. Hit-test the actual
+      // position to choose another mounted page under the drag.
+      const underPointer=document.elementFromPoint?.(x,y)?.closest?.('.pdf-page');
+      const destination=this.pageHandlers.get(underPointer)?.page??page;
+      const rect=destination.shell.getBoundingClientRect();
+      if(!select((x-rect.left)/view.scale,(y-rect.top)/view.scale,destination))cancel();
+    };
+    const scrollFrame=()=>{
+      frame=null;
+      if(this.cancelGesture!==cancel||!lastPoint)return;
+      const {x,y}=lastPoint,viewport=scroller.getBoundingClientRect();
+      const edge=Math.min(36,(viewport.bottom-viewport.top)/3);
+      if(edge<=0||x<viewport.left||x>=viewport.right||y<viewport.top-edge||y>=viewport.bottom+edge)return;
+      const distance=y<viewport.top+edge?y-viewport.top-edge:
+        y>viewport.bottom-edge?y-viewport.bottom+edge:0;
+      if(!distance)return;
+      const before=scroller.scrollTop;
+      scroller.scrollTop+=Math.sign(distance)*Math.min(18,Math.ceil(18*Math.abs(distance)/edge));
+      if(scroller.scrollTop===before)return;
+      selectPoint(x,Math.min(viewport.bottom-1,Math.max(viewport.top+1,y)));
+      scheduleScroll();
+    };
+    const scheduleScroll=()=>{
+      if(scroller&&frame===null&&this.cancelGesture===cancel&&animation?.requestAnimationFrame)
+        frame=animation.requestAnimationFrame(scrollFrame);
+    };
     const move=e=>{
       if(e.pointerId!==pointerId)return;
       if(!moved&&Math.hypot(e.clientX-clientX,e.clientY-clientY)<3)return;
       moved=true;
-      const rect=shell.getBoundingClientRect();
-      if(this.view!==view||!select((e.clientX-rect.left)/view.scale,(e.clientY-rect.top)/view.scale))cancel();
+      lastPoint={x:e.clientX,y:e.clientY};
+      selectPoint(lastPoint.x,lastPoint.y);
+      scheduleScroll();
     };
     const up=e=>{
       if(e.pointerId!==pointerId)return;
@@ -130,12 +173,17 @@ export class CanvasController {
       clean();
     };
     const clean=()=>{
+      lastPoint=null;
+      if(frame!==null)animation?.cancelAnimationFrame?.(frame);
+      frame=null;
+      view.inlineDragOrigin=null;
       for(const [name,handler] of listeners)shell.removeEventListener(name,handler);
       if(this.cancelGesture===cancel){this.cancelGesture=null;this.inlineSelectionShell=null}
       if(hit.hasPointerCapture?.(pointerId))hit.releasePointerCapture(pointerId);
     };
     const listeners=[['pointermove',move],['pointerup',up],['pointercancel',cancel],['lostpointercapture',cancel]];
     this.cancelGesture=cancel;this.inlineSelectionShell=shell;
+    view.inlineDragOrigin=page.number;
     for(const [name,handler] of listeners)shell.addEventListener(name,handler);
     // Capture on the hit so Chromium keeps the click target on the line.
     hit.setPointerCapture(pointerId);

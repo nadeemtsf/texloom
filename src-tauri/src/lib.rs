@@ -368,6 +368,15 @@ async fn inline_flows(main: String, sources: std::collections::BTreeMap<String,S
 }
 
 #[tauri::command]
+async fn inline_glyphs(
+    state: State<'_, Arc<Backend>>, build_id: String, page: usize,
+) -> Result<service::InlineGlyphPage, String> {
+    let request = service::InlineGlyphRequest { build_id, page };
+    let backend = state.inner().clone();
+    background(move || backend.inline_glyphs(request)).await
+}
+
+#[tauri::command]
 async fn plan_text_object(request: ObjectEditRequest) -> Result<ObjectPlan, String> {
     let request=workspace_protocol::ObjectCommandRequest{request};background(move||service::visual_plan(request.request)).await
 }
@@ -470,6 +479,7 @@ pub fn run() {
             pdf_from_source,
             plan_text_object,
             inline_flows,
+            inline_glyphs,
             describe_text_edit,
             preview_text_edit,
             resolve_text_selection

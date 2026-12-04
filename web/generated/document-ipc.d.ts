@@ -164,6 +164,12 @@ export type InlineProjectRequest = { main: string, sources: { [key in string]?: 
 
 export type InlineRangeView = { range: [number, number], expected: string, text: string, partial_start?: boolean, literal_text?: string, numbered_heading?: boolean, list_item?: boolean, ordinary_bullet?: boolean, };
 
+export type InlineGlyph = { text: string, x: number, y: number, width: number, height: number, };
+
+export type InlineGlyphPage = { build_id: string, page: number, glyphs: Array<InlineGlyph>, };
+
+export type InlineGlyphRequest = { buildId: string, page: number, };
+
 export type EmptyRequest = Record<string, never>;
 
 export type OpenProjectRequest = { path: string | null, };
@@ -282,6 +288,7 @@ export interface WorkspaceRequests {
   document_snapshot: ProjectRequest;
   document_prepare: PrepareVisualRequest;
   inline_flows: InlineProjectRequest;
+  inline_glyphs: InlineGlyphRequest;
   describe_adapters: SourceControlsRequest;
   plan_adapter: AdapterCommandRequest;
   plan_text_object: ObjectCommandRequest;
@@ -313,6 +320,7 @@ export interface WorkspaceReplies {
   document_snapshot: { revision: number, sources: { [key in string]?: string }, main: string, engine: string, can_undo: boolean, can_redo: boolean, selection: EditorSelection | null, recovery: RecoveryStatus, };
   document_prepare: { token: string, revision: number, };
   inline_flows: Array<{ file: string, primary: InlineRangeView, paragraphs: Array<InlineRangeView>, }>;
+  inline_glyphs: { build_id: string, page: number, glyphs: Array<InlineGlyph>, };
   describe_adapters: Array<{ id: number, kind: string, label: string, line: number, parameters: Array<AdapterParameter>, reason: string | null, }>;
   plan_adapter: { sources: { [key in string]?: string }, file: string, };
   plan_text_object: { sources: { [key in string]?: string }, object_id: string, file: string, operation: string, };

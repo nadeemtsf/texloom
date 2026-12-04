@@ -9,6 +9,12 @@ async function setup({tracing=false,presentation=false}={}){
  const {bindPDFScrolling}=await import('../web/core/pdf-scroll.js');
  const selectionProof=await import('../web/core/selection-proof.js');
  const inlineText=await import('../web/core/inline-text.js');
+ const inlineRange=await import('../web/core/inline-range.js');
+ const source=fs.readFileSync(require('node:path').join(__dirname,'../web/app.js'),'utf8');
+ const rangeNames=source.match(/^import \{([^}]+)\} from '\.\/core\/inline-range\.js';$/m)[1].split(',');
+ const rangeBindings=Object.fromEntries(rangeNames.map(name=>[name.trim(),inlineRange[name.trim()]]));
+ const {inlineSelectionMark}=await import('../web/core/inline-surface.js');
+ const bidiGeometry=await import('../web/core/bidi-geometry.js');
  const {DocumentClient,editorText,sameSources}=await import('../web/core/document-client.js');
  const {TypingRecoveryController}=await import('../web/core/typing-recovery.js');
  const {CloseController}=await import('../web/core/close-controller.js');
@@ -40,7 +46,7 @@ async function setup({tracing=false,presentation=false}={}){
   createCompileInvoke,startPDFWorker,PreliminaryPreview,PreliminaryPDFSurface,renderPreliminaryPDF,acceptUnverifiedPreview,
   capturePDFScrollAnchor:()=>null,Channel:class{constructor(callback){this.onmessage=callback}},
   InlineSurface:class { constructor(element){this.element=element}get value(){return this.element.value}initialize(entry){this.element.value=entry.text}position(){}adoptPage(){}drawSelection(){}clearSelection(){}refresh(){}dispose(){}offsetAt(row,x){return row.offsets[inlineText.caretOffset(row.stops,x)]}select(i){this.element.range=[i,i]}insert(s){const el=this.element,pos=el.range[0];el.value=el.value.slice(0,pos)+s+el.value.slice(el.range[1]);this.select(pos+s.length);el.oninput({})}},
-  ...transactions,...selectionProof,...inlineText,bindPDFScrolling,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,validateSelectionProbe:(...args)=>control.prove?control.prove(...args):selectionProof.validateSelectionProbe(...args),DocumentClient,editorText,sameSources,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,renderProjectRecents,HomeLauncher,canParkProject,ProjectSessions,PDFSearch,SetupHelp,installPerformanceDiagnostics,performanceOutcome,initialSnapshot:native.snapshot(),inside:()=>true,PDFPageView:class{},EventBus:class{},SimpleLinkService:class{},self:{},EditorWorker:class{},pdfWorkerURL:'test-worker',
+  ...transactions,...selectionProof,...inlineText,...rangeBindings,...bidiGeometry,inlineSelectionMark,bindPDFScrolling,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,validateSelectionProbe:(...args)=>control.prove?control.prove(...args):selectionProof.validateSelectionProbe(...args),DocumentClient,editorText,sameSources,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,renderProjectRecents,HomeLauncher,canParkProject,ProjectSessions,PDFSearch,SetupHelp,installPerformanceDiagnostics,performanceOutcome,initialSnapshot:native.snapshot(),inside:()=>true,PDFPageView:class{},EventBus:class{},SimpleLinkService:class{},self:{},EditorWorker:class{},pdfWorkerURL:'test-worker',
   CanvasController:class{clear(){}bind(){}selectObject(){}},
   monaco:{languages:{register(){},setMonarchTokensProvider(){},setLanguageConfiguration(){}},editor:{defineTheme(){},createModel:()=>model,create:()=>editor,EndOfLineSequence:{LF:0}},KeyMod:{CtrlCmd:1,Shift:2},KeyCode:{KeyS:1,Enter:2,KeyZ:3,KeyY:4}},
   pdfjs:{GlobalWorkerOptions:{}},structuredClone,AbortController,crypto:require('node:crypto').webcrypto,
@@ -52,7 +58,7 @@ async function setup({tracing=false,presentation=false}={}){
   setTimeout:(fn,ms)=>{const t=setTimeout(fn,ms);t.unref();return t},clearTimeout,console,
   preparePDFView:async(_pdfjs,result)=>control.prepare(result)
  });
- let script=fs.readFileSync(require('node:path').join(__dirname,'../web/app.js'),'utf8').replace(/^import .*;\r?$/gm,'');
+ let script=source.replace(/^import .*;\r?$/gm,'');
  script=script.replace(/\nvoid launchApp\(\);\s*$/,'\n');vm.runInContext(script,context);
  const run=s=>vm.runInContext(s,context);
  run("state.project={id:'test',main:'main.tex'};state.compileApproved=true;state.sources={'main.tex':'Original source','custom.sty':'Style source'};state.saved=structuredClone(state.sources);state.file='main.tex';state.revision=0;state.compiled=0;state.result={build_id:'last-good'};state.view={pageCount:1,pages:[],scale:1,prepareSelectionProof:async()=>{}};syncEditor=()=>{};publishPrepared=(prepared,result)=>{state.pdf=prepared.pdf;state.result=result;state.compiled=state.revision};");
@@ -973,12 +979,85 @@ test('a blocked zoom command leaves the PDF scale and label alone',async()=>{
    state.view={scale:1.25,pages:[],pageSizes:new Map([[1,{width:500}]]),
      zoomTo(){throw Error('A draft cannot be moved by a zoom command')},
      finishZoom:async()=>false};
-   inlineEditContext={};
+   const entry={text:'Original',rows:[{line:{}}]};
+   const context={entry,surface:{value:'Original plus an unverified edit'}};
+   state.view.inlineIndex={byLine:new Map([[entry.rows[0].line,{entry}]])};
+   inlineSessions.add(context);inlineEditContext=context;
  `);
  await t.elements.get('zoom-in').onclick();
  assert.equal(t.run('state.zoom'),1.25);
  assert.equal(t.elements.get('fit').textContent,'125%');
 });
+
+test('zoom repositions a clean PDF selection without resetting its source points or focus',async()=>{
+ const t=await setup();
+ t.run(`
+   const line={x:20,y:30,height:12},entry={file:'main.tex',expected_source:state.sources['main.tex'],text:'Original',rows:[{line}]};
+   const second={text:'source',rows:[{line:{x:20,y:50,height:12}}]};
+   const page={number:1},element={};
+   const anchor={entry,offset:3},head={entry:second,offset:2},range={text:'Selected source'};
+   const selection={anchor:3,head:3};
+   const surface={page,element,value:entry.text,selection,
+     adoptPage(target,next,scale){
+       if(target!==page||next!==entry)throw Error('Zoom changed the original source occurrence');
+       globalThis.adoptedScale=scale;
+     },clearSelection(){globalThis.clearedCaret=true}};
+   const context={entry,surface};
+   state.view={scale:1,pages:[page],pageSizes:new Map([[1,{width:500}]]),
+     zoomTo(scale){this.scale=scale},finishZoom:async()=>true,
+     inlineIndex:{byLine:new Map([[line,{entry}]])}};
+   state.pdf={};state.zoom=1;state.mode='inline';
+   inlineSessions.add(context);inlineEditContext=context;document.activeElement=element;
+   pdfTextRange={owner:context,view:state.view,revision:state.revision,anchor,head,range};
+   paintPdfTextRange=(owner,start,end,committed,options)=>{
+     if(owner!==context||start!==anchor||end!==head||committed!==range||options.reveal)
+       throw Error('Zoom moved the selected source points');
+     globalThis.reprojected=true;
+   };
+ `);
+ const event={button:0,preventDefault(){this.prevented=true}};
+ t.elements.get('zoom-in').listeners.get('mousedown')(event);
+ assert.equal(event.prevented,true);
+ await t.elements.get('zoom-in').onclick();
+ assert.equal(t.run('adoptedScale'),1.1);
+ assert.equal(t.run('clearedCaret && reprojected'),true);
+ assert.equal(t.run('inlineEditContext.surface.element===document.activeElement'),true);
+ assert.equal(t.run('inlineEditContext.surface.selection.head'),3);
+ assert.equal(t.native.history.length,0);
+});
+
+for(const interrupted of [false,true]){
+ test(interrupted?'a newer PDF click cancels restoring an earlier compile selection':'manual compile restores the retained PDF range after publishing',async()=>{
+  const t=await setup();
+  t.run(`
+    const selection={view:state.view,owner:'original PDF selection'};
+    const element={blur(){document.activeElement=null}};
+    document.activeElement=element;
+    const context={entry:{text:'word'},surface:{value:'word',element}};
+    inlineSessions.add(context);inlineEditContext=context;
+    closeInlineEdit=closed=>{inlineSessions.delete(closed);inlineEditContext=null};
+    capturePdfSelection=()=>selection;
+    restorePdfSelection=saved=>{globalThis.restoredSelection=saved};
+    document.addEventListener=(name,listener)=>{if(name==='pointerdown')globalThis.pointerAfterCompile=listener};
+    publishPrepared=(prepared,result,options)=>{
+      state.pdf=prepared.pdf;state.result=result;state.view=prepared;state.compiled=state.revision;
+      globalThis.preservedAnchor=options.preserveAnchor;
+    };
+  `);
+  let started,complete;
+  const ready=new Promise(resolve=>{started=resolve});
+  const compiling=new Promise(resolve=>{complete=resolve});
+  t.control.compile=()=>{started();return compiling};
+  const work=t.run('compile()');
+  await ready;
+  if(interrupted)t.run('pointerAfterCompile()');
+  complete({ok:true,log:'',seconds:0,engine:'pdflatex',build_id:'new-pdf',objects:[]});
+  await work;
+  assert.equal(t.run('globalThis.preservedAnchor'),!interrupted);
+  assert.equal(t.run('globalThis.restoredSelection?.owner'),interrupted?undefined:'original PDF selection');
+  assert.equal(t.native.history.length,0);
+ });
+}
 
 test('a stale source-to-PDF failure stays silent after the cursor moves',async()=>{
  const t=await setup();
@@ -1478,7 +1557,199 @@ test('ArrowDown keeps the next row inside the PDF viewport within one edit surfa
  const preferredRow={line:{y:30.5,height:12}};
  const surface={page,preferredRow,navigate:()=>true};
  const event={key:'ArrowDown',preventDefault(){this.prevented=true}};
- t.run('inlineKeydown')(event,{surface});
+ t.run('inlineKeydown')(event,{entry:{},surface});
  assert.equal(event.prevented,true);
  assert.equal(viewport.scrollTop,28);
+});
+
+test('PDF pointer drag extends into adjacent plain text and can return to its own row',async()=>{
+ const t=await setup(),seen=[];
+ const raw='First\n\nSecond\n\nThird';
+ const row=(text,y,page=1)=>({start:0,end:text.length,offsets:Array.from({length:text.length+1},(_,i)=>i),
+   stops:Array.from({length:text.length+1},(_,i)=>10+i*10),line:{text,page,x:10,y,height:10}});
+ const firstRow=row('First',10),secondRow=row('Second',35),thirdRow=row('Third',10,2);
+ const entry=(r,start)=>({file:'main.tex',start,end:start+r.end,text:r.line.text,expected_source:raw,rows:[r]});
+ const first=entry(firstRow,0),second=entry(secondRow,7),third=entry(thirdRow,15);
+ const page={number:1,lines:[firstRow.line,secondRow.line]},nextPage={number:2,lines:[thirdRow.line]};
+ t.run(`(first,second,third,seen)=>{
+   const surface={element:{},value:first.text,offsetAt:(row,x)=>Math.min(row.end,Math.round((x-10)/10)),
+     select(head,row,anchor){this.selection={head,anchor}},drawSelection(){}};
+   const context={entry:first,surface};
+   inlineSessions.add(context);inlineEditContext=context;document.activeElement=surface.element;
+   state.mode='inline';
+   state.view.inlineIndex={entries:[first,second,third],byLine:new Map(
+     [first,second,third].map(entry=>[entry.rows[0].line,{entry,row:entry.rows[0]}]))};
+   paintPdfTextRange=(owner,anchor,head,range,options)=>{
+     pdfTextRange={owner,head,range,layers:new Map()};
+     seen.push({text:range.text,reveal:options.reveal});
+   };
+ }`)(first,second,third,seen);
+ const drag=t.run('openInlineEdit')(firstRow.line,page,30,{drag:true});
+ assert.equal(drag(40,40),true);
+ assert.deepEqual(seen.map(({text,reveal})=>[text,reveal]),[['rst\n\nSec',false]]);
+ assert.equal(drag(40,39),true);
+ assert.equal(seen.length,1);
+ assert.equal(drag(30,15,nextPage),true);
+ assert.equal(seen.at(-1).text,'rst\n\nSecond\n\nTh');
+ assert.equal(drag(50,15),true);
+ assert.equal(t.run('pdfTextRange'),null);
+ assert.equal(t.run('inlineEditContext.surface.selection.anchor'),2);
+ assert.equal(t.run('inlineEditContext.surface.selection.head'),4);
+ assert.equal(t.native.history.length,0);
+});
+test('Collapsing a PDF passage range preserves the chosen side of a soft wrap',async()=>{
+ const t=await setup(),view=t.run('state.view');
+ const first={start:0,end:4,offsets:[0,1,2,3,4],stops:[12,24,36,48,60],line:{page:1,x:12,y:25,height:10}};
+ const next={start:4,end:8,offsets:[4,5,6,7,8],stops:[12,24,36,48,60],line:{page:1,x:12,y:38,height:10}};
+ const entry={page:1,rows:[first,next]};
+ const page={number:1};
+ view.pages=[page];
+ const {event,context}=t.run(`(entry,next)=>{
+   const context={entry,surface:{}},head={entry,offset:4,row:next};
+   pdfTextRange={owner:context,view:state.view,revision:state.revision,head,range:{end:head},layers:new Map()};
+   openInlineEdit=(line,page,x)=>{self.destination={line,page,x};return true};
+   revealInlineRow=()=>{};
+   return {context,event:{key:'ArrowDown',preventDefault(){this.prevented=true}}};
+ }`)(entry,next);
+ assert.equal(t.run('handlePdfRangeKey')(event,context),true);
+ assert.equal(event.prevented,true);
+ assert.equal(t.run('self.destination.line'),next.line);
+ assert.equal(t.run('self.destination.x'),12);
+});
+
+test('a source revision change immediately clears a cross-passage PDF selection',async()=>{
+ const t=await setup(),removed=[];
+ t.run('removed=>{pdfTextRange={layers:new Map([[{}, {element:{remove:()=>removed.push(true)}}]])}}')(removed);
+ t.run('source=>acceptDocument({...source,revision:source.revision+1})')(t.native.snapshot());
+ assert.equal(t.run('pdfTextRange'),null);
+ assert.deepEqual(removed,[true]);
+ assert.doesNotMatch(t.elements.get('selection-hint').textContent,/Text selected/);
+});
+
+test('Shift+Down retains the original PDF column across a short intermediate row',async()=>{
+ const t=await setup(),raw='abcdef\nab\nabcdef';
+ const makeRow=(text,start,y)=>({start,end:start+text.length,
+   offsets:Array.from({length:text.length+1},(_,i)=>start+i),
+   stops:Array.from({length:text.length+1},(_,i)=>10+i*10),
+   line:{text,x:10,y,height:12}});
+ const rows=[makeRow('abcdef',0,20),makeRow('ab',7,34),makeRow('abcdef',10,48)];
+ const entry={text:raw,end:raw.length,start:0,file:'main.tex',page:1,rows,expected_source:raw};
+ const surface={value:raw,selection:{anchor:5,head:5},verticalX:null,page:{number:1},
+   rowAt(offset){return rows.find(row=>row.start<=offset&&offset<=row.end)},
+   select(head,row,anchor,column){this.selection={anchor,head};this.verticalX=column},drawSelection(){}};
+ const context={entry,surface};
+ t.run('entry=>{state.view.inlineIndex={entries:[entry]};revealInlineRow=()=>{}}')(entry);
+ const keydown=t.run('inlineKeydown');
+ const press=()=>{const event={key:'ArrowDown',shiftKey:true,preventDefault(){this.prevented=true}};
+   keydown(event,context);assert.equal(event.prevented,true);};
+ press();
+ assert.deepEqual(surface.selection,{anchor:5,head:9});
+ assert.equal(surface.verticalX,60);
+ press();
+ assert.deepEqual(surface.selection,{anchor:5,head:15});
+});
+
+test('horizontal arrows leave an RTL passage through the correct logical neighbor',async()=>{
+ const t=await setup();
+ const {context,second,firstRow,thirdRow}=t.run(`
+   const makeEntry=(text,direction)=>({text,rows:[{start:0,end:text.length,line:{runs:[{text,direction}]}}]});
+   const first=makeEntry('Previous','ltr'),second=makeEntry('שלום','rtl'),third=makeEntry('Following','ltr');
+   const surface={value:second.text,selection:{anchor:0,head:0},rowAt:()=>second.rows[0]};
+   const context={entry:second,surface};
+   state.view.inlineIndex={entries:[first,second,third]};
+   focusMappedPdfPoint=point=>{globalThis.destination=point;return true};
+   ({context,second,firstRow:first.rows[0],thirdRow:third.rows[0]});
+ `);
+ const key=key=>({key,preventDefault(){this.prevented=true}});
+ const handle=t.run('inlineKeydown');
+ const leftFirst=key('ArrowLeft');
+ handle(leftFirst,context);
+ assert.equal(leftFirst.prevented,undefined);
+ assert.equal(t.run('globalThis.destination'),undefined);
+ const rightFirst=key('ArrowRight');
+ handle(rightFirst,context);
+ assert.equal(rightFirst.prevented,true);
+ assert.equal(t.run('destination.row'),firstRow);
+ assert.equal(t.run('destination.offset'),firstRow.end);
+ context.surface.selection={anchor:second.text.length,head:second.text.length};
+ const leftLast=key('ArrowLeft');
+ handle(leftLast,context);
+ assert.equal(leftLast.prevented,true);
+ assert.equal(t.run('destination.row'),thirdRow);
+ assert.equal(t.run('destination.offset'),thirdRow.start);
+ assert.equal(t.native.history.length,0);
+});
+
+test('repainting a virtual PDF page redraws the same source range with updated glyph stops',async()=>{
+ const t=await setup();
+ t.run(`
+   const row={start:0,end:5,offsets:[0,1,2,3,4,5],stops:[10,20,30,40,50,60],line:{y:20,height:10}};
+   const entry={page:2,rows:[row]};
+   const element={replaceChildren(...marks){this.marks=marks}};
+   const page={number:2,shell:{append(element){element.parentNode=this}}};
+   const view=state.view;
+   pdfTextRange={view,scale:view.scale,revision:state.revision,layers:new Map([[row,{element,from:2,to:4}]]),
+     partsByPage:new Map([[2,[{rows:entry.rows,from:2,to:4}]]])};
+   restoreInlineRangePage(view,page);
+   globalThis.beforeRepaint={...element.marks[0].style};
+   row.stops=[10,18,28,40,65,70];
+   element.parentNode=null;
+   restoreInlineRangePage(view,page);
+   globalThis.afterRepaint={...element.marks[0].style};
+   globalThis.reattached=element.parentNode===page.shell;
+   pdfTextRange=null;
+   const surface={page,element:{},drawSelection(){globalThis.redrawnCaret=true}};
+   inlineEditContext={surface};
+   document.activeElement=surface.element;
+   restoreInlineRangePage(view,page);
+ `);
+ assert.equal(t.run('beforeRepaint.left'), '30px');
+ assert.equal(t.run('beforeRepaint.width'), '20px');
+ assert.equal(t.run('afterRepaint.left'), '28px');
+ assert.equal(t.run('afterRepaint.width'), '37px');
+ assert.equal(t.run('reattached && redrawnCaret'),true);
+});
+
+test('keyboard selection crosses a natural page break and paints only mounted pages',async()=>{
+ const t=await setup();
+ t.run(`
+   document.createElement=()=>({style:{},parentNode:null,setAttribute(){},
+     replaceChildren(...marks){this.marks=marks},remove(){this.parentNode=null}});
+   const shell=()=>({append(element){element.parentNode=this}});
+   const page1={number:1,shell:shell(),paintedVersion:0},page2={number:2,shell:shell(),paintedVersion:-1};
+   const first={start:0,end:5,offsets:[0,1,2,3,4,5],stops:[10,20,30,40,50,60],
+     line:{text:'First',x:10,y:75,height:10,page:1}};
+   const next={start:6,end:12,offsets:[6,7,8,9,10,11,12],stops:[10,20,30,40,50,60,70],
+     line:{text:'Second',x:10,y:20,height:10,page:2}};
+   const entry={multiPage:true,page:1,text:'First Second',file:'main.tex',start:0,end:12,rows:[first,next],
+     expected_source:'First Second',rowsByPage:new Map([[1,[first]],[2,[next]]])};
+   const surface={selection:{anchor:2,head:2},page:page1,rowAt:offset=>offset<6?first:next,clearSelection(){}};
+   const context={entry,surface};
+   state.view.pages=[page1,page2];state.view.lazy=true;
+   state.view.inlineIndex={entries:[entry]};
+   revealInlineRow=(page,line)=>{globalThis.revealed=page.number===line.page?page.number:null};
+   const event={key:'ArrowDown',shiftKey:true,preventDefault(){this.prevented=true}};
+   globalThis.selected=handlePdfRangeKey(event,context)&&event.prevented;
+   globalThis.firstPaint=pdfTextRange.layers.size;
+   globalThis.copied=null;
+   copyInlineText({preventDefault(){},clipboardData:{setData(type,text){globalThis.copied=text}}},context);
+   restoreInlineRangePage(state.view,page2);
+   globalThis.repainted=pdfTextRange.layers.get(next).element.parentNode===page2.shell;
+   releaseInlineRangePage(state.view,page2);
+   globalThis.released=pdfTextRange.layers.size;
+   const backspace={key:'Backspace',preventDefault(){this.prevented=true}};
+   inlineKeydown(backspace,context);
+   globalThis.preventedEdit=backspace.prevented;
+   focusMappedPdfPoint=point=>{globalThis.collapsedPage=point.row.line.page;return true};
+   handlePdfRangeKey({key:'ArrowDown',preventDefault(){}},context);
+ `);
+ assert.equal(t.run('selected'),true);
+ assert.equal(t.run('revealed'),2);
+ assert.equal(t.run('firstPaint'),1);
+ assert.equal(t.run('copied'),'rst Se');
+ assert.equal(t.run('repainted'),true);
+ assert.equal(t.run('released'),1);
+ assert.equal(t.run('preventedEdit'),true);
+ assert.equal(t.run('collapsedPage'),2);
+ assert.equal(t.native.history.length,0);
 });

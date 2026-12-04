@@ -1365,6 +1365,45 @@ fn inline_format_real_engine_workflow() {
 
 
 #[test]
+#[ignore = "requires installed XeLaTeX and the pinned Windows verifier"]
+fn mixed_direction_glyph_page_real_engine_workflow_is_bound_to_unchanged_compiled_bytes() {
+    const SOURCE: &str = concat!(
+        "\\documentclass{article}\n\\usepackage{fontspec,polyglossia}\n",
+        "\\setdefaultlanguage{english}\n\\setotherlanguage{hebrew}\n",
+        "\\setmainfont{Arial}\n\\newfontfamily\\hebrewfont[Script=Hebrew]{Arial}\n",
+        "\\pagestyle{empty}\n\\begin{document}\n",
+        "Left \\texthebrew{שלום 123 (456) עולם} right.\n\\end{document}\n",
+    );
+    let mut fixture = Fixture::new(SOURCE);
+    prepare_test_verifier(&mut fixture);
+    let backend = &fixture.backend;
+    let path = fixture.root.join("project/main.tex");
+    let project = backend.open_project_with_profile(
+        Some(path.to_string_lossy().into_owned()),
+        Some(ProjectProfile { schema: 1, main: "main.tex".into(), engine: "xelatex".into() }),
+    ).unwrap();
+    let before = backend.document_snapshot(&project.id).unwrap();
+    let compiled = backend.compile_document(&project.id, before.revision, None, None, 1).unwrap();
+    assert!(compiled.ok && compiled.verification_eligible, "{}", compiled.log);
+    let request = |page| InlineGlyphRequest { build_id: compiled.build_id.clone(), page };
+    let reply = backend.inline_glyphs(request(1)).unwrap();
+    assert_eq!(reply.build_id, compiled.build_id);
+    assert_eq!(reply.page, 1);
+    let mut glyphs = reply.glyphs;
+    glyphs.sort_by(|a, b| a.x.total_cmp(&b.x));
+    assert_eq!(glyphs.into_iter().map(|glyph| glyph.text).collect::<String>(),
+        "Leftםלוע)456(123םולשright.");
+    assert!(backend.inline_glyphs(request(2)).is_err());
+    assert!(backend.inline_glyphs(request(0)).is_err());
+    assert_eq!(fs::read_to_string(&path).unwrap(), SOURCE);
+    assert_eq!(backend.document_snapshot(&project.id).unwrap().revision, before.revision);
+    assert!(!backend.document_snapshot(&project.id).unwrap().can_undo);
+    let build = backend.layout_build(&compiled.build_id).unwrap();
+    fs::write(build.directory.join(".out/preview.pdf"), b"changed bytes in isolated build").unwrap();
+    assert!(backend.inline_glyphs(request(1)).is_err());
+}
+
+#[test]
 #[ignore = "requires installed pdfLaTeX, XeLaTeX, LuaLaTeX and the pinned Windows verifier"]
 fn inline_underline_real_engine_workflow() {
     const MAIN: &str = "\\documentclass{article}\n\\pagestyle{empty}\n\\begin{document}\n\
@@ -1960,4 +1999,21 @@ fn inline_bullet_join_real_engine_workflow() {
         backend.save_document(id, undone.revision).unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
     }
+}
+
+#[test]
+fn right_to_left_origin_uses_only_the_unique_target_row() {
+    let glyph = |text: &str, x, y, target| verification::Glyph {
+        text: text.into(), page: 0, bounds: Rect { x, y, width: 5.0, height: 8.0 }, target,
+    };
+    let mut glyphs = vec![
+        glyph("ש", 80.0, 20.0, true), glyph("ל", 74.0, 20.0, true),
+        glyph("מ", 55.0, 40.0, true), glyph("ת", 42.0, 20.0, false),
+    ];
+    let rtl = InlineOriginEvidence::from_window(&glyphs, 3).unwrap();
+    assert_eq!(rtl.page, 4);
+    assert_eq!(rtl.first.x, 74.0);
+    glyphs.push(glyph("7", 68.0, 20.0, true));
+    let mixed = InlineOriginEvidence::from_window(&glyphs, 3).unwrap();
+    assert_eq!(mixed.first.x, 80.0);
 }

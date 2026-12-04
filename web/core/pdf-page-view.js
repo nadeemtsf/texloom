@@ -110,7 +110,7 @@ export async function preparePagedPDF(pdfjs,pdf,result,{width,zoom=0,mode='selec
   function evict(keep=null){
     if(!readingOnly)return;
     const selection=document.getSelection?.();
-    const candidates=[...cache].filter(([n])=>n!==keep&&!running.has(n)&&!visible.has(n)&&!pages[n-1].shell.contains(selection?.anchorNode)&&!pages[n-1].shell.contains(selection?.focusNode)).sort((a,b)=>a[1]-b[1]);
+    const candidates=[...cache].filter(([n])=>n!==keep&&!running.has(n)&&!visible.has(n)&&n!==view.inlineDragOrigin&&!pages[n-1].shell.contains(selection?.anchorNode)&&!pages[n-1].shell.contains(selection?.focusNode)).sort((a,b)=>a[1]-b[1]);
     while(cache.size>6&&candidates.length){const [n]=candidates.shift(),item=pages[n-1];item.pageView.reset();item.paintedVersion=-1;item.shell.classList.add('pending-page');cache.delete(n);view.pageEvicted?.(item)}
   }
   function pump(){
@@ -147,7 +147,7 @@ export async function preparePagedPDF(pdfjs,pdf,result,{width,zoom=0,mode='selec
     notify=elements.onError||(()=>{});
     const next=new IntersectionObserver(entries=>{
       if(observer!==next)return;
-      for(const entry of entries){const n=Number(entry.target.dataset.page);if(entry.isIntersecting){visible.add(n);if(!zooming)ensurePage(n).catch(report)}else visible.delete(n)}
+      for(const entry of entries){const n=Number(entry.target.dataset.page);if(entry.isIntersecting){visible.add(n);view.pageVisible?.(pages[n-1]);if(!zooming)ensurePage(n).catch(report)}else visible.delete(n)}
       evict();
     },{root:scroller,rootMargin:'100% 0px'});
     observer=next;

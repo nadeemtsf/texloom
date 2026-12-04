@@ -1,3 +1,5 @@
+import {isRTLLine} from './inline-text.js';
+
 function replacement(before,after) {
   let start=0, oldEnd=before.length, end=after.length;
   while(start<oldEnd&&start<end&&before[start]===after[start])start++;
@@ -13,7 +15,7 @@ export function paintInlineDraft(canvas,page,entry,value,scale,preferredRow) {
   const contains=row=>row.start<=edit.start&&edit.oldEnd<=row.end;
   const row=entry.rows.find(row=>row.line===preferredRow?.line&&contains(row))||entry.rows.find(contains);
   if(!row)return null;
-  const line=row.line, context=canvas.getContext('2d');
+  const line=row.line,rtl=isRTLLine(line),context=canvas.getContext('2d');
   if(!context)return null;
   const runs=[];
   let column=0;
@@ -31,14 +33,14 @@ export function paintInlineDraft(canvas,page,entry,value,scale,preferredRow) {
   // Use the embedded fonts and preserve the PDF's horizontal scale per run.
   // Never position other rows using this draft's browser line boxes.
   const delta=value.length-entry.text.length;
-  let advance=0, sourceDelta=0, right=line.x+line.width;
+  let advance=0, sourceDelta=0, leftEdge=line.x,right=line.x+line.width;
   for(const item of runs){
     const {run,font,text}=item;
     context.font=font;
     const measured=context.measureText(text).width;
     if(!measured||!Number.isFinite(measured))return null;
     item.ratio=run.width/measured;
-    item.x=run.x+advance;
+    item.anchor=rtl?run.x+run.width-advance:run.x+advance;
     item.offset=item.start+sourceDelta;
     item.draft=text;
     if(item===affected){
@@ -46,14 +48,17 @@ export function paintInlineDraft(canvas,page,entry,value,scale,preferredRow) {
       advance+=context.measureText(item.draft).width*item.ratio-run.width;
       sourceDelta=delta;
     }
-    right=Math.max(right,item.x+context.measureText(item.draft).width*item.ratio);
+    if(rtl&&!isRTLLine({runs:[{direction:'rtl',text:item.draft}]}))return null;
+    const width=context.measureText(item.draft).width*item.ratio;
+    if(rtl)leftEdge=Math.min(leftEdge,item.anchor-width);
+    else right=Math.max(right,item.anchor+width);
   }
-  const left=Math.max(0,line.x-0.5), top=Math.max(0,line.y-0.5);
+  const left=Math.max(0,leftEdge-0.5), top=Math.max(0,line.y-0.5);
   const bottom=line.y+line.height+0.5, edge=Number(page.shell.dataset.pdfWidth);
   const width=right+0.5-left, height=bottom-top;
   const overlaps=other=>other!==line&&other!==line.originalLine&&other.x<right+0.5&&other.x+other.width>left&&
     other.y<bottom&&other.y+other.height>top;
-  if(!Number.isFinite(edge)||right+0.5>edge||page.lines.some(overlaps))return null;
+  if(!Number.isFinite(edge)||leftEdge<0||right+0.5>edge||page.lines.some(overlaps))return null;
 
   const ratio=globalThis.devicePixelRatio||1;
   const pixelsPerPoint=ratio*scale;
@@ -65,17 +70,20 @@ export function paintInlineDraft(canvas,page,entry,value,scale,preferredRow) {
   context.fillRect(left,top,width,height);
   context.fillStyle='#111';
   context.textBaseline='alphabetic';
+  context.direction=rtl?'rtl':'ltr';
+  context.textAlign=rtl?'right':'left';
   const offsets=[],stops=[];
   for(const item of runs){
     context.font=item.font;
     context.save();
-    context.translate(item.x,item.run.baseline);
+    context.translate(item.anchor,item.run.baseline);
     context.scale(item.ratio,1);
     context.fillText(item.draft,0,0);
     context.restore();
     for(let index=0;index<=item.draft.length;index++){
       offsets.push(item.offset+index);
-      stops.push(item.x+context.measureText(item.draft.slice(0,index)).width*item.ratio);
+      const width=context.measureText(item.draft.slice(0,index)).width*item.ratio;
+      stops.push(item.anchor+(rtl?-width:width));
     }
   }
   return entry.rows.map(item=>{
