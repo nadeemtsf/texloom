@@ -1902,7 +1902,7 @@ test('PDF composition settles late input once and keeps the original range for U
  f.input.listeners.get('compositionstart')(f.event());
  f.input.value='First מרSecond';
  f.input.oninput({isComposing:true});
- assert.equal(context.pendingComposition,undefined);
+ assert.equal(context.pendingReplacement,undefined);
  assert.equal(await f.t.run('flushInlineEdit')(context),false);
  f.input.listeners.get('compositionend')(f.event({data:'מְר'}));
  f.input.value='First מְרSecond';
@@ -1934,7 +1934,7 @@ test('PDF composition cancellation restores any selected text removed provisiona
  f.t.run('self.timers.find(timer=>timer.delay===0&&!timer.canceled).fn()');
  assert.equal(f.input.value,f.original);
  assert.deepEqual(f.input.range,[15,9]);
- assert.equal(context.pendingComposition,undefined);
+ assert.equal(context.pendingReplacement,undefined);
  assert.equal(f.t.run('hasInlineDrafts()'),false);
  assert.equal(f.builds(),0);
 });
@@ -1985,7 +1985,7 @@ test('PDF composition at a collapsed caret keeps the exact zero-width source ran
  f.input.oninput({isComposing:true});
  f.input.listeners.get('compositionend')(f.event({data:'é'}));
  f.t.run('self.timers.find(timer=>timer.delay===0&&!timer.canceled).fn()');
- const change=context.pendingComposition.change;
+ const change=context.pendingReplacement.change;
  assert.equal(change.selection.start,9);
  assert.equal(change.selection.end,9);
  assert.equal(change.selection.content,'');
@@ -2026,9 +2026,9 @@ test('a previous PDF edit cannot move a new composition caret during its verifie
  f.input.value=final;
  f.input.oninput({isComposing:false});
  f.t.run('self.timers.find(timer=>timer.delay===0&&!timer.canceled).fn()');
- assert.equal(context.pendingComposition.entry,next);
- assert.equal(context.pendingComposition.change.selection.start,next.start+9);
- assert.equal(context.pendingComposition.change.selection.end,next.start+9);
+ assert.equal(context.pendingReplacement.entry,next);
+ assert.equal(context.pendingReplacement.change.selection.start,next.start+9);
+ assert.equal(context.pendingReplacement.change.selection.end,next.start+9);
  assert.equal(f.input.value,final);
 });
 
@@ -2045,7 +2045,7 @@ test('noncancelable PDF composition cannot overwrite a virtual selection draft',
  f.input.oninput({isComposing:false});
  f.t.run('self.timers.find(timer=>timer.delay===0&&!timer.canceled).fn()');
  assert.equal(f.input.value,f.original);
- assert.equal(context.pendingComposition,undefined);
+ assert.equal(context.pendingReplacement,undefined);
  assert.equal(f.builds(),0);
 });
 
@@ -2218,4 +2218,83 @@ test('Enter adds numbered items only after the tail of a standard numbered list'
  assert.equal(context.pendingContinuation.kind,'list-item');
  assert.equal(f.input.value,f.original+'\n');
  assert.equal(f.builds(),0);
+});
+
+test('plain multiline clipboard input sends the exact backward source range and retains pending text on failure',async()=>{
+ const f=await clipboardPDFDraft(),calls=[];
+ const context=f.t.run('inlineEditContext');
+ const raw='Before tail\r\n\r\nhead after.';
+ Object.assign(context.entry,{text:'Before tail\nhead after.',content:raw,expected_source:raw,start:0,page:1,
+   rows:[context.entry.rows[0],{start:12,line:{page:1,x:20,baseline:46,height:10}}]});
+ f.input.value=context.entry.text;
+ f.t.run('(raw,calls)=>{$("auto").checked=false;state.sources["main.tex"]=raw;textOperation=async(selection,options)=>{calls.push({selection,options});return false}}')(raw,calls);
+ f.surface.insert=text=>{
+   const {anchor,head}=f.surface.selection;
+   const start=Math.min(anchor,head),end=Math.max(anchor,head);
+   f.select(start+text.length,start+text.length);
+   f.edit(f.input.value.slice(0,start)+text+f.input.value.slice(end));
+   return true;
+ };
+ f.select(17,7);
+ const requested=[];
+ f.input.onpaste(f.event({clipboardData:{getData(type){requested.push(type);return 'New 15%\r\nA & '}}}));
+ assert.deepEqual(requested,['text/plain']);
+ assert.equal(f.input.value,'Before New 15%\nA & after.');
+ assert.ok(context.pendingReplacement);
+ assert.equal(await f.t.run('flushInlineEdit')(context),false);
+ const [{selection,options}]=calls;
+ assert.equal(selection.content,'tail\r\n\r\nhead ');
+ assert.equal(options.content,'Before New 15%\nA & after.');
+ assert.equal(options.inlinePolicy.kind,'inline-paragraph-split');
+ assert.equal(options.inlinePolicy.exactReplacement,true);
+ assert.equal(f.input.value,'Before New 15%\nA & after.');
+});
+
+test('typing over a selection uses its original range through a burst of newer input',async()=>{
+ const f=await clipboardPDFDraft(),calls=[];
+ const context=f.t.run('inlineEditContext');
+ f.t.run('(calls)=>{$("auto").checked=false;textOperation=async(selection,options)=>{calls.push({selection,options});return false}}')(calls);
+ f.select(15,9);
+ f.input.onbeforeinput(f.event({inputType:'insertText',data:'A'}));
+ f.input.value='Original A';
+ f.select(10,10);
+ f.input.oninput(f.event({inputType:'insertText',data:'A'}));
+ for(const letter of ['&','B']){
+   f.input.onbeforeinput(f.event({inputType:'insertText',data:letter}));
+   f.input.value+=letter;
+   f.select(f.input.value.length,f.input.value.length);
+   f.input.oninput(f.event({inputType:'insertText',data:letter}));
+ }
+ assert.equal(f.input.value,'Original A&B');
+ assert.equal(await f.t.run('flushInlineEdit')(context),false);
+ assert.equal(calls[0].selection.content,'source');
+ assert.equal(calls[0].options.content,'Original A&B');
+ assert.equal(calls[0].options.inlinePolicy.exactReplacement,true);
+ assert.deepEqual({...calls[0].options.historySelection},{file:'main.tex',anchor:15,head:9});
+});
+
+test('Cut copies across mapped pages before queueing an exact source range',async()=>{
+ const t=await setup();
+ const raw='Left tail\r\n\r\nhead right.';
+ const owner=t.run(`raw=>{
+   const make=(text,start,page)=>({kind:'source',file:'main.tex',start,end:start+text.length,
+     text,content:text,expected_source:raw,page,rows:[{start:0,line:{page}}]});
+   const a=make('Left tail',0,1),b=make('head right.',a.end+2,2);
+   const owner={entry:b,surface:{element:$('inline-text'),value:b.text,selection:{anchor:0,head:0}}};
+   const anchor={entry:b,offset:5},head={entry:a,offset:5};
+   const index={entries:[a,b],sourceSlices:new Map()};
+   state.sources['main.tex']=raw;state.view.inlineIndex=index;
+   inlineSessions.add(owner);inlineEditContext=owner;document.activeElement=owner.surface.element;
+   pdfTextRange={owner,anchor,head,view:state.view,range:inlineRangeParts(index,anchor,head),layers:new Map()};
+   $('auto').checked=false;
+   navigator={clipboard:{writeText:async text=>{self.clipboard=text}}};
+   return owner;
+ }`)(raw);
+ await t.run('cutInlineText')({isTrusted:true,preventDefault(){}},owner);
+ assert.equal(t.run('self.clipboard'),'tail\n\nhead ');
+ assert.equal(owner.pendingAdjacentDelete.deletion.selection.content,'tail\r\n\r\nhead ');
+ assert.equal(owner.pendingAdjacentDelete.deletion.endPage,2);
+ assert.equal(owner.pendingAdjacentDelete.cut,true);
+ assert.equal(t.run('state.sources["main.tex"]'),raw);
+ assert.equal(await t.run('flushInlineEdit')(owner,null,{automatic:true}),false);
 });

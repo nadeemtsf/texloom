@@ -2492,3 +2492,60 @@ fn inline_continuation_real_engine_workflow_adds_prose_and_standard_list_items()
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
     }
 }
+
+#[test]
+#[ignore = "requires installed TeX engines and the pinned Windows verifier"]
+fn inline_paragraph_paste_real_engine_workflow() {
+    let prior = "\\documentclass{article}\r\n\\pagestyle{empty}\r\n\\begin{document}\r\nQuiet tail\r\n\r\nhead remains.\r\n\r\nUnchanged.\r\n\\end{document}\r\n";
+    let removed = "tail\r\n\r\nhead ";
+    let start = prior.find(removed).unwrap();
+    let projection = EditorProjection::new(prior);
+    let from = projection.editor_offset(start).unwrap();
+    let to = projection.editor_offset(start + removed.len()).unwrap();
+    for (engine, rendered, escaped) in [
+        ("pdflatex", "Quiet 15% & remains.", "15\\% \\&\\ "),
+        ("xelatex", "Quiet 15% & remains.", "15\\% \\&\\ "),
+        ("lualatex", "Quiet 15% & remains.", "15\\% \\&\\ "),
+        ("pdflatex", "Quiet 15%\nNew & remains.", "15\\%\r\n\r\nNew \\&\\ "),
+    ] {
+        let changed = prior.replace(removed, escaped);
+        let mut fixture = Fixture::new(prior);
+        prepare_test_verifier(&mut fixture);
+        let path = fixture.root.join("project/main.tex").to_string_lossy().into_owned();
+        let backend = &fixture.backend;
+        let project = backend.open_project_with_profile(Some(path.clone()), Some(ProjectProfile {
+            schema: 1, main: "main.tex".into(), engine: engine.into(),
+        })).unwrap();
+        let id = &project.id;
+        let baseline = backend.compile_document(id, 0, None, None, 1).unwrap();
+        let artifact = backend.layout_build(&baseline.build_id).unwrap();
+        let inspection = backend.inspect_layout(&artifact, None, &Cancellation::default()).unwrap();
+        let glyph = inspection.view.glyphs.iter().find(|glyph| glyph.text == "Q").unwrap();
+        let request: ObjectEditRequest = serde_json::from_value(json!({
+            "sources":project.sources,"main":"main.tex","file":"main.tex",
+            "action":"replace_plain_range","id":"exact-clipboard-paste","selection":[from,to],
+            "expected":removed,"content":rendered,"plain":true,
+            "inline_origin":{"page":glyph.page+1,"x":glyph.bounds.x,"y":glyph.bounds.y+glyph.bounds.height/2.0},
+        })).unwrap();
+        let plan = visual::plan_object_edit(request.clone()).unwrap();
+        assert_eq!(plan.sources, sources(&changed));
+        let prepared = backend.document_prepare_visual(
+            id, 0, plan.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
+        ).unwrap();
+        let result = backend.compile_document(id, 0, Some(&prepared.token), None, 2)
+            .unwrap_or_else(|error| panic!("{engine}, {rendered:?}: {error}"));
+        assert!(result.ok && result.verification_eligible, "{}", result.log);
+        backend.document_selection(id, 0, "main.tex".into(), to, from, Vec::new()).unwrap();
+        let edited = backend.document_commit(id, &prepared.token, &result.build_id).unwrap();
+        backend.save_document(id, edited.revision).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+        let undone = backend.document_history(id, edited.revision, false).unwrap();
+        assert_eq!(undone.sources, sources(prior));
+        let selection = undone.selection.unwrap();
+        assert_eq!((selection.anchor, selection.head), (to, from));
+        let redone = backend.document_history(id, undone.revision, true).unwrap();
+        backend.save_document(id, redone.revision).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+        assert_eq!(backend.open_project(Some(path.clone())).unwrap().sources, sources(&changed));
+    }
+}

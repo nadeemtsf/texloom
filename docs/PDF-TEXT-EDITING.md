@@ -59,6 +59,12 @@ A future incremental experiment should compare full and incremental PDFs and Syn
 
 With Auto compile off, use Compile or Save to apply the structural draft. An unsuccessful verification leaves the draft on the page and preserves the last verified PDF and source.
 
+## Clipboard
+
+Copy uses the text's reading order. Cut copies first, then checks that the source and selection are still current. A cut across adjacent ordinary paragraphs uses the same checked deletion as Backspace and Delete. If verification refuses a cut, the copied text is still on the clipboard.
+
+Paste reads plain text. In supported prose it replaces the exact selected LaTeX range, escapes characters such as percent signs and ampersands, and can insert an ordinary paragraph break. A selection spanning separately mapped passages can be copied or cut when the range qualifies. Paste into one editable passage or make the replacement in the source editor. Apply a pending clipboard edit with Compile or Save when Auto compile is off.
+
 ## Compositor as a direct comparison
 
 Compositor advertises direct editing of typeset LaTeX, a source editor, standard LaTeX files, local operation, and visual equation editing on macOS and Windows. Its author describes a source-backed editing model and a typeset view handling keyboard input in a 2018 article. The 2026 release notes document incremental typesetting work, including avoidance of a full pass in one scrolling workflow. Those notes establish that Compositor does incremental work without specifying the coverage of every edit in the current product. [Compositor](https://compositorapp.com/) · [Author’s engineering article](https://compositorapp.com/blog/2018-09-29/Testing/) · [Incremental typesetting release notes](https://compositorapp.com/blog/2026-10-12/Compositor-Windows-092/)

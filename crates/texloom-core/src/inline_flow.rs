@@ -1024,7 +1024,7 @@ pub struct PlainParagraphEdit {
     pub after: Range<usize>,
     pub visible: String,
     pub crosses_line_boundary: bool,
-    pub split_at: Option<usize>,
+    pub split_offsets: Option<(usize, usize)>,
 }
 
 /// Delete selected source bytes within plain text or across editable line breaks.
@@ -1106,22 +1106,31 @@ fn change_plain_paragraph(
         return None;
     }
     let line_ending = if source.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut split_offsets = None;
     let replacement = if let Some(joined) = joined {
         let inserted = joined.strip_prefix(prefix)?.strip_suffix(suffix)?;
-        if split {
+        if let Some((before, after)) = inserted.split_once('\n') {
             let previous_end = first.checked_sub(1).and_then(|i| paragraphs.get(i))
                 .map(|part| part.range.end);
             let next_start = paragraphs.get(last + 1).map(|part| part.range.start);
-            let joins_forced_line = previous_end.is_some_and(|end| source[end..left.range.start].starts_with(r"\\"))
-                || next_start.is_some_and(|start| source[right.range.end..start].starts_with(r"\\"));
-            if inserted != "\n" || first != last || flow.hard_lines || joins_forced_line
-                || prefix.is_empty() || suffix.is_empty()
+            let forced_gap = |gap: &str| gap.starts_with(r"\\");
+            let joins_forced_line = previous_end.is_some_and(|end| forced_gap(&source[end..left.range.start]))
+                || next_start.is_some_and(|start| forced_gap(&source[right.range.end..start]))
+                || parts.windows(2).any(|part| forced_gap(&source[part[0].range.end..part[1].range.start]));
+            if flow.hard_lines || joins_forced_line ||
+                split && (inserted != "\n" || first != last) ||
+                before.chars().chain(after.chars()).any(char::is_control)
             {
                 return None;
             }
-            line_ending.repeat(2)
+            let before = encode(before, false, line_ending);
+            let after = encode(after, false, line_ending);
+            let left_end = selection.start+before.len();
+            let right_start = left_end+line_ending.len()*2;
+            split_offsets = Some((left_end,right_start));
+            format!("{before}{line_ending}{line_ending}{after}")
         } else {
-            if inserted.is_empty() || inserted.chars().any(char::is_control) {
+            if split || inserted.is_empty() || inserted.chars().any(char::is_control) {
                 return None;
             }
             encode(inserted, false, line_ending)
@@ -1134,7 +1143,7 @@ fn change_plain_paragraph(
     Some(PlainParagraphEdit {
         source: updated, before, before_paragraphs: parts.iter().map(|flow| flow.range.clone()).collect(),
         after, visible, crosses_line_boundary: first != last,
-        split_at: split.then_some(selection.start + replacement.len()),
+        split_offsets,
     })
 }
 
@@ -2391,8 +2400,8 @@ fn a_plain_paragraph_split_is_exact_and_preserves_language_and_line_endings() {
     let draft = "שלום\nעולם";
     let split = split_plain_paragraph(source, &flow, &selection, draft).unwrap();
     assert_eq!(split.source, source.replace("שלום עולם", "שלום\r\n\r\nעולם"));
-    assert_eq!(split.split_at, Some(at + 4));
-    assert!(edit_inline_paragraph_selection(source, &flow, &selection, Some(draft)).is_none());
+    assert_eq!(split.split_offsets, Some((at,at+4)));
+    assert!(edit_inline_paragraph_selection(source, &flow, &selection, Some(draft)).is_some());
     assert!(split_plain_paragraph(source, &flow, &selection, "שלום\nchanged").is_none());
     let hard_line = "\\begin{document}\nFirst part.\\\\\nNext part.\n\\end{document}";
     let flow = &inline_flows(hard_line)[0];
@@ -2422,4 +2431,19 @@ fn only_the_last_plain_top_level_numbered_item_allows_a_continuation() {
     assert!(insert_inline_continuation(source, &flows[1], "[Custom]").is_err());
     let opaque = source.replace("Last.", "Last $x$.");
     assert!(!inline_flows(&opaque).iter().any(|flow| is_editable_numbered_tail(&opaque, flow)));
+}
+
+#[test]
+fn multiline_clipboard_replacement_inserts_only_escaped_text_and_one_paragraph_break() {
+    let source = "\\begin{document}\r\nQuiet tail\r\n\r\nhead remains.\r\n\r\nUnchanged.\r\n\\end{document}";
+    let removed = "tail\r\n\r\nhead ";
+    let start = source.find(removed).unwrap();
+    let selection = start..start + removed.len();
+    let flow = &inline_flows(source)[0];
+    let plan = edit_inline_paragraph_selection(source, flow, &selection, Some("Quiet 15%\nNew & remains.")).unwrap();
+    assert_eq!(plan.source, source.replace(removed, "15\\%\r\n\r\nNew \\&\\ "));
+    let (left, right) = plan.split_offsets.unwrap();
+    assert_eq!(&plan.source[left..right], "\r\n\r\n");
+    assert!(edit_inline_paragraph_selection(source, flow, &selection, Some("Quiet 15%\nMiddle\nLast remains.")).is_none());
+    assert!(edit_inline_paragraph_selection(source, flow, &selection, Some("Quiet 15%\n\tNew remains.")).is_none());
 }
