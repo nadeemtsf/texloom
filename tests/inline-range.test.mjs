@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {buildInlineIndex} from '../web/core/inline-text.js';
-import {inlineRangeParts,moveRangeHead,moveRangeRow,moveRangeWord,reprojectRangePoint} from '../web/core/inline-range.js';
+import {exactPdfParagraph,extendPlainParagraphDelete,inlineRangeParts,literalPdfHistoryRange,moveRangeHead,moveRangeRow,moveRangeWord,planAdjacentPdfDelete,planPlainParagraphDelete,reprojectRangePoint} from '../web/core/inline-range.js';
 
 function twoPassages(gap='\r\n\r\n'){
   const a='First e\u0301.',b='👩🏽‍🔬 second.';
@@ -133,4 +133,163 @@ test('a unique paragraph across consecutive pages retains one logical source ran
   assert.equal(buildInlineIndex(missing,groups,sources).entries.length,0);
   const heading=[{...groups[0],primary:{...primary,numbered_heading:false}}];
   assert.equal(buildInlineIndex(view,heading,sources).entries.length,0);
+});
+
+function prose(text,content,starts=[0]){
+ return {kind:'source',file:'included.tex',start:40,end:40+content.replaceAll('\r\n','\n').length,
+   text,content,rows:starts.map(start=>({start,line:{page:2}}))};
+}
+
+test('Backspace and Delete target the same explicit LaTeX break from opposite ends',()=>{
+ const text='First line\nSecond line.\nThird line.';
+ const gap='\\\\*[3pt]\r\n  ';
+ const entry=prose(text,'First line'+gap+'Second line.\\\\\r\n  Third line.',[0,11,24]);
+ const back=planPlainParagraphDelete(entry,{anchor:11,head:11},{key:'Backspace'});
+ const forward=planPlainParagraphDelete(entry,{anchor:10,head:10},{key:'Delete'});
+ assert.equal(back.selection.content,gap);
+ assert.deepEqual(back.selection,forward.selection);
+ assert.equal(back.text,'First lineSecond line.\nThird line.');
+ assert.equal(back.joined,'First lineSecond line.');
+ assert.equal(back.history.anchor,40+10+gap.replaceAll('\r\n','\n').length);
+ assert.equal(forward.history.anchor,50);
+});
+
+test('a backwards PDF selection deletes one CRLF source range across a paragraph break',()=>{
+ const text='First lead tail\nhead Second closing.';
+ const raw='First \r\n  lead tail\r\n\r\nhead Second\r\n  closing.';
+ const entry=prose(text,raw);
+ const from=text.indexOf('tail'),to=text.indexOf('Second');
+ const result=planPlainParagraphDelete(entry,{anchor:to,head:from},{key:'Delete'});
+ assert.equal(result.joined,'First lead Second closing.');
+ assert.equal(result.selection.content,'tail\r\n\r\nhead ');
+ assert.equal(result.selection.start,40+raw.split('tail')[0].replaceAll('\r\n','\n').length);
+ assert.equal(result.history.anchor,result.selection.end);
+ assert.equal(result.history.head,result.selection.start);
+});
+
+test('exact PDF deletion removes complete escaped or composed characters',()=>{
+ const text='Costs 15% today and 15% later.';
+ const raw='Costs 15\\% today and 15\\% later.';
+ const at=text.lastIndexOf('%');
+ const escaped=planPlainParagraphDelete(prose(text,raw),{anchor:at+1,head:at+1},{key:'Backspace'});
+ assert.equal(escaped.selection.content,'\\%');
+ assert.equal(escaped.selection.start,40+raw.lastIndexOf('\\%'));
+ assert.equal(escaped.text,'Costs 15% today and 15 later.');
+ const accent=prose('A café today.','A café today.');
+ const whole=planPlainParagraphDelete(accent,{anchor:5,head:5},{key:'Delete'});
+ assert.equal(whole.selection.content,'é');
+ assert.equal(planPlainParagraphDelete(accent,{anchor:6,head:6},{key:'Delete'}),null);
+ const ascii=planPlainParagraphDelete(prose('Book.','Book.'),{anchor:2,head:2},{key:'Delete'});
+ assert.equal(ascii.selection.start,42);
+ assert.equal(ascii.text,'Bok.');
+});
+
+test('word delete crosses a mapped separator and refuses a protected source boundary',()=>{
+ const pair=prose('First tail\nhead Second','First tail\r\n\r\nhead Second');
+ const before=planPlainParagraphDelete(pair,{anchor:11,head:11},{key:'Backspace',word:true});
+ const after=planPlainParagraphDelete(pair,{anchor:10,head:10},{key:'Delete',word:true});
+ assert.equal(before.selection.content,'tail\r\n\r\n');
+ assert.equal(after.selection.content,'\r\n\r\nhead');
+ assert.equal(planPlainParagraphDelete({...pair,content:'First tail\n\\section{head Second}'},
+  {anchor:10,head:10},{key:'Delete',word:true}),null);
+});
+
+test('rapid adjacent Backspace preserves one exact source deletion and the initial Undo caret',()=>{
+ const text='Keep 15% tail.',raw='Keep 15\\%  tail.';
+ const entry=prose(text,raw);
+ const head=text.indexOf('%')+1;
+ const first=planPlainParagraphDelete(entry,{anchor:head,head},{key:'Backspace'});
+ const caret={anchor:head-2,head:head-2};
+ const combined=extendPlainParagraphDelete(entry,first,'Keep 1 tail.',caret);
+ assert.equal(combined.selection.content,'5\\%');
+ assert.equal(combined.joined,'Keep 1 tail.');
+ assert.deepEqual(combined.history,first.history);
+ assert.equal(extendPlainParagraphDelete(entry,first,'Keep X tail.',caret),first);
+ assert.equal(extendPlainParagraphDelete(entry,first,'Keep 1 tail.',{anchor:3,head:3}),first);
+});
+
+test('rapid adjacent forward Delete can cover the separator and following grapheme',()=>{
+ const text='Keep tail\nénd.',raw='Keep tail\r\n\r\nénd.';
+ const entry=prose(text,raw,[0,10]),head=text.indexOf('\n');
+ const caret={anchor:head,head};
+ const first=planPlainParagraphDelete(entry,caret,{key:'Delete'});
+ const combined=extendPlainParagraphDelete(entry,first,'Keep tailnd.',caret);
+ assert.equal(combined.selection.content,'\r\n\r\né');
+ assert.equal(combined.joined,'Keep tailnd.');
+ assert.deepEqual(combined.history,first.history);
+ assert.equal(extendPlainParagraphDelete(entry,first,'Keep taiĺnd.',caret),first);
+});
+
+test('Delete joins mapped passages using an exact CRLF range and retains its original caret',()=>{
+  const raw='Left tail\r\n\r\nhead right.';
+  const row=text=>({start:0,line:{page:1,text}});
+  const make=(text,start)=>({kind:'source',file:'main.tex',page:1,start,end:start+text.length,
+    text,content:text,expected_source:raw,rows:[row(text)]});
+  const first=make('Left tail',0),second=make('head right.',first.end+2);
+  const index={entries:[first,second],sourceSlices:new Map()};
+  const a={entry:first,offset:5},b={entry:second,offset:5};
+  const selected=planAdjacentPdfDelete(index,{anchor:b,head:a},{key:'Delete'});
+  assert.equal(selected.deletion.selection.content,'tail\r\n\r\nhead ');
+  assert.equal(selected.deletion.joined,'Left right.');
+  assert.deepEqual(selected.deletion.history,{file:'main.tex',anchor:second.start+5,head:5});
+  const head={entry:second,offset:0};
+  const joined=planAdjacentPdfDelete(index,{anchor:head,head},{key:'Backspace'});
+  assert.equal(joined.deletion.selection.content,'\r\n\r\n');
+  assert.deepEqual(joined.deletion.history,{file:'main.tex',anchor:second.start,head:second.start});
+  second.page=2;
+  const reflow=planAdjacentPdfDelete(index,{anchor:a,head:b},{key:'Delete'});
+  assert.equal(reflow.deletion.endPage,2);
+  assert.equal(reflow.deletion.proofStart,0);
+  assert.equal(reflow.deletion.caretInParagraph,5);
+  second.page=3;
+  assert.equal(planAdjacentPdfDelete(index,{anchor:a,head:b},{key:'Delete'}),null);
+  second.page=1;second.readOnly=true;
+  assert.equal(planAdjacentPdfDelete(index,{anchor:a,head:b},{key:'Delete'}),null);
+});
+
+test('selecting the complete contents of a plain paragraph targets its original bytes',()=>{
+  const entry=prose('A paragraph.','A paragraph.');
+  const result=planPlainParagraphDelete(entry,{anchor:0,head:entry.text.length},{key:'Delete'});
+  assert.equal(result.text,'');
+  assert.equal(result.joined,'');
+  assert.equal(result.selection.content,'A paragraph.');
+  assert.deepEqual(result.history,{file:'included.tex',anchor:40,head:52});
+});
+
+test('standalone LaTeX paragraph commands are exact deletion separators',()=>{
+  const text='First.\nNext.',raw='First.\r\n  \\par{}\r\n  Next.';
+  const entry=prose(text,raw,[0,7]),selection={anchor:7,head:7};
+  const deletion=planPlainParagraphDelete(entry,selection,{key:'Backspace'});
+  assert.equal(deletion.selection.content,'\r\n  \\par{}\r\n  ');
+  assert.equal(deletion.joined,'First.Next.');
+  const commented={...entry,content:raw.replace('\\par{}','\\par{}% preserved comment')};
+  assert.equal(planPlainParagraphDelete(commented,selection,{key:'Backspace'}),null);
+});
+
+test('an exact source paragraph and backward history range resolve through fresh geometry',()=>{
+  const entry=prose('First.\nJoined text.','First.\r\n\r\nJoined text.',[0,7]);
+  entry.expected_source=' '.repeat(entry.start)+entry.content;
+  const index={entries:[entry]};
+  const target=exactPdfParagraph(index,entry.file,48,'Joined text.');
+  assert.deepEqual(target,{entry,offset:7});
+  assert.equal(exactPdfParagraph(index,entry.file,49,'Joined text.'),null);
+  const restored=literalPdfHistoryRange(index,{file:entry.file,anchor:54,head:48});
+  assert.equal(restored.anchor.offset,13);
+  assert.equal(restored.head.offset,7);
+  assert.equal(restored.range.text,'Joined');
+  assert.equal(literalPdfHistoryRange({entries:[entry,{...entry}]},{file:entry.file,anchor:54,head:48}),null);
+});
+
+test('a whole-paragraph Delete plans the surviving PDF caret using exact source boundaries',()=>{
+  const first='First.',middle='Quiet text.',last='Last.';
+  const raw=[first,middle,last].join('\r\n\r\n');
+  const entry=prose([first,middle,last].join('\n'),raw,[0,first.length+1,first.length+middle.length+2]);
+  const start=first.length+1,end=start+middle.length;
+  const backward=planPlainParagraphDelete(entry,{anchor:end,head:start},{key:'Delete'});
+  assert.equal(backward.text,'First.\n\nLast.');
+  assert.equal(backward.joined,'');
+  assert.equal(backward.caretAfter,entry.start+first.length);
+  assert.deepEqual(backward.history,{file:entry.file,anchor:entry.start+end+1,head:entry.start+start+1});
+  const leading=planPlainParagraphDelete(entry,{anchor:first.length,head:0},{key:'Delete'});
+  assert.equal(leading.caretAfter,entry.start+2);
 });

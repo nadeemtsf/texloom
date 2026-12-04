@@ -62,7 +62,9 @@ function controls(v, source) {
     require(text(source) && Array.isArray(v) && v.length <= 2000);
     const lines = source.split('\n').length, ids = new Set();
     for (const c of v) {
-        record(c, ['id', 'kind', 'label', 'line', 'parameters', 'reason']);
+        const removable = Object.hasOwn(c, 'removable_image');
+        record(c, ['id', 'kind', 'label', 'line', 'parameters', 'reason', ...(removable ? ['removable_image'] : [])]);
+        require(!removable || (c.kind === 'image' && c.reason === null && c.removable_image === true));
         require(integer(c.id) && !ids.has(c.id) && nonempty(c.kind) && nonempty(c.label) && integer(c.line, 1) && c.line <= lines &&
             nullable(c.reason) && Array.isArray(c.parameters) && c.parameters.length <= 65);
         ids.add(c.id);
@@ -210,7 +212,7 @@ export function acceptWorkspaceReply(name, args, value) {
         buffers(a.request.sources);
         buffers(value.sources);
         require(value.file === a.request.file && Object.hasOwn(value.sources, String(value.file)), 'Source plan changed its target');
-        const direct = name === 'plan_text_object' && (a.request.action === 'replace_source' || a.request.action === 'append_paragraph' || a.request.action === 'move_source' || a.request.action === 'reorder_paragraph' || a.request.action === 'edit_plain_flow' || a.request.action === 'split_bullet_item' || a.request.action === 'join_bullet_items' || a.request.action === 'insert_inline_soft_break');
+        const direct = name === 'plan_text_object' && (a.request.action === 'replace_source' || a.request.action === 'append_paragraph' || a.request.action === 'move_source' || a.request.action === 'reorder_paragraph' || a.request.action === 'edit_plain_flow' || a.request.action === 'split_bullet_item' || a.request.action === 'join_bullet_items' || a.request.action === 'insert_inline_soft_break' || a.request.action === 'delete_plain_range');
         const allowed = new Set([String(a.request.file)]);
         if (!direct) {
             allowed.add(String(a.request.main));

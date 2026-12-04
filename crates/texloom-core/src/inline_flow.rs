@@ -507,6 +507,14 @@ fn prose_with_tex_logo(mut line: &str) -> bool {
     logo && !line.contains(['{', '}'])
 }
 
+fn explicit_paragraph_gap(gap: &str) -> bool {
+    let token = gap.trim_matches([' ', '\t', '\r', '\n']);
+    if !matches!(token, r"\par" | r"\par{}") {
+        return false;
+    }
+    gap.split_once(token).is_some_and(|(before, after)| before.contains('\n') && after.contains('\n'))
+}
+
 fn append_scope(
     source: &str,
     range: Range<usize>,
@@ -559,6 +567,11 @@ fn append_scope(
                 continue;
             }
         }
+        if !hard_lines && matches!(&source[start..end], r"\par" | r"\par{}")
+            && run.as_ref().is_some_and(|flow| !flow.partial_start && !flow.text.ends_with('\n'))
+        {
+            continue;
+        }
         let mut pieces = Vec::new();
         if parse(source, start..end, defs, &mut pieces, true, polyglossia, 0).is_none() || pieces.is_empty() {
             flows.extend(run.take());
@@ -570,7 +583,8 @@ fn append_scope(
         let text: String = pieces.iter().map(|piece| piece.text.as_str()).collect();
         if let Some(mut previous) = run.take() {
             let gap = &source[previous.range.end..start];
-            if gap.trim().is_empty() {
+            let explicit = !hard_lines && explicit_paragraph_gap(gap);
+            if gap.trim().is_empty() || explicit {
                 let follows_break = previous.text.ends_with('\n')
                     && previous
                         .pieces
@@ -581,7 +595,7 @@ fn append_scope(
                         last.source.end = start;
                     }
                 } else {
-                    let separator = if gap.bytes().filter(|&b| b == b'\n').count() > 1 {
+                    let separator = if explicit || gap.bytes().filter(|&b| b == b'\n').count() > 1 {
                         "\n"
                     } else {
                         " "
@@ -864,8 +878,16 @@ fn flows_in(
 
 pub fn inline_paragraphs(source: &str, flow: &InlineFlow) -> Vec<InlineFlow> {
     if flow.hard_lines { return Vec::new(); }
-    let cuts:Vec<_>=flow.pieces.iter().enumerate().filter(|(_,piece)|
-        piece.text=="\n" && source[piece.source.clone()].trim().is_empty()).collect();
+    split_inline_flow(source, flow, |raw, _| raw.trim().is_empty() || explicit_paragraph_gap(raw))
+}
+
+fn split_inline_flow(
+    source: &str,
+    flow: &InlineFlow,
+    separator: impl Fn(&str, &Piece) -> bool,
+) -> Vec<InlineFlow> {
+    let cuts: Vec<_> = flow.pieces.iter().enumerate().filter(|(_, piece)|
+        piece.text == "\n" && separator(&source[piece.source.clone()], piece)).collect();
     if cuts.is_empty() {return Vec::new()}
     let (mut start,mut first)=(flow.range.start,0);
     cuts.into_iter().map(|(index,piece)|(index,piece.source.start,piece.source.end))
@@ -898,6 +920,147 @@ pub fn inline_paragraph_range(source: &str, flow: &InlineFlow, range: Range<usiz
     (text == joined && text.len() <= 4096 && parts.len() <= 24)
         .then_some(InlineFlow { partial_start: flow.partial_start && range.start == flow.range.start,
             range, text, heading: None, list_item: false, bullet_item: false, pieces, hard_lines: false })
+}
+
+fn plain_paragraph(source: &str, part: &InlineFlow) -> bool {
+    let end = part.pieces.iter().try_fold(part.range.start, |head, piece| {
+        let raw = source.get(piece.source.clone())?;
+        let folded_space = piece.text == " " && !raw.is_empty()
+            && raw.bytes().all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+            && raw.bytes().filter(|byte| *byte == b'\n').count() <= 1;
+        let mut characters = piece.text.chars();
+        let escaped = characters.next().is_some_and(|_| characters.next().is_none()
+            && (raw.strip_suffix("{}").and_then(explicit_text_symbol) == Some(piece.text.as_str())
+                || (raw.starts_with('\\') && escape_text(&piece.text) == raw)));
+        (piece.style.is_none() && head == piece.source.start
+            && (raw == piece.text || folded_space || escaped))
+            .then_some(piece.source.end)
+    });
+    end == Some(part.range.end)
+}
+
+fn editable_plain_separator(gap: &str) -> bool {
+    if explicit_paragraph_gap(gap) {
+        return true;
+    }
+    if gap.starts_with(r"\\") {
+        return line_break(gap, 2) == Some(gap.len());
+    }
+    gap.bytes().all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+        && gap.bytes().filter(|byte| *byte == b'\n').count() >= 2
+}
+
+fn plain_paragraph_boundary(part: &InlineFlow, offset: usize) -> Option<usize> {
+    if offset == part.range.start {
+        return Some(0);
+    }
+    let mut shown = 0;
+    for piece in &part.pieces {
+        shown += piece.text.len();
+        if offset == piece.source.end {
+            return Some(shown);
+        }
+    }
+    None
+}
+
+pub struct PlainParagraphEdit {
+    pub source: String,
+    pub before: Range<usize>,
+    pub before_paragraphs: Vec<Range<usize>>,
+    pub after: Range<usize>,
+    pub visible: String,
+    pub crosses_line_boundary: bool,
+}
+
+/// Delete selected source bytes within plain text or across editable line breaks.
+/// Return both render proof ranges and the authored result.
+pub fn delete_inline_paragraph_selection(
+    source: &str,
+    flow: &InlineFlow,
+    selection: &Range<usize>,
+) -> Option<PlainParagraphEdit> {
+    if flow.heading.is_some() || flow.list_item || flow.partial_start || selection.is_empty() {
+        return None;
+    }
+    let segments = split_inline_flow(source, flow, |raw, piece| {
+        piece.style.is_none() && editable_plain_separator(raw)
+    });
+    let paragraphs = if segments.is_empty() && !flow.text.contains('\n') {
+        std::slice::from_ref(flow)
+    } else {
+        segments.as_slice()
+    };
+    let first = paragraphs.iter().position(|part| {
+        part.range.start <= selection.start && selection.start <= part.range.end
+    })?;
+    let last = paragraphs.iter().position(|part| {
+        part.range.start <= selection.end && selection.end <= part.range.end
+    })?;
+    let parts = paragraphs.get(first..=last)?;
+    if !(1..=24).contains(&parts.len())
+        || parts.iter().any(|part| !plain_paragraph(source, part))
+    {
+        return None;
+    }
+    for pair in parts.windows(2) {
+        let gap = source.get(pair[0].range.end..pair[1].range.start)?;
+        if !editable_plain_separator(gap) {
+            return None;
+        }
+    }
+    let left = &paragraphs[first];
+    let right = &paragraphs[last];
+    // A single byte-range patch takes precedence over matching repeated
+    // display text. The unselected source on both sides remains intact.
+    source.get(selection.clone())?;
+    let prefix = &left.text[..plain_paragraph_boundary(left, selection.start)?];
+    let suffix = &right.text[plain_paragraph_boundary(right, selection.end)?..];
+    let visible = format!("{prefix}{suffix}");
+    if visible.len() > 4096 || visible.split('\n').count() > 24
+        || !visible.is_empty() && visible.split('\n').any(|line| line.trim().is_empty()
+            || line.starts_with(' ') || line.ends_with(' ') || line.contains("  "))
+    {
+        return None;
+    }
+    let mut updated = source.to_owned();
+    updated.replace_range(selection.clone(), "");
+    let before = left.range.start..right.range.end;
+    let after = before.start..before.end - selection.len();
+    Some(PlainParagraphEdit {
+        source: updated, before, before_paragraphs: parts.iter().map(|flow| flow.range.clone()).collect(),
+        after, visible, crosses_line_boundary: first != last,
+    })
+}
+
+#[test]
+fn exact_delete_joins_one_standalone_paragraph_command() {
+    let source = "\\begin{document}\r\nFirst.\r\n  \\par{}\r\n  Next.\r\n\r\nUnchanged.\r\n\\end{document}";
+    let flow = &inline_flows(source)[0];
+    assert_eq!(flow.text, "First.\nNext.\nUnchanged.");
+    assert_eq!(inline_paragraphs(source, flow).len(), 3);
+    let range = source.find("\r\n  \\par").unwrap()..source.find("Next.").unwrap();
+    let edit = delete_inline_paragraph_selection(source, flow, &range).unwrap();
+    assert_eq!(edit.visible, "First.Next.");
+    assert_eq!(edit.source, source.replace("\r\n  \\par{}\r\n  ", ""));
+    assert!(edit.crosses_line_boundary);
+    for unsupported in [" \\par ", "\n\\par{}% keep\n", "\n\\par\n\\par\n"] {
+        assert!(!explicit_paragraph_gap(unsupported));
+    }
+}
+
+#[test]
+fn exact_delete_joins_wrapped_crlf_prose_and_leaves_other_source_bytes() {
+    let source = "\\begin{document}\r\nEarlier.\r\n\r\nFirst \r\n  lead tail\r\n\r\nhead Next.\r\n\r\nLater.\r\n\\end{document}";
+    let from = source.find("tail").unwrap();
+    let to = source.find("Next").unwrap();
+    let flow = &inline_flows(source)[0];
+    let edit = delete_inline_paragraph_selection(source, flow, &(from..to)).unwrap();
+    assert_eq!(edit.visible, "First lead Next.");
+    assert!(edit.crosses_line_boundary);
+    assert_eq!(&edit.source[edit.after], "First \r\n  lead Next.");
+    assert_eq!(edit.source, source.replace(&source[from..to], ""));
+    assert!(delete_inline_paragraph_selection(source, flow, &(from..to-1)).is_none());
 }
 
 fn literal_inputs<'a>(source: &str, range: Range<usize>, sources: &'a crate::document::Sources) -> Vec<(usize,&'a str)> {

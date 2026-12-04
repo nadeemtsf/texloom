@@ -223,6 +223,9 @@ pub struct InlineOrigin {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature="typegen", ts(optional))]
     pub literal_punctuation: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature="typegen", ts(optional))]
+    pub delete_end_page: Option<usize>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -343,6 +346,8 @@ pub(super) struct DirectTextPlan {
     pub(super) list_item: bool,
     pub(super) heading_format: Option<bool>,
     pub(super) bullet_labels: Option<(usize, usize)>,
+    pub(super) exact_range_crosses_line_boundary: bool,
+    pub(super) delete_markers: Option<[String; 2]>,
 }
 
 pub(super) struct UnderlineProofSources {
@@ -512,6 +517,11 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
     let mut list_item = false;
     let mut underline = None;
     let mut retained_rules = 0;
+    let mut exact_range_crosses_line_boundary = false;
+    let mut delete_markers = None;
+    if request.action != "delete_plain_range" && request.inline_origin.as_ref().is_some_and(|origin| origin.delete_end_page.is_some()) {
+        return Err("A second page coordinate applies only to an exact deletion.".into());
+    }
     let (updated, range, before_probe) = match request.action.as_str() {
         "append_paragraph" if request.file == request.main && request.plain
             && request.selection.is_none() && request.expected.is_none()
@@ -543,6 +553,48 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
             list_item = true;
             let before = mark_inline_flow(request, source, range, None, list_item)?;
             (updated, new_range, Some(before))
+        }
+        "delete_plain_range" if request.plain && request.literal_edits.is_none()
+            && request.spacing_edits.is_none() =>
+        {
+            let [start, end] = request.selection.ok_or("Select text in the PDF passage.")?;
+            let projection = EditorProjection::new(source);
+            let selection = projection.source_offset(start).map_err(fail)?
+                ..projection.source_offset(end).map_err(fail)?;
+            let expected = request.expected.as_deref().ok_or("Missing selected source.")?;
+            if source.get(selection.clone()) != Some(expected) {
+                return Err("The selected source changed. Select the text again.".into());
+            }
+            let edit = texloom_core::inline_flow::project_inline_flows(&request.sources, &request.main)
+                .into_iter()
+                .filter(|(file, _)| *file == request.file)
+                .find_map(|(_, flow)| texloom_core::inline_flow::delete_inline_paragraph_selection(
+                    source, &flow, &selection,
+                ))
+                .ok_or("Delete needs a mapped selection in plain prose.")?;
+            if request.content.as_deref() != Some(edit.visible.as_str()) {
+                return Err("The resulting text does not match the selected deletion.".into());
+            }
+            exact_range_crosses_line_boundary = edit.crosses_line_boundary;
+            let before = if let Some(origin) = request.inline_origin.as_ref().filter(|origin| origin.delete_end_page.is_some()) {
+                let end = origin.delete_end_page.unwrap();
+                let [first, last] = edit.before_paragraphs.as_slice() else {
+                    return Err("A page-boundary deletion needs two adjacent ordinary paragraphs.".into());
+                };
+                if origin.page.checked_add(1) != Some(end) {
+                    return Err("A page-boundary deletion needs consecutive PDF pages.".into());
+                }
+                let first_marker = format!("{}-start", request.id);
+                let last_marker = format!("{}-end", request.id);
+                let probe = mark_text_ranges(request, source, &[
+                    (last.clone(), last_marker.as_str()), (first.clone(), first_marker.as_str()),
+                ], true)?;
+                delete_markers = Some([format!("Texloom_{first_marker}"), format!("Texloom_{last_marker}")]);
+                probe
+            } else {
+                mark_inline_flow(request, source, edit.before, None, false)?
+            };
+            (edit.source, edit.after, Some(before))
         }
         "edit_plain_flow" | "split_bullet_item" | "insert_inline_soft_break" if request.plain
             && request.literal_edits.is_none() && request.spacing_edits.is_none() =>
@@ -656,7 +708,7 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
     let after_probe = if retained_rules > 0 || underline.is_some() {
         let new_rule = underline.as_ref().and_then(|(rule, _)| rule.added.then(|| rule.range.clone()));
         Some(mark_underline_flow(request, &updated, range.clone(), new_rule, list_item)?)
-    } else if matches!(request.action.as_str(), "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break") {
+    } else if matches!(request.action.as_str(), "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break" | "delete_plain_range") {
         if request.content.as_deref().is_some_and(|draft| draft.trim().is_empty())
             && !heading.is_some_and(|heading| heading.numbered)
         {
@@ -682,7 +734,7 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
         "join_bullet_items" => Some((2, 1)),
         _ => None,
     };
-    Ok(DirectTextPlan { sources, before_probe, after_probe, displacement, list_item, underline, retained_rules, heading_format, bullet_labels })
+    Ok(DirectTextPlan { sources, before_probe, after_probe, displacement, list_item, underline, retained_rules, heading_format, bullet_labels, exact_range_crosses_line_boundary, delete_markers })
 }
 
 pub(super) struct ReorderPlan {
@@ -748,7 +800,7 @@ pub fn plan_object_edit(mut request: ObjectEditRequest) -> Result<ObjectPlan> {
             sources: plan.sources, object_id: request.id, file: request.file, operation: request.action,
         });
     }
-    if matches!(request.action.as_str(), "replace_source" | "append_paragraph" | "move_source" | "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break") {
+    if matches!(request.action.as_str(), "replace_source" | "append_paragraph" | "move_source" | "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break" | "delete_plain_range") {
         let plan = plan_direct_text(&request)?;
         return Ok(ObjectPlan {
             sources: plan.sources, object_id: request.id, file: request.file, operation: request.action,

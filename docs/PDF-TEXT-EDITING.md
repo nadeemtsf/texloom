@@ -29,6 +29,8 @@ A uniquely matched ordinary paragraph can also be selected and copied across a n
 
 For a mapped line that mixes right-to-left and left-to-right text, Texloom checks the browser's visual grapheme order against glyph positions from the compiled PDF. The same source offset can have two visual caret positions at a direction change. Use the PDF to navigate, select and copy these lines. Ctrl+click opens the source for edits and for lines with ambiguous mappings. Zoom preserves the source positions, and recompiling identical source restores a selection when the same occurrence can be verified again.
 
+Backspace and Delete can join mapped plain paragraphs or remove a selected range while preserving the LaTeX outside it. This includes two adjacent ordinary paragraphs on consecutive pages when the joined paragraph fits on one of those pages. If Auto compile is off, use Compile or Save to apply the pending deletion. Undo restores the source selection and returns it to the PDF when the restored document compiles and its text maps again. Use Layout controls to remove a supported image reference while keeping the caption and the image file.
+
 Character edits that fit on a mapped line display a draft at the compiled baseline and leave the neighboring PDF lines in place. Edits that change line breaks or need more room use the multiline draft before TeX publishes the verified layout.
 
 Supported text can contain LaTeX nonbreaking spaces such as `256~MiB`, explicit punctuation commands, and ordinary TeX shorthand for dashes and paired quotation marks. Texloom matches the punctuation printed by the project's font. Editing a nearby word preserves the original TeX spelling.

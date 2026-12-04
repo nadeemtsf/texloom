@@ -31,7 +31,8 @@
           "value": "false"
         }
       ],
-      "reason": null
+      "reason": null,
+      "removable_image": true
     },
     {
       "id": 1,

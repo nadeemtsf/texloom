@@ -59,6 +59,14 @@ export function linesForSourceRectangles(lines,rectangles,page) {
 
 export function validateObjectLayout(prepared,policy,previousPageCount) {
   if(!policy)return;
+  // Native approval checks the removed glyphs and unchanged surrounding
+  // text. A wholly erased source paragraph has no PDF occurrence to map.
+  if(policy.exactDelete&&policy.emptyPlainParagraph)return;
+  if(policy.exactDelete&&policy.deleteEndPage){
+    if(policy.text.trim()&&!prepared.verifiedInlineDeletion)
+      throw Error('The joined PDF passage could not be verified.');
+    return;
+  }
   if(policy.kind==='inline-list-split'){findSplitBullet(prepared,policy);return}
   if(policy.kind==='inline-text'||policy.kind==='inline-soft-break'||policy.kind==='inline-list-join'){if(policy.text.trim())findInlineFlow(prepared,policy);return}
   if(policy.kind==='move'&&prepared.pageCount!==previousPageCount)throw new Error('The move changed the number of pages. The original document was preserved.');
