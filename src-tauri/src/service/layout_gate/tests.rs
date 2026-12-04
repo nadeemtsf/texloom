@@ -1366,7 +1366,7 @@ fn inline_format_real_engine_workflow() {
 
 #[test]
 #[ignore = "requires installed XeLaTeX and the pinned Windows verifier"]
-fn mixed_direction_glyph_page_is_bound_to_unchanged_compiled_bytes() {
+fn mixed_direction_glyph_page_real_engine_workflow_is_bound_to_unchanged_compiled_bytes() {
     const SOURCE: &str = concat!(
         "\\documentclass{article}\n\\usepackage{fontspec,polyglossia}\n",
         "\\setdefaultlanguage{english}\n\\setotherlanguage{hebrew}\n",
