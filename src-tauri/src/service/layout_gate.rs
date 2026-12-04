@@ -2,6 +2,8 @@
 //! replans it against canonical bytes, compiles it, and owns the approval.
 //! No IPC value can manufacture an Approval or turn a selection probe into one.
 use super::*;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use texloom_build::{
     inspection_worker::{CheckedInspection, Worker},
     scheduler::{Cancellation, Lease},
@@ -55,6 +57,7 @@ pub(super) struct Plan {
 }
 enum Policy {
     Semantic,
+    RemoveImageReference,
     Move {
         marker: String,
         dx: f64,
@@ -95,6 +98,8 @@ enum Policy {
         origin: Option<visual::InlineOrigin>,
         list_item: bool,
         style_change: bool,
+        same_target_page: bool,
+        delete_markers: Option<[String; 2]>,
         heading_format: Option<bool>,
         bullet_labels: Option<(usize, usize)>,
     },
@@ -194,13 +199,18 @@ impl Plan {
         let (expected, policy) = match operation {
             VisualOperation::Adapter { request } => {
                 if request.sources != *before || request.main != main { return Err("The adapter request does not match the current document".into()); }
-                (super::plan_adapter(request)?.sources, Policy::Semantic)
+                let policy = if request.key == "remove_image_reference" {
+                    Policy::RemoveImageReference
+                } else {
+                    Policy::Semantic
+                };
+                (super::plan_adapter(request)?.sources, policy)
             }
             VisualOperation::Text { mut request } => {
                 if request.sources != *before || request.main != main {
                     return Err("The visual request does not match the current document".into());
                 }
-                if matches!(request.action.as_str(), "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break") {
+                if matches!(request.action.as_str(), "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break" | "delete_plain_range") {
                     // The marker is private to this project session. Reusing its
                     // spelling lets the next edit request the exact same bytes.
                     request.id = format!("inline-{}", baseline.project_id);
@@ -212,8 +222,8 @@ impl Plan {
                         original_order: plan.original_order, new_order: plan.new_order,
                         before_probe: plan.before_probe, after_probe: plan.after_probe,
                     })
-                } else if matches!(request.action.as_str(), "replace_source" | "append_paragraph" | "move_source" | "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break") {
-                    let origin = (matches!(request.action.as_str(), "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break")).then(|| {
+                } else if matches!(request.action.as_str(), "replace_source" | "append_paragraph" | "move_source" | "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break" | "delete_plain_range") {
+                    let origin = (matches!(request.action.as_str(), "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break" | "delete_plain_range")).then(|| {
                         request.inline_origin.clone().ok_or("The edit needs a location in the displayed PDF")
                     }).transpose()?;
                     let plan = visual::plan_direct_text(&request)?;
@@ -241,6 +251,8 @@ impl Plan {
                         origin,
                         list_item: plan.list_item,
                         style_change: request.inline_format.is_some(),
+                        same_target_page: plan.exact_range_crosses_line_boundary,
+                        delete_markers: plan.delete_markers,
                         heading_format: plan.heading_format,
                         bullet_labels: plan.bullet_labels,
                     }};
@@ -570,6 +582,8 @@ fn require_retained_underlines(seen: &[bool]) -> Result<()> {
 #[derive(Default)]
 struct InlineEvidence {
     outside: BTreeMap<String,usize>,
+    outside_order: Option<[u8; 32]>,
+    target_pages: BTreeSet<usize>,
     graphics: usize,
     protected_graphics: Vec<GraphicIdentity>,
     targets: usize,
@@ -579,6 +593,18 @@ struct InlineEvidence {
     heading_proof: Vec<Fingerprint>,
     bullet_body: Option<(usize, String)>,
 }
+fn record_outside_text(
+    outside: &mut BTreeMap<String, usize>, order: &mut Option<Sha256>, text: String,
+) {
+    if let Some(order) = order {
+        // TeX can move an otherwise unchanged word onto another line.
+        for word in text.split_whitespace() {
+            order.update(word.as_bytes());
+        }
+    }
+    *outside.entry(text).or_default() += 1;
+}
+
 fn heading_window_fingerprint(
     ordinary: &CheckedInspection<verification::RasterDigest>,
     view: &Inspection<verification::RasterDigest>, start: usize,
@@ -672,6 +698,19 @@ fn verify_reorder_order(order: impl IntoIterator<Item = (usize, f64, f64)>) -> R
     Ok(())
 }
 
+struct ImageReferenceEvidence {
+    images: BTreeMap<(i64, i64), usize>,
+    other_graphics: BTreeMap<i32, usize>,
+    text: [u8; 32],
+    links: [u8; 32],
+    outline: Option<String>,
+}
+
+fn removes_one_image(before: &BTreeMap<(i64, i64), usize>, after: &BTreeMap<(i64, i64), usize>) -> bool {
+    before.values().sum::<usize>().checked_sub(1) == Some(after.values().sum())
+        && after.iter().all(|(size, remaining)| before.get(size).is_some_and(|count| count >= remaining))
+}
+
 impl Backend {
     /// Resource directory is obtained from the native Tauri host, never IPC.
     pub fn with_verification_resources(mut self, resources: PathBuf) -> Self {
@@ -745,6 +784,56 @@ impl Backend {
         build.receipt.verify()?;
         Plan::prepare(build, before, main, proposed, operation)
     }
+    fn image_reference_evidence(&self, build: &Build, cancel: &Cancellation) -> Result<ImageReferenceEvidence> {
+        use sha2::{Digest, Sha256};
+        build.receipt.verify()?;
+        let sha = &build.receipt.outputs.get(".out/preview.pdf").ok_or("PDF receipt is missing")?.sha256;
+        let pdf = build.directory.join(".out/preview.pdf");
+        let verifier = self.verifier.as_ref().ok_or("Layout verification is unavailable in this build")?
+            .as_ref().map_err(Clone::clone)?;
+        let (mut images, mut other_graphics) = (BTreeMap::new(), BTreeMap::new());
+        let (mut text, mut links) = (Sha256::new(), Sha256::new());
+        let (mut start, mut total, mut outline) = (0, None, None);
+        loop {
+            let window = verifier.inspect_digest_window(&pdf, sha, None, start, 4, cancel)?;
+            if total.is_some_and(|previous| previous != window.page_total) || window.view.pages.is_empty() {
+                return Err("The document changed during image verification.".into());
+            }
+            if start == 0 {
+                outline = window.outline_sha256;
+            }
+            total = Some(window.page_total);
+            for glyph in window.view.glyphs {
+                text.update((glyph.text.len() as u64).to_le_bytes());
+                text.update(glyph.text);
+            }
+            for link in window.links.into_iter().flatten() {
+                links.update((link.len() as u64).to_le_bytes());
+                links.update(link);
+            }
+            for graphic in window.view.graphics {
+                // PDFium's image object kind is 3. Other paint must stay
+                // represented, even when the caption or surrounding text reflows.
+                if graphic.kind == 3 {
+                    let Rect {width, height, ..} = graphic.bounds;
+                    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+                        return Err("A rendered image has unverifiable dimensions.".into());
+                    }
+                    let size = ((width * 10.0).round() as i64, (height * 10.0).round() as i64);
+                    *images.entry(size).or_default() += 1;
+                } else {
+                    *other_graphics.entry(graphic.kind).or_default() += 1;
+                }
+            }
+            start += window.view.pages.len();
+            if start == window.page_total {
+                return Ok(ImageReferenceEvidence {
+                    images, other_graphics, text: text.finalize().into(), links: links.finalize().into(), outline,
+                });
+            }
+        }
+    }
+
     fn inspect_layout(
         &self,
         build: &Build,
@@ -804,13 +893,100 @@ impl Backend {
         verification::compare(&original.view, &marked.view, Operation::Identity).map_err(fail)?;
         Ok(probe)
     }
+    /// A PDF mark cannot span distinct page content streams. For an exact
+    /// deletion across a page boundary, mark the two original paragraphs
+    /// separately and compare their combined glyph footprint with the result.
+    fn split_delete_evidence(
+        &self, baseline: &Build, probe: &Build, markers: &[String; 2],
+        origin: &visual::InlineOrigin, cancel: &Cancellation,
+    ) -> Result<InlineEvidence> {
+        let verifier = self.verifier.as_ref().ok_or("Layout verification is unavailable in this build")?
+            .as_ref().map_err(Clone::clone)?;
+        baseline.receipt.verify()?;
+        probe.receipt.verify()?;
+        let pdf = baseline.directory.join(".out/preview.pdf");
+        let marked_pdf = probe.directory.join(".out/preview.pdf");
+        let sha = &baseline.receipt.outputs.get(".out/preview.pdf").ok_or("PDF receipt is missing")?.sha256;
+        let marked_sha = &probe.receipt.outputs.get(".out/preview.pdf").ok_or("Probe receipt is missing")?.sha256;
+        let last = origin.delete_end_page.ok_or("The deletion is missing the second page")?;
+        let expected_pages = [origin.page, last];
+        let mut evidence = InlineEvidence::default();
+        let mut counts = [0, 0];
+        let mut outside_order = Some(Sha256::new());
+        let rect = |bounds: Rect| [bounds.x, bounds.y, bounds.width, bounds.height];
+        let (mut start, mut total) = (0, None);
+        loop {
+            cancel.check()?;
+            let plain = verifier.inspect_digest_window(&pdf, sha, None, start, 4, cancel)?;
+            if total.replace(plain.page_total).is_some_and(|value| value != plain.page_total) {
+                return Err("The PDF changed during deletion verification.".into());
+            }
+            let mut targets = vec![false; plain.view.glyphs.len()];
+            let mut reference: Option<Vec<verification::Glyph>> = None;
+            for (index, marker) in markers.iter().enumerate() {
+                let mut tagged = verifier.inspect_digest_window(&marked_pdf, marked_sha, Some(marker), start, 4, cancel)?;
+                if tagged.page_total != plain.page_total || tagged.links != plain.links {
+                    return Err("The deletion probe changed the PDF pages or links.".into());
+                }
+                counts[index] += tagged.target_instances;
+                if counts[index] > 1 {
+                    return Err("The selected paragraph has several rendered copies.".into());
+                }
+                if index == 0 && tagged.target_instances == 1 {
+                    let first = InlineOriginEvidence::from_window(&tagged.view.glyphs, start)
+                        .ok_or("The first selected paragraph has no visible origin.")?;
+                    first.verify(origin)?;
+                    evidence.origin = Some(first);
+                }
+                if tagged.view.glyphs.len() != plain.view.glyphs.len() {
+                    return Err("The deletion probe changed the glyph sequence.".into());
+                }
+                if reference.as_ref().is_some_and(|reference| {
+                    tagged.view.glyphs.iter().zip(reference).any(|(glyph, original)| {
+                        glyph.page != original.page || glyph.text != original.text || rect(glyph.bounds) != rect(original.bounds)
+                    })
+                }) {
+                    return Err("The two inspections disagree on glyph identity.".into());
+                }
+                for (is_selected, glyph) in targets.iter_mut().zip(&mut tagged.view.glyphs) {
+                    if glyph.target {
+                        let page = start + glyph.page + 1;
+                        if *is_selected || page != expected_pages[index] {
+                            return Err("The selected paragraph does not match its original PDF page.".into());
+                        }
+                        *is_selected = true;
+                        evidence.target_pages.insert(page);
+                        glyph.target = false;
+                    }
+                }
+                verification::compare_inline_probe(&plain.view, &tagged.view).map_err(fail)?;
+                if reference.is_none() { reference = Some(tagged.view.glyphs); }
+            }
+            let glyphs = reference.ok_or("The deletion probe did not return glyphs.")?;
+            for (is_selected, glyph) in targets.into_iter().zip(glyphs) {
+                if !is_selected {
+                    record_outside_text(&mut evidence.outside, &mut outside_order, glyph.text);
+                }
+            }
+            evidence.graphics += plain.view.graphics.len();
+            start += plain.view.pages.len();
+            if Some(start) == total {break}
+        }
+        if counts != [1, 1] || evidence.target_pages != BTreeSet::from(expected_pages) {
+            return Err("Both selected paragraphs need unique PDF occurrences.".into());
+        }
+        evidence.outside_order = outside_order.map(|value| value.finalize().into());
+        Ok(evidence)
+    }
+
     /// Fold contiguous windows into document-wide reflow evidence. Compare the
     /// visible raster digest and geometry of every tagged page with its own
     /// unmarked build before granting source authority.
     fn inline_evidence(&self,base:&Build,probe:Option<(&Build,&str)>,
                        origin:Option<&visual::InlineOrigin>,list_item:bool,
                        heading_format: Option<bool>, bullet_labels: Option<usize>,
-                       retained_markers: &[&str],cancel:&Cancellation) -> Result<InlineEvidence> {
+                       retained_markers: &[&str], preserve_outside_order: bool,
+                       cancel:&Cancellation) -> Result<InlineEvidence> {
         const BATCH:usize=4;
         let verifier=self.verifier.as_ref().ok_or("Layout verification is unavailable in this build")?
             .as_ref().map_err(Clone::clone)?;
@@ -822,6 +998,7 @@ impl Backend {
         let (pdf,sha)=bind(base)?;
         let tagged=probe.map(|(build,marker)|bind(build).map(|(pdf,sha)|(pdf,sha,marker))).transpose()?;
         let mut evidence = InlineEvidence { heading_format, ..InlineEvidence::default() };
+        let mut outside_order = preserve_outside_order.then(Sha256::new);
         let mut retained_seen = vec![false; retained_markers.len()];
         let (mut start,mut total)=(0,None);
         loop {
@@ -886,7 +1063,11 @@ impl Backend {
                     evidence.heading_proof.push(heading_window_fingerprint(&ordinary, &marked.view, start)?);
                 }
                 for glyph in &mut marked.view.glyphs {
-                    if !glyph.target {*evidence.outside.entry(glyph.text.clone()).or_default()+=1;}
+                    if glyph.target {
+                        evidence.target_pages.insert(start + glyph.page + 1);
+                    } else {
+                        record_outside_text(&mut evidence.outside, &mut outside_order, glyph.text.clone());
+                    }
                     glyph.target=false;
                 }
                 verification::compare_inline_probe(&ordinary.view,&marked.view).map_err(fail)?;
@@ -896,7 +1077,7 @@ impl Backend {
                 }
                 evidence.graphics+=ordinary.view.graphics.len();
                 for glyph in ordinary.view.glyphs {
-                    *evidence.outside.entry(glyph.text).or_default()+=1;
+                    record_outside_text(&mut evidence.outside, &mut outside_order, glyph.text);
                 }
             }
             start+=count;
@@ -905,6 +1086,7 @@ impl Backend {
         if tagged.is_some()&&evidence.targets!=1{return Err("The edit has no unique visible target".into())}
         require_retained_underlines(&retained_seen)?;
         evidence.protected_graphics.sort_unstable();
+        evidence.outside_order = outside_order.map(|order| order.finalize().into());
         Ok(evidence)
     }
     fn predict_layout(&self,build:&Build,marker:&str,dx:f64,dy:f64,cancel:&Cancellation)->Result<CheckedInspection>{
@@ -1101,6 +1283,17 @@ impl Backend {
                 let view = self.inspect_layout(&build, None, &lease.cancel)?;
                 verification::validate(&view.view).map_err(fail)?;
             }
+            Policy::RemoveImageReference => {
+                let before = self.image_reference_evidence(&plan.baseline, &lease.cancel)?;
+                let after = self.image_reference_evidence(&build, &lease.cancel)?;
+                if !removes_one_image(&before.images, &after.images)
+                    || before.other_graphics != after.other_graphics
+                    || before.text != after.text || before.links != after.links
+                    || before.outline != after.outline
+                {
+                    return Err("Removing the image would change other document content or could not be verified.".into());
+                }
+            }
             Policy::Reorder { original_order, new_order, before_probe, after_probe } => {
                 let before = self.equivalent_text_probe(request, before_probe, &plan.baseline, lease)?;
                 let after = self.equivalent_text_probe(request, after_probe, &build, lease)?;
@@ -1148,24 +1341,30 @@ impl Backend {
                 });
                 private_builds.push(before);
             }
-            Policy::DirectText { marker, retained_markers, before_probe, after_probe, origin: Some(origin), list_item, style_change, heading_format, bullet_labels, .. } => {
+            Policy::DirectText { marker, retained_markers, before_probe, after_probe, origin: Some(origin), list_item, style_change, same_target_page, delete_markers, heading_format, bullet_labels, .. } => {
                 let retained_markers: Vec<_> = retained_markers.iter().map(String::as_str).collect();
                 let sources = before_probe.as_ref().ok_or("The inline edit is missing its source proof")?;
-                let retained = matching_inline_probe(&plan.baseline, marker, sources, &request.main);
+                let retained = if delete_markers.is_none() {
+                    matching_inline_probe(&plan.baseline, marker, sources, &request.main)
+                } else { None };
                 let probe = match retained {
                     Some(probe) => Arc::clone(&probe.build),
                     None => self.private_layout_build(request, sources.clone(), lease)?,
                 };
                 same_recipe(&plan.baseline, &probe)?;
                 let verify_before = || -> Result<Arc<InlineEvidence>> {
-                    if let Some(evidence) = retained.and_then(|probe| probe.evidence.as_ref()).filter(|evidence| bullet_labels.is_none() && evidence.heading_format == *heading_format) {
+                    if let Some(markers) = delete_markers {
+                        return self.split_delete_evidence(&plan.baseline, &probe, markers, origin, &lease.cancel).map(Arc::new);
+                    }
+                    if let Some(evidence) = retained.and_then(|probe| probe.evidence.as_ref()).filter(|evidence| bullet_labels.is_none() && evidence.heading_format == *heading_format
+                        && (!*same_target_page || evidence.outside_order.is_some())) {
                         lease.cancel.check()?;
                         plan.baseline.receipt.verify()?;
                         evidence.verify_origin(origin)?;
                         return Ok(Arc::clone(evidence));
                     }
                     self.inline_evidence(
-                        &plan.baseline, Some((&probe, marker)), Some(origin), *list_item, *heading_format, bullet_labels.map(|(before, _)| before), &retained_markers, &lease.cancel,
+                        &plan.baseline, Some((&probe, marker)), Some(origin), *list_item, *heading_format, bullet_labels.map(|(before, _)| before), &retained_markers, *same_target_page, &lease.cancel,
                     ).map(Arc::new)
                 };
                 let (before, next) = if let Some(sources) = after_probe {
@@ -1198,8 +1397,23 @@ impl Backend {
                 }
                 let after = self.inline_evidence(
                     &build, next.as_ref().map(|probe| (probe.as_ref(), marker.as_str())), None,
-                    *list_item, *heading_format, bullet_labels.map(|(_, after)| after), &retained_markers, &lease.cancel,
+                    *list_item, *heading_format, bullet_labels.map(|(_, after)| after), &retained_markers, *same_target_page, &lease.cancel,
                 )?;
+                if *same_target_page {
+                    if before.outside_order.is_none() || before.outside_order != after.outside_order {
+                        return Err("Surrounding text changed order during the text edit.".into());
+                    }
+                    let mut expected = BTreeSet::from([origin.page]);
+                    if let Some(last) = origin.delete_end_page { expected.insert(last); }
+                    let after_stayed = if after_probe.is_some() {
+                        after.target_pages.len() == 1 && after.target_pages.is_subset(&expected)
+                    } else {
+                        after.target_pages.is_empty()
+                    };
+                    if before.target_pages != expected || !after_stayed {
+                        return Err("The resulting paragraph must fit on one of the original PDF pages.".into());
+                    }
+                }
                 if before.outside != after.outside || before.graphics != after.graphics
                     || before.protected_graphics != after.protected_graphics {
                     return Err("Text or graphics outside the edited passage changed".into());

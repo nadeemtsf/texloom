@@ -608,7 +608,7 @@ fn inline_origin_rejects_overlapping_unrelated_occurrences() {
     other.target = false;
     other.bounds.y += 15.0;
     let mut glyphs = [first, other];
-    let origin = visual::InlineOrigin { page: 5, x: 11.5, y: 24.0, literal_punctuation: None };
+    let origin = visual::InlineOrigin { page: 5, x: 11.5, y: 24.0, literal_punctuation: None, delete_end_page: None };
     let evidence = InlineOriginEvidence::from_window(&glyphs, 4).unwrap();
     assert!(evidence.verify(&origin).is_ok());
     let wrong_line = visual::InlineOrigin { y: 39.0, ..origin.clone() };
@@ -663,8 +663,8 @@ fn inline_caret_real_engine_workflow() {
 
         request.action = "edit_plain_flow".into();
         let bounds = starts[0].bounds;
-        request.inline_origin = Some(visual::InlineOrigin { page: 1, x: bounds.x, y: bounds.y + bounds.height / 2.0, literal_punctuation: None });
-        let wrong_row = visual::InlineOrigin { page: 1, x: bounds.x, y: starts[1].bounds.y, literal_punctuation: None };
+        request.inline_origin = Some(visual::InlineOrigin { page: 1, x: bounds.x, y: bounds.y + bounds.height / 2.0, literal_punctuation: None, delete_end_page: None });
+        let wrong_row = visual::InlineOrigin { page: 1, x: bounds.x, y: starts[1].bounds.y, literal_punctuation: None, delete_end_page: None };
         assert!(InlineOriginEvidence::from_window(&inspected.view.glyphs, 0).unwrap().verify(&wrong_row).is_err());
         request.id = "inline-caret-edit".into();
         let joined = format!("{line}\t{line}");
@@ -2016,4 +2016,223 @@ fn right_to_left_origin_uses_only_the_unique_target_row() {
     glyphs.push(glyph("7", 68.0, 20.0, true));
     let mixed = InlineOriginEvidence::from_window(&glyphs, 3).unwrap();
     assert_eq!(mixed.first.x, 80.0);
+}
+
+#[test]
+#[ignore = "requires installed TeX engines and the pinned Windows verifier"]
+fn inline_paragraph_delete_real_engine_workflow() {
+    let original = "\\documentclass{article}\r\n\\pagestyle{empty}\r\n\\begin{document}\r\nQuiet tail\r\n\r\nhead Quiet stays.\r\n\r\nNeighbor remains.\r\n\\end{document}\r\n";
+    let deleted = "tail\r\n\r\nhead ";
+    let changed = original.replace(deleted, "");
+    let byte_start = original.find(deleted).unwrap();
+    let projection = EditorProjection::new(original);
+    let selection = [
+        projection.editor_offset(byte_start).unwrap(),
+        projection.editor_offset(byte_start + deleted.len()).unwrap(),
+    ];
+    for engine in ["pdflatex", "xelatex", "lualatex"] {
+        let mut fixture = Fixture::new(original);
+        prepare_test_verifier(&mut fixture);
+        let path = fixture.root.join("project/main.tex").to_string_lossy().into_owned();
+        let backend = &fixture.backend;
+        let project = backend.open_project_with_profile(Some(path.clone()), Some(ProjectProfile {
+            schema: 1, main: "main.tex".into(), engine: engine.into(),
+        })).unwrap();
+        let id = &project.id;
+        let baseline = backend.compile_document(id, 0, None, None, 1).unwrap();
+        let artifact = backend.layout_build(&baseline.build_id).unwrap();
+        let checked = backend.inspect_layout(&artifact, None, &Cancellation::default()).unwrap();
+        let first = checked.view.glyphs.iter().find(|glyph| glyph.text == "Q").unwrap();
+        let request: ObjectEditRequest = serde_json::from_value(json!({
+            "sources": project.sources, "main":"main.tex", "file":"main.tex",
+            "action":"delete_plain_range", "id":"paragraph-delete", "selection":selection,
+            "expected":deleted, "content":"Quiet Quiet stays.", "plain":true,
+            "inline_origin":{"page":first.page+1,"x":first.bounds.x,
+                "y":first.bounds.y+first.bounds.height/2.0},
+        })).unwrap();
+        let plan = visual::plan_object_edit(request.clone()).unwrap();
+        assert_eq!(plan.sources, sources(&changed));
+        let prepared = backend.document_prepare_visual(
+            id, 0, plan.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
+        ).unwrap();
+        let result = backend.compile_document(id, 0, Some(&prepared.token), None, 2)
+            .unwrap_or_else(|error| panic!("{engine} paragraph selection delete: {error}"));
+        assert!(result.ok && result.verification_eligible, "{engine}: {}", result.log);
+        let edited = backend.document_commit(id, &prepared.token, &result.build_id).unwrap();
+        backend.save_document(id, edited.revision).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+        let undone = backend.document_history(id, edited.revision, false).unwrap();
+        backend.save_document(id, undone.revision).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    }
+}
+
+#[test]
+#[ignore = "requires installed pdfLaTeX and the pinned Windows verifier"]
+fn deleting_all_selected_prose_real_engine_workflow_preserves_neighbors_and_undo_range() {
+    let original = "\\documentclass{article}\r\n\\pagestyle{empty}\r\n\\begin{document}\r\nBefore.\r\n\r\nQuiet text.\r\n\r\nAfter.\r\n\\end{document}\r\n";
+    let erased = "Quiet text.";
+    let changed = original.replace(erased, "");
+    let file_name = "main.tex";
+    let projection = EditorProjection::new(original);
+    let start = original.find(erased).unwrap();
+    let anchor = projection.editor_offset(start).unwrap();
+    let head = projection.editor_offset(start + erased.len()).unwrap();
+    let mut fixture = Fixture::new(original);
+    prepare_test_verifier(&mut fixture);
+    let path = fixture.root.join("project/main.tex").to_string_lossy().into_owned();
+    let backend = &fixture.backend;
+    let project = backend.open_project_with_profile(Some(path.clone()), Some(ProjectProfile {
+        schema: 1, main: file_name.into(), engine: "pdflatex".into(),
+    })).unwrap();
+    let id = &project.id;
+    let baseline = backend.compile_document(id, 0, None, None, 1).unwrap();
+    let build = backend.layout_build(&baseline.build_id).unwrap();
+    let inspection = backend.inspect_layout(&build, None, &Cancellation::default()).unwrap();
+    let glyph = inspection.view.glyphs.iter().find(|glyph| glyph.text=="Q").unwrap();
+    let request: ObjectEditRequest = serde_json::from_value(json!({
+        "sources":project.sources, "main":file_name, "file":file_name,
+        "action":"delete_plain_range", "id":"delete-entire-paragraph", "expected":erased,
+        "selection":[anchor,head], "content":"", "plain":true,
+        "inline_origin":{"page":glyph.page+1,"x":glyph.bounds.x,"y":glyph.bounds.y+glyph.bounds.height/2.0},
+    })).unwrap();
+    let plan = visual::plan_object_edit(request.clone()).unwrap();
+    assert_eq!(plan.sources, sources(&changed));
+    let prepared = backend.document_prepare_visual(
+        id, 0, plan.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
+    ).unwrap();
+    let result = backend.compile_document(id, 0, Some(&prepared.token), None, 2).unwrap();
+    assert!(result.verification_eligible);
+    backend.document_selection(id, 0, file_name.into(), head, anchor, Vec::new()).unwrap();
+    let edited = backend.document_commit(id,&prepared.token,&result.build_id).unwrap();
+    backend.save_document(id, edited.revision).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+    let reopened = backend.open_project(Some(path.clone())).unwrap();
+    assert_eq!(reopened.sources, sources(&changed));
+    let undone = backend.document_history(id, edited.revision, false).unwrap();
+    let selection = undone.selection.unwrap();
+    assert_eq!((selection.file.as_str(),selection.anchor,selection.head),(file_name,head,anchor));
+    backend.save_document(id, undone.revision).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+}
+
+#[test]
+#[ignore = "requires installed pdfLaTeX and the pinned Windows verifier"]
+fn verified_paragraph_delete_real_engine_workflow_across_two_physical_pages() {
+    let original = concat!(
+        "\\documentclass{article}\r\n\\pagestyle{empty}\r\n",
+        "\\setlength{\\textheight}{44pt}\r\n\\setlength{\\parskip}{3pt}\r\n",
+        "\\begin{document}\r\nAlpha opens.\r\n\r\nBravo next.\r\n\r\n",
+        "Quiet tail\r\n\r\nhead Quiet stays.\r\n\r\nRemain unchanged.\r\n\\end{document}\r\n",
+    );
+    let erased = "tail\r\n\r\nhead ";
+    let changed = original.replace(erased, "");
+    let start = original.find(erased).unwrap();
+    let p = EditorProjection::new(original);
+    let selection = [p.editor_offset(start).unwrap(),p.editor_offset(start+erased.len()).unwrap()];
+    let mut fixture = Fixture::new(original);
+    prepare_test_verifier(&mut fixture);
+    let path = fixture.root.join("project/main.tex");
+    let backend = &fixture.backend;
+    let project = backend.open_project_with_profile(Some(path.to_string_lossy().into_owned()), Some(ProjectProfile {
+        schema: 1, main: "main.tex".into(), engine: "pdflatex".into(),
+    })).unwrap();
+    let id = &project.id;
+    let baseline = backend.compile_document(id, 0, None, None, 1).unwrap();
+    let build = backend.layout_build(&baseline.build_id).unwrap();
+    let inspection = backend.inspect_layout(&build, None, &Cancellation::default()).unwrap();
+    assert_eq!(inspection.view.pages.len(),2);
+    let first = inspection.view.glyphs.iter().find(|glyph| glyph.text=="Q" && glyph.page==0).unwrap();
+    assert!(inspection.view.glyphs.iter().any(|glyph| glyph.text=="Q" && glyph.page==1));
+    let request: ObjectEditRequest = serde_json::from_value(json!({
+        "sources":project.sources, "main":"main.tex", "file":"main.tex",
+        "action":"delete_plain_range", "id":"join-page-paragraphs", "expected":erased, "selection":selection,
+        "content":"Quiet Quiet stays.", "plain":true,
+        "inline_origin":{"page":1,"delete_end_page":2,
+            "x":first.bounds.x,"y":first.bounds.y+first.bounds.height/2.0},
+    })).unwrap();
+    let plan = visual::plan_object_edit(request.clone()).unwrap();
+    assert_eq!(plan.sources, sources(&changed));
+    let mut wrong = request.clone();
+    wrong.inline_origin.as_mut().unwrap().delete_end_page=Some(3);
+    assert!(visual::plan_object_edit(wrong).is_err());
+    let prepared = backend.document_prepare_visual(
+        id, 0, plan.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
+    ).unwrap();
+    let result = backend.compile_document(id, 0, Some(&prepared.token), None, 2).unwrap();
+    assert!(result.verification_eligible);
+    let edited = backend.document_commit(id,&prepared.token,&result.build_id).unwrap();
+    backend.save_document(id,edited.revision).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+    let undone = backend.document_history(id,edited.revision,false).unwrap();
+    backend.save_document(id,undone.revision).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+}
+
+#[test]
+fn paragraph_order_proof_distinguishes_equal_counts_in_a_different_order() {
+    let profile = |runs: &[&str]| {
+        let mut counts = BTreeMap::new();
+        let mut order = Some(Sha256::new());
+        for run in runs {
+            record_outside_text(&mut counts, &mut order, (*run).to_owned());
+        }
+        (counts, order.unwrap().finalize())
+    };
+    let (before_counts, before_order) = profile(&["Alpha", "Beta", "Alpha"]);
+    let (after_counts, after_order) = profile(&["Alpha", "Alpha", "Beta"]);
+    assert_eq!(before_counts, after_counts);
+    assert_ne!(before_order, after_order);
+    assert_eq!(before_order, profile(&["Alpha\n", "Beta ", "Alpha"]).1);
+    assert_eq!(before_order, profile(&["Al", "pha B", "etaAl", "pha"]).1);
+}
+
+#[test]
+#[ignore = "requires installed TeX engines and the pinned Windows verifier"]
+fn remove_one_rendered_image_reference_real_engine_workflow_preserves_caption_and_shared_asset() {
+    let original = "\\documentclass{article}\r\n\\usepackage{graphicx}\r\n\\pagestyle{empty}\r\n\\begin{document}\r\n\\begin{figure}[htbp]\r\n  \\includegraphics[width=2cm]{image.png}\r\n  \\caption{Keep this caption.}\r\n\\end{figure}\r\nKeep the second use.\r\n\r\n\\includegraphics[width=1cm]{image.png}\r\n\\end{document}\r\n";
+    let changed = original.replace(r"\includegraphics[width=2cm]{image.png}", "");
+    let image = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x08, 0x02, 0x00, 0x00, 0x00, 0x16, 0xe3, 0x21, 0x70, 0x00, 0x00, 0x00, 0x10, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xb0, 0xab, 0x08, 0x62, 0x88, 0x98, 0x91, 0x0a, 0x00, 0x08, 0xc1, 0x02, 0x5e, 0xfa, 0xbe, 0x1e, 0xe4, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82];
+    for engine in ["pdflatex", "xelatex", "lualatex"] {
+        let mut fixture = Fixture::new(original);
+        prepare_test_verifier(&mut fixture);
+        let file = fixture.root.join("project/main.tex");
+        let asset = fixture.root.join("project/image.png");
+        fs::write(&asset, image).unwrap();
+        let backend = &fixture.backend;
+        let project = backend.open_project_with_profile(Some(file.to_string_lossy().into_owned()),
+            Some(ProjectProfile { schema: 1, main: "main.tex".into(), engine: engine.into() })).unwrap();
+        let id = &project.id;
+        let baseline = backend.compile_document(id, 0, None, None, 1).unwrap();
+        let control = crate::service::adapters::describe(original).unwrap().into_iter()
+            .find(|control| control.removable_image == Some(true)).unwrap();
+        let request = crate::service::AdapterRequest {
+            sources: project.sources, main: "main.tex".into(), file: "main.tex".into(),
+            expected_source: original.into(), control: Some(control.id), selection: None,
+            key: "remove_image_reference".into(), value: String::new(),
+        };
+        let plan = crate::service::plan_adapter(request.clone()).unwrap();
+        assert_eq!(plan.sources, sources(&changed));
+        let prepared = backend.document_prepare_visual(
+            id, 0, plan.sources, &baseline.build_id, Some(VisualOperation::Adapter { request }),
+        ).unwrap();
+        let result = backend.compile_document(id, 0, Some(&prepared.token), None, 2)
+            .unwrap_or_else(|error| panic!("{engine} image reference: {error}"));
+        let committed = backend.document_commit(id, &prepared.token, &result.build_id).unwrap();
+        backend.save_document(id, committed.revision).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), changed);
+        assert_eq!(fs::read(&asset).unwrap(), image);
+        let undone = backend.document_history(id, committed.revision, false).unwrap();
+        backend.save_document(id, undone.revision).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+        assert_eq!(fs::read(&asset).unwrap(), image);
+    }
+}
+
+#[test]
+fn image_removal_refuses_a_size_change_to_the_remaining_image() {
+    let before = BTreeMap::from([((100, 200), 1), ((300, 400), 1)]);
+    assert!(removes_one_image(&before, &BTreeMap::from([((100, 200), 1)])));
+    assert!(!removes_one_image(&before, &BTreeMap::from([((105, 200), 1)])));
+    assert!(!removes_one_image(&before, &BTreeMap::new()));
 }

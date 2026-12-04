@@ -62,3 +62,11 @@ test('direct PDF text plans can change only the selected source file',()=>{
     {...plan,operation:'wrap'},
   ])assert.throws(()=>acceptWorkspaceReply('plan_text_object',args,bad),WorkspaceProtocolError);
 });
+
+test('only an eligible image control can offer source reference removal',()=>{
+  const args={source:'\\includegraphics[width=2cm]{image.png}\n\\vspace{2mm}'};
+  const [image]=structuredClone(wire.adapter_controls);
+  assert.equal(acceptWorkspaceReply('describe_adapters',args,[image])[0].removable_image,true);
+  for(const bad of [{...image,kind:'spacing'},{...image,reason:'Unsupported'},{...image,removable_image:false}])
+    assert.throws(()=>acceptWorkspaceReply('describe_adapters',args,[bad]),WorkspaceProtocolError);
+});

@@ -17,6 +17,7 @@ pub struct Control {
     pub line: usize,
     pub parameters: Vec<Parameter>,
     pub reason: Option<String>,
+    pub removable_image: bool,
 }
 #[derive(Clone)]
 enum Slot {
@@ -35,6 +36,7 @@ enum Slot {
 struct Parsed {
     control: Control,
     slots: Vec<Slot>,
+    command: Range<usize>,
 }
 
 pub(super) fn optional(s: &str, at: usize) -> Result<Option<(Range<usize>, usize)>> {
@@ -247,8 +249,10 @@ fn scan(source: &str) -> Vec<Parsed> {
                         line: line(start),
                         parameters,
                         reason,
+                        removable_image: cmd == r"\includegraphics" && is_removable_image(source, start..next),
                     },
                     slots,
+                    command: start..next,
                 });
                 i = next;
             }
@@ -261,8 +265,10 @@ fn scan(source: &str) -> Vec<Parsed> {
                         line: line(start),
                         parameters: vec![],
                         reason: Some(reason),
+                        removable_image: false,
                     },
                     slots: vec![],
+                    command: start..end,
                 });
                 // A malformed braced/optional argument has no trustworthy end.
                 // Do not repeatedly rescan the rest of a large incomplete file.
@@ -283,6 +289,29 @@ pub fn describe(source: &str) -> Vec<Control> {
     scan(source).into_iter().map(|p| p.control).collect()
 }
 
+// Deletion has a narrower source scope than resizing. Removing a standalone
+// local raster reference must never remove surrounding text or TeX options.
+fn is_removable_image(source: &str, range: Range<usize>) -> bool {
+    let prefix = source[..range.start].rsplit('\n').next().unwrap_or_default();
+    let suffix = source[range.end..].split('\n').next().unwrap_or_default().trim();
+    let command = &source[range.clone()];
+    if !prefix.trim_start_matches([' ', '\t', '\u{feff}']).is_empty()
+        || (!suffix.is_empty() && !suffix.starts_with('%'))
+        || command.contains(['\n', '\r', '%'])
+    {
+        return false;
+    }
+    let end = range.start + r"\includegraphics".len();
+    let after = end + usize::from(source.as_bytes().get(end) == Some(&b'*'));
+    let Ok(options) = optional(source, after) else { return false };
+    let Ok((asset, _)) = argument(source, options.as_ref().map_or(after, |slot| slot.1)) else { return false };
+    let asset = &source[asset];
+    let extension = asset.rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase());
+    matches!(extension.as_deref(), Some("png" | "jpg" | "jpeg"))
+        && asset.bytes().all(|ch| ch.is_ascii_alphanumeric() || b"/._-".contains(&ch))
+        && asset.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
 /// One explicit parameter change. `expected` is the complete canonical file.
 pub fn apply(source: &str, expected: &str, id: usize, key: &str, value: &str) -> Result<String> {
     if source != expected {
@@ -295,6 +324,14 @@ pub fn apply(source: &str, expected: &str, id: usize, key: &str, value: &str) ->
     let parsed = parsed.swap_remove(id);
     if let Some(reason) = parsed.control.reason {
         return Err(reason);
+    }
+    if key == "remove_image_reference" {
+        if !parsed.control.removable_image || !value.is_empty() {
+            return Err("Choose a standalone local PNG or JPEG reference to remove.".into());
+        }
+        let mut result = source.to_owned();
+        result.replace_range(parsed.command, "");
+        return Ok(result);
     }
     let index = parsed
         .control
@@ -667,5 +704,28 @@ mod tests {
             .contains("\\usepackage{graphicx}"));
         assert!(insert_image(source, source, 0, "images/x.png").is_err());
         assert!(insert_image(source, source, at, "images/../secret.png").is_err());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn remove_only_the_named_standalone_image_use_and_preserve_source_separators() {
+    let original = "\\begin{figure}\r\n  \\includegraphics[width=2cm]{images/a.png} % Keep this note\r\n  \\caption{Keep this caption.}\r\n\\end{figure}\r\n\\includegraphics{images/a.png}\r\n";
+    let images: Vec<_> = describe(original).into_iter().filter(|control| control.kind == "image").collect();
+    assert!(images[0].removable_image);
+    assert!(images[1].removable_image);
+    let changed = apply(original, original, images[0].id, "remove_image_reference", "").unwrap();
+    assert_eq!(changed, original.replace(r"\includegraphics[width=2cm]{images/a.png}", ""));
+    assert!(apply(original, "", images[0].id, "remove_image_reference", "").is_err());
+    for unsupported in [
+        r"Before \includegraphics{image.png}",
+        r"\includegraphics{../outside.png}",
+        r"\includegraphics{other.pdf}",
+        r"\includegraphics{\sharedFigure}",
+        r"\includegraphics{image.png} after",
+    ] {
+        let controls = describe(unsupported);
+        assert!(!controls[0].removable_image, "{unsupported}");
+        assert!(apply(unsupported, unsupported, controls[0].id, "remove_image_reference", "").is_err());
     }
 }

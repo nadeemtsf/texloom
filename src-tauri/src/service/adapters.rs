@@ -17,6 +17,9 @@ pub struct AdapterControl {
     pub line: usize,
     pub parameters: Vec<AdapterParameter>,
     pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typegen", ts(optional))]
+    pub removable_image: Option<bool>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50,6 +53,7 @@ pub fn describe(source: &str) -> Result<Vec<AdapterControl>> {
             label: c.label,
             line: c.line,
             reason: c.reason,
+            removable_image: c.removable_image.then_some(true),
             parameters: c
                 .parameters
                 .into_iter()

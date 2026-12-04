@@ -132,7 +132,7 @@ export type EncodingChoice = { file: string, encoding: string, sha256: string, }
 
 export type AdapterRequest = { sources: { [key in string]?: string }, main: string, file: string, expected_source: string, control: number | null, selection: [number, number] | null, key: string, value: string, };
 
-export type AdapterControl = { id: number, kind: string, label: string, line: number, parameters: Array<AdapterParameter>, reason: string | null, };
+export type AdapterControl = { id: number, kind: string, label: string, line: number, parameters: Array<AdapterParameter>, reason: string | null, removable_image?: boolean, };
 
 export type AdapterParameter = { key: string, label: string, value: string, reason: string | null, };
 
@@ -156,7 +156,7 @@ export type VisualOperation = { "kind": "adapter", request: AdapterRequest, } | 
 
 export type InlineFormat = { start: number, end: number, style: string, };
 
-export type InlineOrigin = { page: number, x: number, y: number, literal_punctuation?: boolean, };
+export type InlineOrigin = { page: number, x: number, y: number, literal_punctuation?: boolean, delete_end_page?: number, };
 
 export type InlineFlowView = { file: string, primary: InlineRangeView, paragraphs: Array<InlineRangeView>, };
 
@@ -321,7 +321,7 @@ export interface WorkspaceReplies {
   document_prepare: { token: string, revision: number, };
   inline_flows: Array<{ file: string, primary: InlineRangeView, paragraphs: Array<InlineRangeView>, }>;
   inline_glyphs: { build_id: string, page: number, glyphs: Array<InlineGlyph>, };
-  describe_adapters: Array<{ id: number, kind: string, label: string, line: number, parameters: Array<AdapterParameter>, reason: string | null, }>;
+  describe_adapters: Array<{ id: number, kind: string, label: string, line: number, parameters: Array<AdapterParameter>, reason: string | null, removable_image?: boolean, }>;
   plan_adapter: { sources: { [key in string]?: string }, file: string, };
   plan_text_object: { sources: { [key in string]?: string }, object_id: string, file: string, operation: string, };
   describe_text_edit: { runs: Array<LiteralRunView>, protected: Array<string>, spacing: Array<SpacingView>, };

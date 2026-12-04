@@ -29,7 +29,7 @@ import {validateSelectionProbe} from './core/selection-proof.js';
 import {bidiCaretAtOffset,bidiCaretAtX,moveBidiCaret} from './core/bidi-geometry.js';
 import {bindBidiPage,buildInlineIndex,findBidiCandidates,findInlineFlow,findSplitBullet,insertedAtInlineChange,isRTLLine,precedingBullet} from './core/inline-text.js';
 import {InlineSurface,inlineSelectionMark} from './core/inline-surface.js';
-import {inlineRangeParts,moveRangeHead,moveRangeRow,moveRangeWord,rangePointAtRow,reprojectRangePoint} from './core/inline-range.js';
+import {exactPdfParagraph,extendPlainParagraphDelete,inlineRangeParts,literalPdfHistoryRange,moveRangeHead,moveRangeRow,moveRangeWord,planAdjacentPdfDelete,planPlainParagraphDelete,rangePointAtRow,reprojectRangePoint} from './core/inline-range.js';
 import {createWorkspaceInvoke} from './core/workspace-protocol.js';
 import {ProjectControls,renderProjectRecents} from './core/project-controls.js';
 import {HomeLauncher} from './core/home-launcher.js';
@@ -82,7 +82,7 @@ const state={
   recovery:null,restoredDirty:false,
   busy:false,pending:false,previewZooming:false,zoom:0,mode:'inline',compileTimer:null,renderSerial:0,renderAbort:null,dialog:null,compileApproved:false
 };
-let inlineEditContext=null,inlineTransaction=null,pdfTextRange=null;
+let inlineEditContext=null,inlineTransaction=null,pdfTextRange=null,pdfHistorySelection=null;
 let inlineSessions=new Set();
 const projectSessions=new ProjectSessions();
 let closingTabs=false,closingProjectTab=false;
@@ -281,6 +281,13 @@ async function openLayoutControls(){
         input.disabled=apply.disabled=!!(control.reason||parameter.reason);input.title=parameter.reason||(parameter.key==='factor'?'Line spacing multiplier between 0.5 and 3.':'Examples: 35mm, 2cm, 0.5\\linewidth');
         apply.onclick=()=>applyLayoutControl(context,{control:control.id,key:parameter.key,value:input.value,selection:null});
         row.append(label,input,apply);group.append(row);
+      }
+      if(control.removable_image){
+        const remove=document.createElement('button');
+        remove.type='button';remove.textContent='Remove image reference';
+        remove.title='Remove this use from the document and keep the image file.';
+        remove.onclick=()=>applyLayoutControl(context,{control:control.id,key:'remove_image_reference',value:'',selection:null});
+        group.append(remove);
       }
       const show=document.createElement('button');show.type='button';show.textContent='Show source';show.onclick=()=>{$('controls-dialog').close();editor.setPosition({lineNumber:control.line,column:1});editor.revealLineInCenter(control.line);editor.focus()};group.append(show);
       $('controls-list').append(group);
@@ -783,14 +790,24 @@ async function prepareResult(result,workerStartup,sources=state.sources,policy=n
       for(const page of priority)await view.loadDirectionalPage(page);
     }
   }
-  if(view.lazy&&inlinePublicationKinds.has(policy?.kind)){
-    try{
+  try{
+    if(policy?.deleteEndPage&&policy.text.trim()){
+      view.verifiedInlineDeletion=exactPdfParagraph(view.inlineIndex,policy.file,policy.start,policy.text);
+      if(!view.verifiedInlineDeletion)
+        throw Error('The joined paragraph could not be matched to its unchanged source position.');
+    }
+    if(policy?.emptyPlainParagraph&&policy.caretAfter!==null){
+      const position=policy.caretAfter;
+      view.caretAfterDeletion=literalPdfHistoryRange(view.inlineIndex,
+        {file:policy.file,anchor:position,head:position})?.head;
+    }
+    if(view.lazy&&inlinePublicationKinds.has(policy?.kind)){
       const target=policy.kind==='inline-list-split'?findSplitBullet(view,policy).entry:
         view.inlineIndex.bySource.get(policy.file)?.get(policy.start);
-      await view.ensurePage(target?.page??Math.min(policy.page,view.pageCount));
-    }catch(error){
-      view.dispose();await view.pdf.destroy();throw error;
+      await view.ensurePage(view.caretAfterDeletion?.entry.page??view.verifiedInlineDeletion?.entry.page??target?.page??Math.min(policy.page,view.pageCount));
     }
+  }catch(error){
+    view.dispose();await view.pdf.destroy();throw error;
   }
   return view;
 }
@@ -945,6 +962,11 @@ async function compile(reason='manual'){
               state.client===client&&state.buildEpoch===epoch&&state.revision===revision&&
               document.activeElement===focusAfterClose&&!inlineEditContext&&fresh())
             restorePdfSelection(selection);
+          if(published===state.view&&fresh())void restorePdfHistorySelection();
+          else if(pdfHistorySelection?.client===client&&pdfHistorySelection.identity===sessionIdentity(state)){
+            pdfHistorySelection.controller.abort();
+            pdfHistorySelection=null;
+          }
         }else if(destination)destination.busy=false;
       }finally{selectionAbort.abort();settled()}
     }
@@ -958,7 +980,7 @@ function finishJob(){
     else scheduleCompile();
   }
 }
-async function commitSources(sources,{file=state.file,policy=null,operation=null,expectedIdentity=sessionIdentity(state),trace=null}={}){
+async function commitSources(sources,{file=state.file,policy=null,operation=null,expectedIdentity=sessionIdentity(state),trace=null,historySelection=null}={}){
   if(!fresh()||sessionIdentity(state)!==expectedIdentity)return toast('Compile the latest source before applying this edit.');
   const client=state.client,baseRevision=client.snapshot.revision;
   let nativeCandidate=null,prepared=null,committed=false,commitAttempted=false;
@@ -971,6 +993,10 @@ async function commitSources(sources,{file=state.file,policy=null,operation=null
     prepared=candidate.prepared;
     if(sessionIdentity(state)!==expectedIdentity)throw new StaleCandidate();
     state.mutating=true;editorReadOnly();updateControls();
+    if(historySelection){
+      await client.selection(historySelection.file,historySelection.anchor,historySelection.head);
+      if(sessionIdentity(state)!==expectedIdentity)throw new StaleCandidate();
+    }
     commitAttempted=true;
     await client.commit(nativeCandidate.token,candidate.result.build_id);
     committed=true;
@@ -1021,21 +1047,22 @@ async function commitSources(sources,{file=state.file,policy=null,operation=null
     }
   }
 }
-async function textOperation(selection,{dx,dy,content,literalEdits,spacingEdits,plain=false,detach=false,inlinePolicy=null,inlineFormat=null}={},trace=diagnostics.begin('text-edit')){
+async function textOperation(selection,{dx,dy,content,literalEdits,spacingEdits,plain=false,detach=false,inlinePolicy=null,inlineFormat=null,historySelection=null}={},trace=diagnostics.begin('text-edit')){
   if(!fresh()){trace?.finish('refused');return toast('Compile the current source before changing the canvas.')}
   if(selection.kind==='source'&&state.sources[selection.file]!==selection.expected_source){trace?.finish('stale');return toast('That source selection changed. Select it again.')}
   const identity=sessionIdentity(state),id=selection.kind==='object'?selection.id:'text-'+crypto.randomUUID().slice(0,8);
   if((literalEdits||spacingEdits)&&!literalEdits?.length&&!spacingEdits?.length){trace?.finish('refused');return true}
   const isEdit=content!==undefined||literalEdits!==undefined||spacingEdits!==undefined||inlineFormat!==null;
   const direct=selection.kind==='source';
-  const action=inlinePolicy?.kind==='inline-list-split'?'split_bullet_item':inlinePolicy?.kind==='inline-list-join'?'join_bullet_items':inlinePolicy?.kind==='inline-soft-break'?'insert_inline_soft_break':inlinePolicy?'edit_plain_flow':detach?'detach':direct?(isEdit?'replace_source':'move_source'):isEdit?'edit':'move';
+  const action=inlinePolicy?.exactDelete?'delete_plain_range':inlinePolicy?.kind==='inline-list-split'?'split_bullet_item':inlinePolicy?.kind==='inline-list-join'?'join_bullet_items':inlinePolicy?.kind==='inline-soft-break'?'insert_inline_soft_break':inlinePolicy?'edit_plain_flow':detach?'detach':direct?(isEdit?'replace_source':'move_source'):isEdit?'edit':'move';
   let accepted=false;
   try{
     const request={sources:clone(state.sources),main:state.project.main,file:selection.file,
       action,id,selection:selection.kind==='source'?[selection.start,selection.end]:null,
       expected:selection.content,
       inline_origin:inlinePolicy?{page:inlinePolicy.page,x:inlinePolicy.line.x,y:inlinePolicy.line.baseline-inlinePolicy.line.height*0.35,
-        ...(selection.literalPunctuation?{literal_punctuation:true}:{})}:null,
+        ...(selection.literalPunctuation?{literal_punctuation:true}:{}),
+        ...(inlinePolicy.deleteEndPage?{delete_end_page:inlinePolicy.deleteEndPage}:{})}:null,
       ...(inlineFormat?{inline_format:inlineFormat}:{}),
       dx:dx??selection.dx??0,dy:dy??selection.dy??0,content:content??null,literal_edits:literalEdits??null,spacing_edits:spacingEdits??null,plain};
     const plan=await invoke('plan_text_object',{request});
@@ -1059,7 +1086,7 @@ async function textOperation(selection,{dx,dy,content,literalEdits,spacingEdits,
       }
     }
     const ok=await commitSources(plan.sources,{file:plan.file,expectedIdentity:identity,
-      operation:{kind:'text',request},trace,policy});
+      operation:{kind:'text',request},trace,policy,historySelection});
     accepted=!!ok;
     if(ok&&!detach&&!direct)canvas.selectObject(id,{record:false});
     const view=state.view;trace?.finish(ok?'published':'refused',{paint:!!ok&&!view.lazy,isCurrent:()=>state.view===view&&fresh()});
@@ -1287,8 +1314,19 @@ function showEditor(title,value,plain,locked=false){
   positionTextEditor();
 }
 async function undo(redo=false){
-  if(inlineEditContext&&!await finishInlineEdit())return;
-  if(!canUseHistory())return;
+  pdfHistorySelection?.controller.abort();
+  pdfHistorySelection=null;
+  const restore=inlineEditContext&&document.activeElement===inlineEditContext.surface.element&&$('auto').checked;
+  const controller=restore?new AbortController():null;
+  if(controller){
+    const cancel=()=>controller.abort(),signal=controller.signal;
+    document.addEventListener('pointerdown',cancel,{capture:true,signal});
+    document.addEventListener('wheel',cancel,{capture:true,passive:true,signal});
+    document.addEventListener('keydown',cancel,{capture:true,signal});
+    window.addEventListener('blur',cancel,{signal});
+  }
+  if(inlineEditContext&&!await finishInlineEdit()){controller?.abort();return}
+  if(!canUseHistory()){controller?.abort();return}
   preliminary?.clear();
   state.mutating=true;editorReadOnly();updateControls();
   try{
@@ -1305,12 +1343,50 @@ async function undo(redo=false){
       });
       state.suppress=true;editor.setSelections(selections);state.suppress=false;
       editor.revealPositionInCenter(model.getPositionAt(snapshot.selection.head));
+      if(controller&&!controller.signal.aborted&&!snapshot.selection.secondary?.length)
+        pdfHistorySelection={controller,source:snapshot.selection,identity:sessionIdentity(state),
+          client:state.client,focus:document.activeElement};
     }
-  }catch(error){syncFailed(error)}finally{state.mutating=false;editorReadOnly();updateControls()}
+  }catch(error){syncFailed(error)}finally{
+    if(pdfHistorySelection?.controller!==controller)controller?.abort();
+    state.mutating=false;editorReadOnly();updateControls();
+  }
 }
+
+async function restorePdfHistorySelection(){
+  const restore=pdfHistorySelection,view=state.view;
+  if(!restore)return;
+  const current=()=>pdfHistorySelection===restore&&!restore.controller.signal.aborted&&fresh()&&
+    state.view===view&&state.client===restore.client&&sessionIdentity(state)===restore.identity&&
+    state.mode==='inline'&&!homeLauncher.onHome&&document.activeElement===restore.focus;
+  try{
+    if(!current())return;
+    const {inlineIndex:index}=view;
+    const saved=literalPdfHistoryRange(index,restore.source);
+    if(!saved)return;
+    const head=reprojectRangePoint(index,saved.head),anchor=reprojectRangePoint(index,saved.anchor);
+    if(!anchor||!head)return;
+    const page=head.row.line.page??head.entry.page;
+    if(view.lazy)await view.ensurePage(page);
+    if(!current()||!focusMappedPdfPoint(head,{reveal:anchor.entry===head.entry}))return;
+    const context=inlineEditContext;
+    if(context?.entry!==head.entry)return;
+    if(anchor.entry!==head.entry||anchor.entry.multiPage){
+      paintPdfTextRange(context,anchor,head,saved.range);
+    }else{
+      context.surface.select(head.offset,head.row,anchor.offset);
+      context.surface.drawSelection();
+    }
+  }catch{/* Keep the source selection if the view changed during repaint. */}
+  finally{
+    if(pdfHistorySelection===restore)pdfHistorySelection=null;
+    restore.controller.abort();
+  }
+}
+
 function isPdfSelectionOnly(entry){return !!(entry.multiPage||entry.readOnly)}
 function inlineDirty(context){
-  return !!(context.pendingJoin||context.pendingSplit||context.surface.value!==context.entry.text);
+  return !!(context.pendingJoin||context.pendingSplit||context.pendingAdjacentDelete||context.surface.value!==context.entry.text);
 }
 function hasInlineDrafts(){
   return !!inlineTransaction||[...inlineSessions].some(inlineDirty);
@@ -1388,7 +1464,7 @@ function openInlineEdit(line,page,x,{extend=false,drag=false,word=false,vertical
         surface.select(lastSelection.head,surface.rowAt(lastSelection.head),lastSelection.anchor);
       if(!pdfTextRange)surface.drawSelection();
     };
-    node.onbeforeinput=event=>{if(selectionOnly||pdfTextRange?.owner===context)event.preventDefault()};
+    node.onbeforeinput=event=>{if(selectionOnly||context.pendingAdjacentDelete||pdfTextRange?.owner===context)event.preventDefault()};
     node.oninput=event=>{
       if(pdfTextRange?.owner===context||context.virtualComposition){
         if(!event.isComposing&&!context.composing)restoreVirtualDraft();
@@ -1396,6 +1472,13 @@ function openInlineEdit(line,page,x,{extend=false,drag=false,word=false,vertical
       }
       surface.verticalX=null;
       surface.refresh();
+      if(surface.value===context.entry.text)context.pendingPlainDelete=null;
+      else if(context.pendingPlainDelete&&!context.inFlight&&!event.isComposing&&!context.composing){
+        // Resolve repeat deletions against the caret when the draft changed,
+        // independent of where the user moves the caret before compilation.
+        context.pendingPlainDelete=extendPlainParagraphDelete(context.entry,context.pendingPlainDelete,
+          surface.value,surface.selection);
+      }
       if(surface.value.split('\n').length<=context.entry.text.split('\n').length){
         context.pendingSoftBreak=false;
         context.pendingSplit=null;
@@ -1780,15 +1863,117 @@ function pasteInlineText(event,context){
     toast('Texloom could not paste into this PDF passage.');
 }
 
+function deletePlainPdfText(event,context,selection,deletion){
+  event.preventDefault();
+  if(!fresh()||hasInlineDrafts())return toast('Wait for the current PDF edit to finish.');
+  const {surface,entry}=context;
+  context.pendingPlainDelete=deletion;
+  if(deletion.separator){
+    const {start,end}=deletion.separator;
+    surface.select(end,surface.rowAt(end),start);
+  }
+  surface.deleteSelection(deletion.joined===''?deletion.text:undefined);
+  if(surface.value!==deletion.text){
+    clearTimeout(context.timer);context.timer=null;
+    context.pendingPlainDelete=null;
+    const {page,scale}=surface;
+    surface.initialize(entry,scale);
+    surface.position(page,entry,scale,surfaceElements.scroller);
+    surface.select(selection.head,surface.rowAt(selection.head),selection.anchor);
+    surface.drawSelection();
+    return toast('The PDF selection could not be deleted.');
+  }
+  queueInlineEdit(context);
+}
+
+function queueAdjacentPdfDelete(event,context){
+  if(event.key!=='Backspace'&&event.key!=='Delete'||event.shiftKey||event.metaKey||event.altKey)return false;
+  if(context.pendingAdjacentDelete){
+    event.preventDefault();
+    return true;
+  }
+  const {entry,surface}=context,selected=pdfTextRange?.owner===context?pdfTextRange:null;
+  const own=surface.selection;
+  if(!selected&&!own)return false;
+  const anchor=selected?.anchor??{entry,offset:own.anchor},head=selected?.head??{entry,offset:own.head};
+  const index=state.view?.inlineIndex;
+  if(!index||!fresh()||hasInlineDrafts())return false;
+  const plan=planAdjacentPdfDelete(index,{anchor,head},{key:event.key,word:event.ctrlKey});
+  if(!plan)return false;
+  event.preventDefault();
+  context.pendingAdjacentDelete={...plan,view:state.view,identity:sessionIdentity(state)};
+  if(!$('auto').checked)toast('Choose Compile or Save to apply the pending PDF deletion.');
+  queueInlineEdit(context);
+  updateControls();
+  return true;
+}
+
+async function commitAdjacentPdfDelete(context,automatic){
+  const pending=context.pendingAdjacentDelete;
+  if(automatic&&!$('auto').checked)return false;
+  if(pending.view!==state.view||pending.identity!==sessionIdentity(state)||!fresh()){
+    context.pendingAdjacentDelete=null;
+    context.error='The source changed. Select the range again.';
+    updateControls();
+    return false;
+  }
+  const {entry,deletion}=pending;
+  const policy={kind:'inline-text',file:entry.file,page:entry.page,line:deletion.line,
+    start:deletion.endPage?deletion.proofStart:entry.start,text:deletion.endPage?deletion.joined:deletion.text,
+    exactDelete:true,deleteEndPage:deletion.endPage};
+  context.inFlight=true;
+  inlineTransaction=(async()=>{
+    if(!await textOperation(deletion.selection,{content:deletion.joined,plain:true,
+        inlinePolicy:policy,historySelection:deletion.history})){
+      context.pendingAdjacentDelete=null;
+      context.error='The selected deletion could not be verified.';
+      return false;
+    }
+    context.pendingAdjacentDelete=null;
+    const active=inlineEditContext===context&&document.activeElement===context.surface.element;
+    const delta=deletion.selection.start-deletion.selection.end;
+    for(const other of inlineSessions){
+      if(other===context)continue;
+      const previous=other.entry;
+      if(previous.file===entry.file&&previous.start<entry.end&&entry.start<previous.end){
+        if(!inlineDirty(other)&&!other.composing)closeInlineEdit(other);
+        else other.error='The deletion changed this passage. Your additional draft is still available.';
+        continue;
+      }
+      const start=previous.file===entry.file&&previous.start>=entry.end?previous.start+delta:previous.start;
+      rebindInlineContext(other,start,previous.text);
+    }
+    closeInlineEdit(context);
+    if(active){
+      const projected=state.view.verifiedInlineDeletion;
+      if(projected)focusMappedPdfPoint({entry:projected.entry,offset:projected.offset+deletion.caretInParagraph});
+      else{
+        const next=state.view.inlineIndex.bySource.get(entry.file)?.get(entry.start);
+        if(next)focusMappedPdfPoint({entry:next,offset:deletion.displayRange.start});
+      }
+    }
+    return true;
+  })().finally(()=>{inlineTransaction=null;context.inFlight=false;updateControls()});
+  return inlineTransaction;
+}
+
 function inlineKeydown(event,context){
   const vertical=event.key==='ArrowUp'||event.key==='ArrowDown';
-  if(!vertical||event.altKey||event.ctrlKey||event.metaKey)
+  if(!vertical||event.shiftKey||event.altKey||event.ctrlKey||event.metaKey)
     context.surface.verticalX=null;
   if(event.isComposing||context.composing)return;
   if(handlePdfRangeKey(event,context))return;
   const key=event.key.toLowerCase();
   const command=(event.ctrlKey||event.metaKey)&&!event.altKey;
   const workspaceCommand=command&&['s','enter','z','y'].includes(key);
+  if(context.pendingAdjacentDelete&&!context.inFlight&&(key==='escape'||command&&key==='z')){
+    event.preventDefault();
+    clearTimeout(context.timer);context.timer=null;
+    context.pendingAdjacentDelete=null;
+    updateControls();
+    return;
+  }
+  if(queueAdjacentPdfDelete(event,context))return;
   if(isPdfSelectionOnly(context.entry)&&!workspaceCommand&&(key==='backspace'||key==='delete'||key==='tab'||key==='enter'||
       command&&['b','i','u','v','x'].includes(key)||!command&&!event.altKey&&event.key.length===1)){
     if(key==='tab')return;
@@ -1886,6 +2071,12 @@ function inlineKeydown(event,context){
       void flushInlineEdit(context,null,{join});
       return;
     }
+  }
+  if((event.key==='Backspace'||event.key==='Delete')&&!event.shiftKey&&!event.metaKey&&!event.altKey){
+    const {surface,entry}=context,selection=surface.selection;
+    const deletion=selection&&surface.value===entry.text&&
+      planPlainParagraphDelete(entry,selection,{key:event.key,word:event.ctrlKey});
+    if(deletion){deletePlainPdfText(event,context,selection,deletion);return;}
   }
   if(event.key==='Tab'&&!event.ctrlKey&&!event.metaKey&&!event.altKey){
     event.preventDefault();
@@ -2003,6 +2194,18 @@ function restoreInlineCaret(context, original, editAt, target, targetAt, operati
   if(!active)previousFocus?.focus?.({preventScroll:true});
 }
 
+function rebindInlineContext(context,start,text){
+  const next=state.view.inlineIndex?.bySource.get(context.entry.file)?.get(start);
+  if(!next||next.text!==text){
+    context.error='The edited passage moved outside its mapped page. Your draft is still available.';
+    return;
+  }
+  const {surface}=context,page=state.view.pages.find(p=>p.number===next.page);
+  context.entry=next;
+  const activeRow=surface.adoptPage(page,next,state.view.scale,surfaceElements.scroller,{composing:context.composing});
+  if(activeRow)revealInlineRow(page,activeRow.line);
+}
+
 async function flushInlineEdit(context,format=null,{automatic=false,splitAt=null,join=null}={}){
   clearTimeout(context.timer);
   context.timer=null;
@@ -2011,12 +2214,21 @@ async function flushInlineEdit(context,format=null,{automatic=false,splitAt=null
   while(inlineTransaction)await inlineTransaction;
   if(!inlineSessions.has(context))return true;
   if(context.composing)return false;
+  if(context.pendingAdjacentDelete)return commitAdjacentPdfDelete(context,automatic);
   const entry=context.entry,draft=context.surface.value;
   const pendingSplit=context.pendingSplit,pendingJoin=context.pendingJoin;
   if(pendingSplit)splitAt=pendingSplit.at;
   if(pendingJoin)join=pendingJoin;
   const split=splitAt!==null,structure=split||join,deferred=!!(pendingSplit||pendingJoin);
-  const text=deferred?entry.text:draft;
+  const pendingDelete=context.pendingPlainDelete;
+  const candidateDelete=pendingDelete&&extendPlainParagraphDelete(entry,pendingDelete,draft,
+    context.surface.selection??context.lastSelection);
+  if(candidateDelete?.joined===''&&candidateDelete.text!==draft){
+    context.error='Undo the additional changes before applying the paragraph deletion. Your draft is still on the page.';
+    updateControls();return false;
+  }
+  const deletion=candidateDelete;
+  const text=deletion?.text??(deferred?entry.text:draft);
   const caretBase=pendingSplit?text.slice(0,splitAt)+'\n'+text.slice(splitAt):text;
   const caretBaseOffset=pendingSplit?splitAt+1:(split?splitAt:0);
   if(deferred){
@@ -2033,10 +2245,12 @@ async function flushInlineEdit(context,format=null,{automatic=false,splitAt=null
     context.error='The source changed. Your draft is still on the page.';updateControls();return false;
   }
   const cut=context.cutDraft===text;
-  const line=entry.rows[0].line;
+  const line=deletion?.line??entry.rows[0].line;
   const policy={kind:'inline-text',file:entry.file,page:entry.page,
     line:line.prefixLength?line:(line.originalLine||line),start:entry.start,text};
-  let content=format?undefined:text;
+  let content=format?undefined:(deletion?.joined??text);
+  if(deletion)policy.exactDelete=true;
+  if(deletion?.joined==='')Object.assign(policy,{emptyPlainParagraph:true,caretAfter:deletion.caretAfter});
   if(context.pendingSoftBreak)policy.kind='inline-soft-break';
   if(split){
     const left=text.slice(0,splitAt),right=text.slice(splitAt);
@@ -2051,11 +2265,14 @@ async function flushInlineEdit(context,format=null,{automatic=false,splitAt=null
   }
   context.inFlight=true;
   inlineTransaction=(async()=>{
-    if(!await textOperation(join?.selection||entry,{content,plain:true,inlinePolicy:policy,inlineFormat:format})){
+    if(!await textOperation(deletion?.selection||join?.selection||entry,{
+      content,plain:true,inlinePolicy:policy,inlineFormat:format,historySelection:deletion?.history
+    })){
       if(!format)context.error=cut?'Text copied. The cut could not be verified. Your draft is still on the page.':
         'Texloom could not verify this edit. Your draft is still on the page.';
       return false;
     }
+    if(context.pendingPlainDelete===pendingDelete)context.pendingPlainDelete=null;
     if(context.cutDraft===text)context.cutDraft=null;
     if(policy.kind==='inline-soft-break')context.pendingSoftBreak=false;
     if(deferred){context.pendingSplit=null;context.pendingJoin=null;}
@@ -2069,19 +2286,18 @@ async function flushInlineEdit(context,format=null,{automatic=false,splitAt=null
         else {joinedDraft=true;other.error='The bullet join completed. Your additional draft is still on the page.'}
         continue;
       }
-      if(other===context&&!text.trim()){
-        closeInlineEdit(other);continue;
-      }
-      const start=old.file===entry.file&&old.start>entry.start?old.start+delta:old.start;
-      const next=state.view.inlineIndex?.bySource.get(old.file)?.get(start);
-      if(!next||next.text!==(other===context?text:old.text)){
-        other.error='The edited passage moved outside its mapped page. Your draft is still available.';
+      if(other===context&&(policy.emptyPlainParagraph||!text.trim())){
+        if(other.surface.value!==draft){
+          other.error='The deletion completed. Your additional draft is still on the page.';
+          continue;
+        }
+        const active=document.activeElement===other.surface.element;
+        closeInlineEdit(other);
+        if(active&&state.view.caretAfterDeletion)focusMappedPdfPoint(state.view.caretAfterDeletion);
         continue;
       }
-      const surface=other.surface,page=state.view.pages.find(p=>p.number===next.page);
-      other.entry=next;
-      const activeRow=surface.adoptPage(page,next,state.view.scale,surfaceElements.scroller,{composing:other.composing});
-      if(activeRow)revealInlineRow(page,activeRow.line);
+      const start=old.file===entry.file&&old.start>entry.start?old.start+delta:old.start;
+      rebindInlineContext(other,start,other===context?text:old.text);
     }
     if(split)restoreInlineCaret(context,caretBase,caretBaseOffset,findSplitBullet(state.view,policy),0,'bullet split',{deferred});
     if(join)restoreInlineCaret(context,text,0,findInlineFlow(state.view,policy),join.first.text.length+1,'bullet join',{targetDraft:joinedDraft,deferred});
@@ -2279,7 +2495,7 @@ $('object-apply').onclick=()=>{const selection=state.objectSelection;if(!selecti
 for(const mode of ['select','inline','read']){
   $(mode+'-mode').onclick=async()=>{if(await finishInlineEdit())setMode(mode)};
 }
-for(const id of ['compile','zoom-in','zoom-out','fit']){
+for(const id of ['compile','undo','redo','zoom-in','zoom-out','fit']){
   $(id).addEventListener('mousedown',event=>{
     if(event.button===0&&document.activeElement===inlineEditContext?.surface.element&&hasCurrentPdfCaret())
       event.preventDefault();

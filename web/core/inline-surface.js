@@ -15,6 +15,7 @@ function simpleTextOffsets(element,value) {
   };
   for(const [index,block] of Array.from(element.childNodes).entries()){
     if(block.nodeName!=='DIV'||(index&&value[offset++]!=='\n'))return null;
+    if(block.childNodes.length===1&&block.firstChild.nodeName==='BR')offsets.set(block,offset);
     for(const child of block.childNodes){
       if(child.nodeName==='BR'&&block.childNodes.length===1)continue;
       if(child.nodeName==='SPAN'){
@@ -47,6 +48,21 @@ function selectionMarker(document,row,fromX,toX,scale,caret){
     return marker;
 }
 
+// Chromium may count a placeholder BR as another newline when a whole
+// editable block is cleared. Only project the block boundaries we authored.
+function paragraphDraftText(element){
+  const paragraphs=[];
+  for(const block of element.childNodes){
+    if(block.nodeName!=='DIV')return null;
+    for(const child of block.childNodes){
+      if(child.nodeName==='#text'||child.nodeName==='BR'&&block.childNodes.length===1)continue;
+      if(child.nodeName!=='SPAN'||!Array.from(child.childNodes).every(node=>node.nodeName==='#text'))return null;
+    }
+    paragraphs.push(block.textContent);
+  }
+  return paragraphs.join('\n');
+}
+
 // The browser owns the caret, IME, selection and keyboard editing. Keep each
 // logical break as an actual newline so Backspace can traverse styled spans.
 export class InlineSurface {
@@ -63,7 +79,10 @@ export class InlineSurface {
     element.addEventListener('input',this.invalidateTextOffsets,true);
     element.addEventListener('compositionstart',this.invalidateTextOffsets,true);
   }
-  get value() { return this.element.innerText.replace(/\r\n?/gu,'\n'); }
+  get value() {
+    return (this.paragraphDeletion?paragraphDraftText(this.element):null)??
+      this.element.innerText.replace(/\r\n?/gu,'\n');
+  }
   get selection() {
     const node=this.element,selection=node.ownerDocument.getSelection();
     if(!selection?.rangeCount||!node.contains(selection.focusNode)||!node.contains(selection.anchorNode))return null;
@@ -152,6 +171,7 @@ export class InlineSurface {
     literal(entry.text.length);
     if(!block.hasChildNodes())block.append(document.createElement('br'));
     this.textOffsets=null;
+    this.paragraphDeletion=false;
     node.replaceChildren(fragment);
   }
   dispose() {
@@ -295,8 +315,14 @@ export class InlineSurface {
     // browser's typing history (and replaces any active selection).
     return this.element.ownerDocument.execCommand('insertText',false,text);
   }
-  deleteSelection() {
-    return this.element.ownerDocument.execCommand('delete');
+  deleteSelection(expectedParagraphDraft){
+    const deleted=this.element.ownerDocument.execCommand('delete');
+    if(deleted&&expectedParagraphDraft!==undefined&&this.value!==expectedParagraphDraft&&
+        paragraphDraftText(this.element)===expectedParagraphDraft){
+      this.paragraphDeletion=true;
+      this.refresh();
+    }
+    return deleted;
   }
   // Rebind the editor to the accepted PDF layout. A newer draft or live
   // composition keeps its DOM and caret until that text has been verified.

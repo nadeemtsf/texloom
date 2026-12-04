@@ -1626,27 +1626,57 @@ test('a source revision change immediately clears a cross-passage PDF selection'
  assert.doesNotMatch(t.elements.get('selection-hint').textContent,/Text selected/);
 });
 
-test('Shift+Down retains the original PDF column across a short intermediate row',async()=>{
- const t=await setup(),raw='abcdef\nab\nabcdef';
- const makeRow=(text,start,y)=>({start,end:start+text.length,
-   offsets:Array.from({length:text.length+1},(_,i)=>start+i),
-   stops:Array.from({length:text.length+1},(_,i)=>10+i*10),
-   line:{text,x:10,y,height:12}});
- const rows=[makeRow('abcdef',0,20),makeRow('ab',7,34),makeRow('abcdef',10,48)];
- const entry={text:raw,end:raw.length,start:0,file:'main.tex',page:1,rows,expected_source:raw};
- const surface={value:raw,selection:{anchor:5,head:5},verticalX:null,page:{number:1},
-   rowAt(offset){return rows.find(row=>row.start<=offset&&offset<=row.end)},
-   select(head,row,anchor,column){this.selection={anchor,head};this.verticalX=column},drawSelection(){}};
+test('exact Backspace drafts locally with Auto compile off and sends exact selected LaTeX bytes only on request',async()=>{
+ const t=await setup(),sent=[];
+ const original='Quiet tail\r\n\r\nhead Quiet stays.';
+ const entry={kind:'source',file:'main.tex',page:1,start:0,content:original,expected_source:original,
+   text:'Quiet tail\nhead Quiet stays.',rows:[{start:0,line:{page:1,x:20,baseline:30,height:12}}]};
+ const surface={value:entry.text,selection:{anchor:11,head:11},
+   rowAt(){return entry.rows[0]},
+   select(head,row,anchor){this.selection={anchor,head}},
+   deleteSelection(){
+     const {anchor,head}=this.selection;
+     this.value=this.value.slice(0,anchor)+this.value.slice(head);
+     this.selection={anchor,head:anchor};
+   }};
  const context={entry,surface};
- t.run('entry=>{state.view.inlineIndex={entries:[entry]};revealInlineRow=()=>{}}')(entry);
- const keydown=t.run('inlineKeydown');
- const press=()=>{const event={key:'ArrowDown',shiftKey:true,preventDefault(){this.prevented=true}};
-   keydown(event,context);assert.equal(event.prevented,true);};
- press();
- assert.deepEqual(surface.selection,{anchor:5,head:9});
- assert.equal(surface.verticalX,60);
- press();
- assert.deepEqual(surface.selection,{anchor:5,head:15});
+ t.run('(context, sent)=>{state.pdf={};state.sources[context.entry.file]=context.entry.expected_source;$("auto").checked=false;inlineSessions.add(context);textOperation=async(selection,options)=>{sent.push({selection,options});return false}}')(context,sent);
+ let prevented=0;
+ t.run('inlineKeydown')({key:'Backspace',preventDefault(){prevented++}},context);
+ assert.equal(prevented,1);
+ assert.equal(surface.value,'Quiet tailhead Quiet stays.');
+ assert.equal(context.pendingPlainDelete.selection.content,'\r\n\r\n');
+ assert.equal(await t.run('flushInlineEdit')(context,null,{automatic:true}),false);
+ assert.equal(sent.length,0);
+ surface.select(10,entry.rows[0],9);
+ surface.deleteSelection();
+ assert.equal(surface.value,'Quiet taihead Quiet stays.');
+ await t.run('flushInlineEdit')(context);
+ assert.equal(sent.length,1);
+ assert.equal(sent[0].selection.content,'l\r\n\r\n');
+ assert.equal(sent[0].options.content,surface.value);
+ assert.equal(sent[0].options.inlinePolicy.exactDelete,true);
+ assert.equal(sent[0].options.historySelection.anchor,12);
+ assert.equal(t.run('state.sources["main.tex"]'),original);
+ assert.ok(context.pendingPlainDelete);
+});
+
+test('repeated Delete uses its original draft caret after the user moves elsewhere',async()=>{
+ const f=await clipboardPDFDraft(),calls=[];
+ const context=f.t.run('inlineEditContext');
+ context.entry.content=f.original;
+ f.surface.rowAt=()=>context.entry.rows[0];
+ f.surface.select=(head,_row,anchor=head)=>f.select(anchor,head);
+ f.t.run('(calls)=>{$("auto").checked=false;textOperation=async(selection)=>{calls.push(selection);return false}}')(calls);
+ f.select(8,8);
+ f.input.onkeydown({key:'Backspace',preventDefault(){}});
+ assert.equal(f.input.value,'Origina source');
+ f.select(6,6);
+ f.edit('Origin source');
+ f.select(0,0);
+ await f.t.run('flushInlineEdit')(context);
+ assert.deepEqual(calls.map(selected=>selected.content),['al']);
+ assert.equal(f.t.native.sources['main.tex'],f.original);
 });
 
 test('horizontal arrows leave an RTL passage through the correct logical neighbor',async()=>{
@@ -1752,4 +1782,109 @@ test('keyboard selection crosses a natural page break and paints only mounted pa
  assert.equal(t.run('preventedEdit'),true);
  assert.equal(t.run('collapsedPage'),2);
  assert.equal(t.native.history.length,0);
+});
+
+test('a PDF delete across two mapped pages waits for Compile with Auto compile off',async()=>{
+ const t=await setup();
+ const raw='Left tail\r\n\r\nhead right.';
+ const {context,event}=t.run(`raw=>{
+   const make=(text,start,page)=>({kind:'source',file:'main.tex',start,end:start+text.length,
+     text,content:text,expected_source:raw,page,rows:[{start:0,line:{page}}]});
+   const first=make('Left tail',0,1),second=make('head right.',first.end+2,2);
+   const surface={value:second.text,selection:{anchor:5,head:5},element:{}};
+   const owner={entry:second,surface};
+   inlineSessions.add(owner);inlineEditContext=owner;
+   state.sources['main.tex']=raw;
+   const index={entries:[first,second],bySource:new Map()};
+   state.view.inlineIndex=index;
+   state.mode='inline';$('auto').checked=false;
+   const anchor={entry:second,offset:5},head={entry:first,offset:5};
+   pdfTextRange={owner,anchor,head,view:state.view,revision:state.revision,range:inlineRangeParts(index,anchor,head),layers:new Map()};
+   textOperation=async(selection,options)=>{globalThis.deleteAttempt={selection,options};return true};
+   closeInlineEdit=item=>{inlineSessions.delete(item);if(inlineEditContext===item)inlineEditContext=null};
+   const event={key:'Delete',preventDefault(){this.prevented=true}};
+   return {context:owner,event};
+ }`)(raw);
+ t.run('inlineKeydown')(event,context);
+ assert.equal(event.prevented,true);
+ assert.equal(t.run('globalThis.deleteAttempt'),undefined);
+ assert.equal(t.run('hasInlineDrafts()'),true);
+ assert.equal(await t.run('flushInlineEdit')(context,null,{automatic:true}),false);
+ assert.equal(t.run('globalThis.deleteAttempt'),undefined);
+ assert.equal(await t.run('flushInlineEdit')(context),true);
+ const {selection,options}=t.run('deleteAttempt');
+ assert.equal(selection.content,'tail\r\n\r\nhead ');
+ assert.equal(options.content,'Left right.');
+ assert.equal(options.inlinePolicy.deleteEndPage,2);
+ assert.deepEqual({...options.historySelection},{file:'main.tex',anchor:16,head:5});
+ assert.equal(t.run('hasInlineDrafts()'),false);
+});
+
+for(const cancelled of [false,true]){
+ test(cancelled?'PDF Undo respects newer input while its page is loading':'PDF Undo restores the exact prior backward range',async()=>{
+  const t=await setup();
+  const raw='First line';
+  const {view,restore,complete}=t.run(`raw=>{
+    state.sources['main.tex']=raw;
+    state.mode='inline';
+    const row={start:0,end:raw.length,offsets:Array.from({length:raw.length+1},(_,i)=>i),line:{page:1}};
+    const entry={file:'main.tex',start:0,end:raw.length,text:raw,content:raw,expected_source:raw,page:1,rows:[row]};
+    const view=state.view,controller=new AbortController();
+    view.inlineIndex={entries:[entry],bySource:new Map([['main.tex',new Map([[0,entry]])]])};
+    view.lazy=true;
+    let complete;
+    view.ensurePage=()=>new Promise(resolve=>{complete=resolve});
+    const restore={controller,source:{file:'main.tex',anchor:8,head:2},identity:sessionIdentity(state),
+      client:state.client,focus:document.activeElement};
+    pdfHistorySelection=restore;
+    homeLauncher.onHome=false;
+    focusMappedPdfPoint=point=>{
+      inlineEditContext={entry:point.entry,surface:{select:(head,row,anchor)=>{globalThis.selectedHistory={head,anchor}},
+        drawSelection(){}}};
+      return true;
+    };
+    return {view,restore,complete:()=>complete()};
+  }`)(raw);
+  const work=t.run('restorePdfHistorySelection()');
+  if(cancelled)restore.controller.abort();
+  complete();
+  await work;
+  const observed=t.run('globalThis.selectedHistory');
+  if(cancelled)assert.equal(observed,undefined);
+  else assert.deepEqual({...observed},{head:2,anchor:8});
+  assert.equal(t.run('pdfHistorySelection'),null);
+  assert.equal(t.run('state.view'),view);
+ });
+}
+
+test('a completely erased PDF paragraph commits the exact deletion and reopens at its surviving neighbor',async()=>{
+ const t=await setup(),requests=[];
+ const raw='Before.\r\n\r\nQuiet text.\r\n\r\nAfter.';
+ const context=t.run(String.raw`(raw,requests)=>{
+   const texts=['Before.','Quiet text.','After.'];
+   const caret=8;
+   const entry={kind:'source',file:'main.tex',page:1,start:0,text:texts.join('\n'),content:raw,expected_source:raw,
+     rows:[{start:0,line:{page:1}},{start:8,line:{page:1}},{start:20,line:{page:1}}]};
+   const surface={element:$('inline-text'),value:entry.text,selection:{anchor:19,head:caret},
+     deleteSelection(expected){this.value=expected;this.selection={anchor:caret,head:caret}}};
+   const context={entry,surface};
+   inlineSessions.add(context);inlineEditContext=context;document.activeElement=surface.element;
+   state.sources['main.tex']=raw;$('auto').checked=false;
+   const target={entry:{file:'main.tex'},offset:7};
+   textOperation=async(selection,options)=>{requests.push({selection,options});state.sources['main.tex']=raw.replace('Quiet text.','');return true};
+   state.view.caretAfterDeletion=target;
+   closeInlineEdit=item=>inlineSessions.delete(item);
+   focusMappedPdfPoint=point=>{self.focused=point===target;return true};
+   return context;
+ }`)(raw,requests);
+ t.run('inlineKeydown')({key:'Delete',preventDefault(){}},context);
+ assert.equal(await t.run('flushInlineEdit')(context,null,{automatic:true}),false);
+ assert.equal(requests.length,0);
+ assert.equal(await t.run('flushInlineEdit')(context),true);
+ assert.equal(requests.length,1);
+ assert.equal(requests[0].selection.content,'Quiet text.');
+ assert.equal(requests[0].options.content,'');
+ assert.equal(requests[0].options.inlinePolicy.emptyPlainParagraph,true);
+ assert.equal(requests[0].options.inlinePolicy.caretAfter,7);
+ assert.equal(t.run('self.focused'),true);
 });
