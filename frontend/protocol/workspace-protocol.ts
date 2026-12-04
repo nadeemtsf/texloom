@@ -136,21 +136,26 @@ export function acceptWorkspaceReply<C extends keyof WorkspaceRequests>(name: C,
       const checkRange=(flow: unknown, previousEnd: number, limit: number)=>{
         record(flow);
         const heading=Object.hasOwn(flow, 'numbered_heading');
+        const headingAfter=Object.hasOwn(flow, 'heading_after');
         const item=Object.hasOwn(flow, 'list_item');
         const bullet=Object.hasOwn(flow, 'ordinary_bullet');
+        const numberedTail=Object.hasOwn(flow, 'numbered_tail');
         const literal=Object.hasOwn(flow, 'literal_text');
           const partial=Object.hasOwn(flow, 'partial_start');
-        record(flow, ['range', 'expected', 'text', ...(heading ? ['numbered_heading'] : []), ...(item ? ['list_item'] : []),
-            ...(bullet ? ['ordinary_bullet'] : []), ...(literal ? ['literal_text'] : []), ...(partial ? ['partial_start'] : [])]);
+        record(flow, ['range', 'expected', 'text', ...(heading ? ['numbered_heading'] : []),
+            ...(headingAfter ? ['heading_after'] : []), ...(item ? ['list_item'] : []),
+            ...(bullet ? ['ordinary_bullet'] : []), ...(numberedTail ? ['numbered_tail'] : []), ...(literal ? ['literal_text'] : []), ...(partial ? ['partial_start'] : [])]);
         require(!literal || (nonempty(flow.literal_text) && flow.literal_text!==flow.text));
           require(!partial || (!heading && !item && flow.partial_start===true));
         require(!heading || typeof flow.numbered_heading === 'boolean');
         require(!item || (!heading && flow.list_item === true));
         require(!bullet || (item && flow.ordinary_bullet === true && flow.expected === flow.text));
+        require(!numberedTail || (item && !bullet && flow.numbered_tail === true && flow.expected === flow.text));
         require(Array.isArray(flow.range) && flow.range.length === 2 && text(flow.expected) && text(flow.text));
         const [start, end] = flow.range;
         require(integer(start,previousEnd) && integer(end,start+1) && end<=limit &&
           source.slice(start,end)===flow.expected.replace(/\r\n?/gu,'\n'));
+        require(!headingAfter || heading && integer(flow.heading_after,end+1) && flow.heading_after<=source.length);
         return {start,end};
       };
       const {start,end}=checkRange(group.primary,ends.get(group.file)??0,source.length);
@@ -163,7 +168,7 @@ export function acceptWorkspaceReply<C extends keyof WorkspaceRequests>(name: C,
     record(value, name === 'plan_adapter' ? ['sources', 'file'] : ['sources', 'object_id', 'file', 'operation']);
     record(a.request); buffers(a.request.sources); buffers(value.sources);
     require(value.file === a.request.file && Object.hasOwn(value.sources, String(value.file)), 'Source plan changed its target');
-    const direct = name === 'plan_text_object' && (a.request.action === 'replace_source' || a.request.action === 'append_paragraph' || a.request.action === 'move_source' || a.request.action === 'reorder_paragraph' || a.request.action === 'edit_plain_flow' || a.request.action === 'split_bullet_item' || a.request.action === 'join_bullet_items' || a.request.action === 'insert_inline_soft_break' || a.request.action === 'delete_plain_range' || a.request.action === 'replace_plain_range');
+    const direct = name === 'plan_text_object' && (a.request.action === 'replace_source' || a.request.action === 'append_paragraph' || a.request.action === 'move_source' || a.request.action === 'reorder_paragraph' || a.request.action === 'edit_plain_flow' || a.request.action === 'split_bullet_item' || a.request.action === 'join_bullet_items' || a.request.action === 'insert_inline_soft_break' || a.request.action === 'delete_plain_range' || a.request.action === 'replace_plain_range' || a.request.action === 'split_plain_paragraph' || a.request.action === 'insert_inline_continuation');
     const allowed = new Set([String(a.request.file)]);
     if (!direct) {
       allowed.add(String(a.request.main));

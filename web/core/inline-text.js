@@ -377,8 +377,10 @@ export function buildInlineIndex(view, groups, sources, measure=null) {
     const entry={file,kind:'source',start:flow.range[0],end:flow.range[1],content:flow.expected,
       expected_source:sources[file],text,rows,page:rows[0].line.page,literalPunctuation,order,
       ...(multiPage ? {multiPage:true} : {}),
+      ...(flow.heading_after===undefined ? {} : {headingAfter:flow.heading_after}),
       ...(flow.list_item ? {listItem:true} : {}),
-      ...(flow.ordinary_bullet ? {ordinaryBullet:true} : {})};
+      ...(flow.ordinary_bullet ? {ordinaryBullet:true} : {}),
+      ...(flow.numbered_tail ? {numberedTail:true} : {})};
     // A page break can split a source flow, but adjacent paragraphs on either
     // page still share an editable passage when both mappings are unique.
     const previous=entries.at(-1);
@@ -437,16 +439,18 @@ export function insertedAtInlineChange(original, draft, at) {
   return draft.slice(at, draft.length - after.length);
 }
 
-export function precedingBullet(index, entry) {
-  const position = index.entries.indexOf(entry);
-  const first = position > 0 ? index.entries[position - 1] : null;
-  if (!first?.ordinaryBullet || !entry.ordinaryBullet || first.file !== entry.file || first.page !== entry.page
-      || first.expected_source !== entry.expected_source
-      || first.content !== first.text || entry.content !== entry.text)
+export function adjacentBulletJoin(index, entry, forward=false) {
+  const position = index?.entries.indexOf(entry) ?? -1;
+  if (position < 0) return null;
+  const first = forward ? entry : index.entries[position - 1];
+  const second = forward ? index.entries[position + 1] : entry;
+  if (!first?.ordinaryBullet || !second?.ordinaryBullet || first.file !== second.file || first.page !== second.page
+      || first.expected_source !== second.expected_source
+      || first.content !== first.text || second.content !== second.text)
     return null;
   const read = sourceReader(entry.expected_source);
-  if (!/^[ \t\r\n]+\\item[ \t\r\n]+$/u.test(read(first.end, entry.start))) return null;
-  return {first, selection:{...first, end:entry.end, content:read(first.start,entry.end)}};
+  if (!/^[ \t\r\n]+\\item[ \t\r\n]+$/u.test(read(first.end, second.start))) return null;
+  return {first, second, selection:{...first, end:second.end, content:read(first.start,second.end)}};
 }
 
 export function findSplitBullet(view, policy) {

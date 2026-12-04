@@ -27,9 +27,9 @@ import {CloseController} from './core/close-controller.js';
 import draftRecoveryEnabled from './draft-recovery.json';
 import {validateSelectionProbe} from './core/selection-proof.js';
 import {bidiCaretAtOffset,bidiCaretAtX,moveBidiCaret} from './core/bidi-geometry.js';
-import {bindBidiPage,buildInlineIndex,findBidiCandidates,findInlineFlow,findSplitBullet,insertedAtInlineChange,isRTLLine,precedingBullet} from './core/inline-text.js';
+import {bindBidiPage,buildInlineIndex,findBidiCandidates,findInlineFlow,findSplitBullet,insertedAtInlineChange,isRTLLine,adjacentBulletJoin} from './core/inline-text.js';
 import {InlineSurface,inlineSelectionMark} from './core/inline-surface.js';
-import {exactPdfParagraph,extendPlainParagraphDelete,inlineRangeParts,literalPdfHistoryRange,moveRangeHead,moveRangeRow,moveRangeWord,planAdjacentPdfDelete,planPlainParagraphChange,planPlainParagraphDelete,rangePointAtRow,reprojectRangePoint} from './core/inline-range.js';
+import {exactPdfParagraph,exactPdfParagraphSplit,extendPlainParagraphDelete,inlineRangeParts,literalPdfHistoryRange,moveRangeHead,moveRangeRow,moveRangeWord,planAdjacentPdfDelete,planPlainParagraphChange,planPlainParagraphDelete,rangePointAtRow,reprojectRangePoint,tailPdfParagraph} from './core/inline-range.js';
 import {createWorkspaceInvoke} from './core/workspace-protocol.js';
 import {ProjectControls,renderProjectRecents} from './core/project-controls.js';
 import {HomeLauncher} from './core/home-launcher.js';
@@ -750,7 +750,7 @@ async function resolveSourceSelection({buildId,page,points,hits,trace=null}){
     throw lastError||new Error('This text could not be mapped safely. Use source editing.');
   }finally{finishJob()}
 }
-const inlinePublicationKinds=new Set(['inline-text','inline-soft-break','inline-list-split','inline-list-join']);
+const inlinePublicationKinds=new Set(['inline-text','inline-soft-break','inline-list-split','inline-list-join','inline-paragraph-split','inline-continuation']);
 
 function previewConfiguration(){
   return {main:state.project.main,width:$('preview-scroll').clientWidth,zoom:state.zoom,mode:state.mode};
@@ -785,8 +785,10 @@ async function prepareResult(result,workerStartup,sources=state.sources,policy=n
       const priority=new Set([1]);
       for(const [page,candidates] of pages){
         if(candidates.some(({file,flow})=>
-          policy?.file===file&&policy.start===flow.range[0]&&policy.text===flow.text||
-          visiblePoints.some(({entry})=>file===entry.file&&flow.range[0]===entry.start&&
+          policy?.file===file&&(
+            policy.start===flow.range[0]&&policy.text===flow.text||
+            policy.secondStart===flow.range[0]&&policy.second===flow.text
+          )||visiblePoints.some(({entry})=>file===entry.file&&flow.range[0]===entry.start&&
             flow.range[1]===entry.end&&flow.text===entry.text)))priority.add(page);
       }
       for(const page of priority)await view.loadDirectionalPage(page);
@@ -803,10 +805,26 @@ async function prepareResult(result,workerStartup,sources=state.sources,policy=n
       view.caretAfterDeletion=literalPdfHistoryRange(view.inlineIndex,
         {file:policy.file,anchor:position,head:position})?.head;
     }
+    if(policy?.kind==='inline-paragraph-split'){
+      view.verifiedParagraphSplit=exactPdfParagraphSplit(
+        view.inlineIndex,policy.file,policy.start,policy.secondStart,policy.text,policy.second);
+      if(!view.verifiedParagraphSplit)throw Error('Both new paragraphs must map to the compiled PDF.');
+    }
+    if(policy?.kind==='inline-continuation'){
+      if(policy.continuationKind==='prose'){
+        if(!exactPdfParagraph(view.inlineIndex,policy.file,policy.start,policy.text))
+          throw Error('The preceding paragraph must map to the compiled PDF.');
+      }else findInlineFlow(view,policy);
+      if(policy.continuationKind==='list-item'){
+        const next=findInlineFlow(view,{...policy,start:policy.secondStart,text:policy.second});
+        if(next.entry.listItem)view.verifiedContinuation={entry:next.entry,offset:0};
+      }else view.verifiedContinuation=exactPdfParagraph(view.inlineIndex,policy.file,policy.secondStart,policy.second);
+      if(!view.verifiedContinuation)throw Error('The new text must map to the compiled PDF.');
+    }
     if(view.lazy&&inlinePublicationKinds.has(policy?.kind)){
       const target=policy.kind==='inline-list-split'?findSplitBullet(view,policy).entry:
         view.inlineIndex.bySource.get(policy.file)?.get(policy.start);
-      await view.ensurePage(view.caretAfterDeletion?.entry.page??view.verifiedInlineDeletion?.entry.page??target?.page??Math.min(policy.page,view.pageCount));
+      await view.ensurePage(view.verifiedContinuation?.entry.page??view.verifiedParagraphSplit?.entry.page??view.caretAfterDeletion?.entry.page??view.verifiedInlineDeletion?.entry.page??target?.page??Math.min(policy.page,view.pageCount));
     }
   }catch(error){
     view.dispose();await view.pdf.destroy();throw error;
@@ -1056,7 +1074,7 @@ async function textOperation(selection,{dx,dy,content,literalEdits,spacingEdits,
   if((literalEdits||spacingEdits)&&!literalEdits?.length&&!spacingEdits?.length){trace?.finish('refused');return true}
   const isEdit=content!==undefined||literalEdits!==undefined||spacingEdits!==undefined||inlineFormat!==null;
   const direct=selection.kind==='source';
-  const action=inlinePolicy?.exactReplacement?'replace_plain_range':inlinePolicy?.exactDelete?'delete_plain_range':inlinePolicy?.kind==='inline-list-split'?'split_bullet_item':inlinePolicy?.kind==='inline-list-join'?'join_bullet_items':inlinePolicy?.kind==='inline-soft-break'?'insert_inline_soft_break':inlinePolicy?'edit_plain_flow':detach?'detach':direct?(isEdit?'replace_source':'move_source'):isEdit?'edit':'move';
+  const action=inlinePolicy?.kind==='inline-continuation'?'insert_inline_continuation':inlinePolicy?.kind==='inline-paragraph-split'?'split_plain_paragraph':inlinePolicy?.exactReplacement?'replace_plain_range':inlinePolicy?.exactDelete?'delete_plain_range':inlinePolicy?.kind==='inline-list-split'?'split_bullet_item':inlinePolicy?.kind==='inline-list-join'?'join_bullet_items':inlinePolicy?.kind==='inline-soft-break'?'insert_inline_soft_break':inlinePolicy?'edit_plain_flow':detach?'detach':direct?(isEdit?'replace_source':'move_source'):isEdit?'edit':'move';
   let accepted=false;
   try{
     const request={sources:clone(state.sources),main:state.project.main,file:selection.file,
@@ -1072,11 +1090,11 @@ async function textOperation(selection,{dx,dy,content,literalEdits,spacingEdits,
     if(sessionIdentity(state)!==identity){trace?.finish('stale');return toast('The source changed. Select the text again.')}
     const kind=detach?'detach':spacingEdits?.length?'spacing':isEdit?'edit':'move';
     let policy=inlinePolicy;
-    if(policy?.kind==='inline-list-split'){
+    if(policy?.kind==='inline-list-split'||policy?.continuationKind==='list-item'){
       const updated=editorText(plan.sources[selection.file]);
       const separatorStart=policy.start+policy.text.length;
       const separator=/^\n[ \t]*\\item /u.exec(updated.slice(separatorStart))?.[0];
-      if(!separator)throw Error('Texloom could not locate the new bullet in the source.');
+      if(!separator)throw Error('Texloom could not locate the new list item in the source.');
       policy.secondStart=separatorStart+separator.length;
     }
     if(!direct){
@@ -1388,7 +1406,7 @@ async function restorePdfHistorySelection(){
 
 function isPdfSelectionOnly(entry){return !!(entry.multiPage||entry.readOnly)}
 function inlineDirty(context){
-  return !!(context.pendingJoin||context.pendingSplit||context.pendingAdjacentDelete||context.surface.value!==context.entry.text);
+  return !!(context.pendingJoin||context.pendingSplit||context.pendingContinuation||context.pendingAdjacentDelete||context.surface.value!==context.entry.text);
 }
 function hasInlineDrafts(){
   return !!inlineTransaction||[...inlineSessions].some(context=>context.composing||inlineDirty(context));
@@ -1480,7 +1498,11 @@ function openInlineEdit(line,page,x,{extend=false,drag=false,word=false,vertical
       }
       surface.verticalX=null;
       surface.refresh();
-      if(surface.value===context.entry.text)context.pendingPlainDelete=null;
+      if(surface.value===context.entry.text){
+        context.pendingPlainDelete=null;
+        context.pendingPlainSplit=null;
+        context.pendingContinuation=null;
+      }
       else if(context.pendingPlainDelete&&!context.inFlight&&!event.isComposing&&!context.composing){
         // Resolve repeat deletions against the caret when the draft changed,
         // independent of where the user moves the caret before compilation.
@@ -1946,6 +1968,51 @@ function deletePlainPdfText(event,context,selection,deletion){
   queueInlineEdit(context);
 }
 
+function inlineContinuation(entry){
+  if(entry.headingAfter!==undefined||entry.ordinaryBullet||entry.numberedTail)return {
+    kind:entry.listItem?'list-item':'heading',selection:entry,text:entry.text,line:entry.rows[0].line
+  };
+  const tail=tailPdfParagraph(entry);
+  return tail&&{kind:'prose',...tail};
+}
+
+function restoreUnchangedInlineSurface(context,selection){
+  clearTimeout(context.timer);context.timer=null;
+  const {surface,entry}=context,{page,scale}=surface;
+  surface.initialize(entry,scale);
+  surface.position(page,entry,scale,surfaceElements.scroller);
+  surface.select(selection.head,surface.rowAt(selection.head),selection.anchor);
+  surface.drawSelection();
+}
+
+function beginInlineContinuation(context,selection){
+  const {surface,entry}=context;
+  const continuation=inlineContinuation(entry);
+  if(!continuation)return toast('Use the source editor to add a paragraph in this context.');
+  context.pendingContinuation=continuation;
+  surface.insert('\n');
+  if(!surface.value.startsWith(entry.text+'\n')){
+    context.pendingContinuation=null;
+    restoreUnchangedInlineSurface(context,selection);
+    return toast('The new passage could not be opened.');
+  }
+  queueInlineEdit(context);
+}
+
+function draftPlainParagraphSplit(context,selection,split){
+  const {surface}=context,{start,end}=split.displayRange;
+  context.pendingPlainSplit={...split,selectionBefore:selection};
+  surface.select(end,surface.rowAt(end),start);
+  surface.insert('\n');
+  if(surface.value===split.text){
+    queueInlineEdit(context);
+    return;
+  }
+  context.pendingPlainSplit=null;
+  restoreUnchangedInlineSurface(context,selection);
+  toast('The PDF paragraph could not be split.');
+}
+
 function queueAdjacentPdfDelete(event,context){
   if(event.key!=='Backspace'&&event.key!=='Delete'||event.shiftKey||event.metaKey||event.altKey)return false;
   if(context.pendingAdjacentDelete){
@@ -2069,8 +2136,9 @@ function inlineKeydown(event,context){
     void flushInlineEdit(context,{start,end,style});
     return;
   }
-  if(event.key==='Enter'&&(context.pendingSplit||context.pendingJoin)&&!event.ctrlKey&&!event.metaKey&&!event.altKey){
-    event.preventDefault();return toast('Apply the pending list edit before adding another break.');
+  if(event.key==='Enter'&&(context.pendingSplit||context.pendingJoin||context.pendingContinuation)&&
+      !event.ctrlKey&&!event.metaKey&&!event.altKey){
+    event.preventDefault();return toast('Apply the pending structural edit before adding another break.');
   }
   if(event.key==='Enter'&&event.shiftKey&&!event.ctrlKey&&!event.metaKey&&!event.altKey){
     event.preventDefault();
@@ -2095,7 +2163,7 @@ function inlineKeydown(event,context){
   }
   if(event.key==='Enter'&&context.entry.listItem&&!event.ctrlKey&&!event.metaKey&&!event.altKey){
     event.preventDefault();
-    if(!context.entry.ordinaryBullet)return toast('Enter can split ordinary bullets.');
+    if(!context.entry.ordinaryBullet&&!context.entry.numberedTail)return toast('Use the source editor to change this list structure.');
     const selection=context.surface.selection;
     if(!selection || selection.anchor!==selection.head ||
        (context.surface.caretBoundaries && !context.surface.caretBoundaries.has(selection.head))){
@@ -2103,26 +2171,45 @@ function inlineKeydown(event,context){
     }
     if(inlineTransaction || hasInlineDrafts())
       return toast('Wait for the current PDF edit to finish.');
-    if(!$('auto').checked){
-      const text=context.surface.value;
-      if(!text.slice(0,selection.head).trim()||!text.slice(selection.head).trim())
-        return toast('Place the caret between text within the bullet item.');
-      context.pendingSplit={at:selection.head,text};
-      context.surface.insert('\n');
-      updateControls();
+    if(selection.head===context.entry.text.length){
+      beginInlineContinuation(context,selection);
       return;
     }
-    void flushInlineEdit(context,null,{splitAt:selection.head});
+    if(!context.entry.ordinaryBullet)return toast('Put the caret at the end of the last numbered item.');
+    const {surface}=context,text=surface.value;
+    if(!text.slice(0,selection.head).trim()||!text.slice(selection.head).trim())
+      return toast('Place the caret between text within the bullet item.');
+    context.pendingSplit={at:selection.head};
+    surface.insert('\n');
+    queueInlineEdit(context);
     return;
   }
-  if(event.key==='Backspace'&&context.entry.listItem&&
+  if(event.key==='Enter'&&!event.shiftKey&&!event.ctrlKey&&!event.metaKey&&!event.altKey){
+    const {surface,entry}=context,selection=surface.selection;
+    event.preventDefault();
+    if(!fresh()||hasInlineDrafts())return toast('Wait for the current PDF edit to finish.');
+    if(!selection)return;
+    const atEnd=selection.anchor===entry.text.length&&selection.head===entry.text.length;
+    if(entry.headingAfter!==undefined){
+      if(!atEnd)return toast('Place the caret at the end of the heading to start a paragraph.');
+      beginInlineContinuation(context,selection);
+      return;
+    }
+    const split=planPlainParagraphChange(entry,selection,{key:'Enter'});
+    if(split)draftPlainParagraphSplit(context,selection,split);
+    else if(atEnd)beginInlineContinuation(context,selection);
+    else toast('Choose a split with text on both sides of the paragraph.');
+    return;
+  }
+  if((event.key==='Backspace'||event.key==='Delete')&&context.entry.listItem&&
       !event.shiftKey&&!event.ctrlKey&&!event.metaKey&&!event.altKey){
     const selection=context.surface.selection;
-    if(selection?.anchor===0&&selection.head===0){
+    const forward=event.key==='Delete', boundary=forward?context.surface.value.length:0;
+    if(selection?.anchor===boundary&&selection.head===boundary){
       event.preventDefault();
       if(inlineTransaction||hasInlineDrafts())return toast('Wait for the current PDF edit to finish.');
-      const join=precedingBullet(state.view.inlineIndex,context.entry);
-      if(!join)return toast('The preceding bullet cannot be joined here.');
+      const join=adjacentBulletJoin(state.view.inlineIndex,context.entry,forward);
+      if(!join)return toast(forward?'The next bullet cannot be joined here.':'The preceding bullet cannot be joined here.');
       if(!$('auto').checked){
         context.pendingJoin=join;
         updateControls();
@@ -2226,8 +2313,9 @@ function restoreInlineCaret(context, original, editAt, target, targetAt, operati
     return;
   }
   if(!moveCaret){closeInlineEdit(context);return}
-  const initial=target.entry.rows[0];
-  if(!openInlineEdit(initial.line,target.page,initial.line.x)){
+  const page=target.page??state.view.pages.find(page=>page.number===target.entry.page);
+  const initial=target.entry.rows.find(row=>row.start<=targetAt&&targetAt<=row.end)||target.entry.rows[0];
+  if(!page||!openInlineEdit(initial.line,page,initial.line.x)){
     if(!inserted)closeInlineEdit(context);
     else context.error='The '+operation+' completed. Your additional draft is still on the page.';
     return;
@@ -2250,6 +2338,7 @@ function restoreInlineCaret(context, original, editAt, target, targetAt, operati
     }
   }
   nextSurface.drawSelection();
+  if(active)revealInlineRow(page,nextSurface.rowAt(nextSurface.selection?.head??targetAt).line);
   closeInlineEdit(context);
   if(!active)previousFocus?.focus?.({preventScroll:true});
 }
@@ -2270,6 +2359,23 @@ function rebindInlineContext(context,start,text){
     const change=planPlainParagraphChange(next,pending.selection,{replacement:pending.change.replacement});
     context.pendingComposition=change?{...pending,entry:next,change}:null;
   }
+  if(previous.text===next.text){
+    const split=context.pendingPlainSplit;
+    if(split){
+      const change=planPlainParagraphChange(next,split.selectionBefore,{key:'Enter'});
+      if(change?.text===split.text)context.pendingPlainSplit={...change,selectionBefore:split.selectionBefore};
+    }
+    const continuation=context.pendingContinuation;
+    if(continuation){
+      const updated=inlineContinuation(next);
+      if(updated?.kind===continuation.kind&&updated.text===continuation.text)context.pendingContinuation=updated;
+    }
+    const join=context.pendingJoin;
+    if(join){
+      const updated=adjacentBulletJoin(state.view.inlineIndex,next,join.first===previous);
+      if(updated?.first.text===join.first.text&&updated.second.text===join.second.text)context.pendingJoin=updated;
+    }
+  }
   const activeRow=surface.adoptPage(page,next,state.view.scale,surfaceElements.scroller,{composing:context.composing});
   if(activeRow)revealInlineRow(page,activeRow.line);
 }
@@ -2284,10 +2390,27 @@ async function flushInlineEdit(context,format=null,{automatic=false,splitAt=null
   if(context.composing)return false;
   if(context.pendingAdjacentDelete)return commitAdjacentPdfDelete(context,automatic);
   const entry=context.entry,draft=context.surface.value;
-  const pendingSplit=context.pendingSplit,pendingJoin=context.pendingJoin;
+  const pendingSplit=context.pendingSplit,pendingJoin=context.pendingJoin,paragraphSplit=context.pendingPlainSplit;
+  const continuation=context.pendingContinuation;
+  let continuationBody=null;
+  if(continuation){
+    const prefix=entry.text+'\n';
+    continuationBody=draft.startsWith(prefix)?draft.slice(prefix.length).replace(/\n+$/u,''):null;
+    if(continuationBody===null||continuationBody.includes('\n')){
+      context.error='Finish the new paragraph or item. Your draft is still on the page.';
+      updateControls();return false;
+    }
+    if(!continuationBody.trim()){
+      if(automatic)return false;
+      context.pendingContinuation=null;
+      closeInlineEdit(context);
+      return true;
+    }
+  }
   if(pendingSplit)splitAt=pendingSplit.at;
   if(pendingJoin)join=pendingJoin;
-  const split=splitAt!==null,structure=split||join,deferred=!!(pendingSplit||pendingJoin);
+  const split=splitAt!==null,structure=split||join||paragraphSplit||continuation;
+  const deferred=!!(pendingSplit||pendingJoin||paragraphSplit||continuation);
   const pendingDelete=context.pendingPlainDelete;
   const candidateDelete=pendingDelete&&extendPlainParagraphDelete(entry,pendingDelete,draft,
     context.surface.selection??context.lastSelection);
@@ -2301,12 +2424,14 @@ async function flushInlineEdit(context,format=null,{automatic=false,splitAt=null
     pendingComposition.change:null;
   const exact=composition||deletion;
   const text=exact?.text??(deferred?entry.text:draft);
-  const caretBase=pendingSplit?text.slice(0,splitAt)+'\n'+text.slice(splitAt):text;
-  const caretBaseOffset=pendingSplit?splitAt+1:(split?splitAt:0);
+  const forwardJoin=join?.first===entry;
+  const caretBase=continuation?draft:paragraphSplit?.text??(pendingSplit?text.slice(0,splitAt)+'\n'+text.slice(splitAt):text);
+  const caretBaseOffset=continuation?entry.text.length+1+continuationBody.length:
+    paragraphSplit?paragraphSplit.displayRange.start+1:pendingSplit?splitAt+1:split?splitAt:forwardJoin?text.length:0;
   if(deferred){
     const additionallyTyped=insertedAtInlineChange(caretBase,draft,caretBaseOffset);
     if(additionallyTyped===null||additionallyTyped.includes('\n')){
-      context.error='The pending list edit has other changes. Your draft is still on the page.';
+      context.error='The pending structural edit has other changes. Your draft is still on the page.';
       updateControls();return false;
     }
   }
@@ -2317,7 +2442,7 @@ async function flushInlineEdit(context,format=null,{automatic=false,splitAt=null
     context.error='The source changed. Your draft is still on the page.';updateControls();return false;
   }
   const cut=context.cutDraft===text;
-  const line=exact?.line??entry.rows[0].line;
+  const line=(continuation??paragraphSplit??exact)?.line??entry.rows[0].line;
   const policy={kind:'inline-text',file:entry.file,page:entry.page,
     line:line.prefixLength?line:(line.originalLine||line),start:entry.start,text};
   let content=format?undefined:(exact?.joined??text);
@@ -2332,14 +2457,30 @@ async function flushInlineEdit(context,format=null,{automatic=false,splitAt=null
     content=left+'\n'+right;
   }
   if(join){
-    Object.assign(policy,{kind:'inline-list-join',start:join.first.start,line:join.first.rows[0].line,
-      text:join.first.text+' '+text});
+    Object.assign(policy,{kind:'inline-list-join',start:join.first.start,page:join.first.page,line:join.first.rows[0].line,
+      text:join.first.text+' '+join.second.text});
     content=policy.text;
   }
+  if(paragraphSplit){
+    const [first,second]=paragraphSplit.joined.split('\n');
+    Object.assign(policy,{kind:'inline-paragraph-split',start:paragraphSplit.proofStart,
+      secondStart:paragraphSplit.selection.start+2,text:first,second});
+    content=paragraphSplit.joined;
+  }
+  if(continuation){
+    const {kind,text,selection}=continuation;
+    Object.assign(policy,{kind:'inline-continuation',continuationKind:kind,start:selection.start,text,
+      secondStart:(entry.headingAfter??selection.end)+2,second:continuationBody});
+    content=continuationBody;
+  }
+  const structuralCaret=continuation?entry.end:split?entry.start+splitAt:
+    join?forwardJoin?join.first.end:join.second.start:null;
+  const historySelection=(paragraphSplit??exact)?.history??(structuralCaret===null?null:
+    {file:entry.file,anchor:structuralCaret,head:structuralCaret});
   context.inFlight=true;
   inlineTransaction=(async()=>{
-    if(!await textOperation(exact?.selection||join?.selection||entry,{
-      content,plain:true,inlinePolicy:policy,inlineFormat:format,historySelection:exact?.history
+    if(!await textOperation(continuation?.selection||paragraphSplit?.selection||exact?.selection||join?.selection||entry,{
+      content,plain:true,inlinePolicy:policy,inlineFormat:format,historySelection
     })){
       if(!format)context.error=cut?'Text copied. The cut could not be verified. Your draft is still on the page.':
         'Texloom could not verify this edit. Your draft is still on the page.';
@@ -2349,13 +2490,13 @@ async function flushInlineEdit(context,format=null,{automatic=false,splitAt=null
     if(context.pendingComposition===pendingComposition)context.pendingComposition=null;
     if(context.cutDraft===text)context.cutDraft=null;
     if(policy.kind==='inline-soft-break')context.pendingSoftBreak=false;
-    if(deferred){context.pendingSplit=null;context.pendingJoin=null;}
+    if(deferred){context.pendingSplit=null;context.pendingJoin=null;context.pendingPlainSplit=null;context.pendingContinuation=null;}
     const source=state.sources[entry.file],delta=editorText(source).length-editorText(entry.expected_source).length;
     let joinedDraft=false;
     for(const other of inlineSessions){
       const old=other.entry;
       if(structure&&other===context)continue;
-      if(join&&old===join.first){
+      if(join&&(old===join.first||old===join.second)){
         if(other.surface.value===old.text&&!other.composing)closeInlineEdit(other);
         else {joinedDraft=true;other.error='The bullet join completed. Your additional draft is still on the page.'}
         continue;
@@ -2370,11 +2511,24 @@ async function flushInlineEdit(context,format=null,{automatic=false,splitAt=null
         if(active&&state.view.caretAfterDeletion)focusMappedPdfPoint(state.view.caretAfterDeletion);
         continue;
       }
-      const start=old.file===entry.file&&old.start>entry.start?old.start+delta:old.start;
+      const editedStart=join?.first.start??entry.start;
+      const start=old.file===entry.file&&old.start>editedStart?old.start+delta:old.start;
       rebindInlineContext(other,start,other===context?text:old.text);
     }
     if(split)restoreInlineCaret(context,caretBase,caretBaseOffset,findSplitBullet(state.view,policy),0,'bullet split',{deferred});
-    if(join)restoreInlineCaret(context,text,0,findInlineFlow(state.view,policy),join.first.text.length+1,'bullet join',{targetDraft:joinedDraft,deferred});
+    if(join){
+      const joinedAt=join.first.text.length+(forwardJoin?0:1);
+      restoreInlineCaret(context,text,caretBaseOffset,findInlineFlow(state.view,policy),joinedAt,
+        'bullet join',{targetDraft:joinedDraft,deferred});
+    }
+    if(paragraphSplit){
+      const target=state.view.verifiedParagraphSplit;
+      restoreInlineCaret(context,caretBase,caretBaseOffset,target,target.offset,'paragraph split',{deferred});
+    }
+    if(continuation){
+      const target=state.view.verifiedContinuation;
+      restoreInlineCaret(context,caretBase,caretBaseOffset,target,target.offset+continuationBody.length,'new passage',{deferred});
+    }
     return !inlineSessions.has(context)||context.entry!==entry;
   })().catch(error=>{context.error=message(error);return false}).finally(()=>{
     inlineTransaction=null;context.inFlight=false;updateControls();

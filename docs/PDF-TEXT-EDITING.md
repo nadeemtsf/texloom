@@ -50,6 +50,15 @@ The editor updates the affected draft on screen and batches edits before verific
 
 A future incremental experiment should compare full and incremental PDFs and SyncTeX mappings on the same inputs. Include paragraph reflow, page breaks, tables, floats, cross-references, and bibliography changes. Measure click-to-caret, keystroke-to-visible-text, and time to verified publication separately. An unchanged command and dependency inventory can identify some safe reuse opportunities. It cannot establish that two different TeX documents produce equivalent later pages.
 
+## Editing structure
+
+- Inside ordinary prose, Enter replaces the selected text or splits at the caret. Texloom writes a blank LaTeX line and keeps the caret with the second paragraph, even when it flows onto the next PDF page.
+- At the end of ordinary prose or a supported heading, Enter opens a draft for the following paragraph. The source update keeps any heading short title and attached labels. The draft needs text to become a saved paragraph.
+- In an ordinary bullet, Enter splits the item or opens a new one at the end. Backspace at the start of an item and Delete at the end join ordinary neighboring bullets. Standard nested bullets can be edited within their own list. A reference label on the second item blocks a join. Enter at the end of the last plain numbered item adds the next number.
+- Ctrl+B, Ctrl+I and Ctrl+U apply supported character formatting. The source editor handles custom item labels, numbered-list renumbering, unsupported macros, tables and math. Published structural edits share the app's Undo history.
+
+With Auto compile off, use Compile or Save to apply the structural draft. An unsuccessful verification leaves the draft on the page and preserves the last verified PDF and source.
+
 ## Compositor as a direct comparison
 
 Compositor advertises direct editing of typeset LaTeX, a source editor, standard LaTeX files, local operation, and visual equation editing on macOS and Windows. Its author describes a source-backed editing model and a typeset view handling keyboard input in a 2018 article. The 2026 release notes document incremental typesetting work, including avoidance of a full pass in one scrolling workflow. Those notes establish that Compositor does incremental work without specifying the coverage of every edit in the current product. [Compositor](https://compositorapp.com/) · [Author’s engineering article](https://compositorapp.com/blog/2018-09-29/Testing/) · [Incremental typesetting release notes](https://compositorapp.com/blog/2026-10-12/Compositor-Windows-092/)

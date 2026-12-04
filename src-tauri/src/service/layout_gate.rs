@@ -100,6 +100,9 @@ enum Policy {
         style_change: bool,
         same_target_page: bool,
         delete_markers: Option<[String; 2]>,
+        paired_after_markers: Option<[String; 2]>,
+        preserve_first_target: bool,
+        numbered_continuation: bool,
         heading_format: Option<bool>,
         bullet_labels: Option<(usize, usize)>,
     },
@@ -210,7 +213,7 @@ impl Plan {
                 if request.sources != *before || request.main != main {
                     return Err("The visual request does not match the current document".into());
                 }
-                if matches!(request.action.as_str(), "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break" | "delete_plain_range" | "replace_plain_range") {
+                if matches!(request.action.as_str(), "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break" | "delete_plain_range" | "replace_plain_range" | "split_plain_paragraph" | "insert_inline_continuation") {
                     // The marker is private to this project session. Reusing its
                     // spelling lets the next edit request the exact same bytes.
                     request.id = format!("inline-{}", baseline.project_id);
@@ -222,8 +225,8 @@ impl Plan {
                         original_order: plan.original_order, new_order: plan.new_order,
                         before_probe: plan.before_probe, after_probe: plan.after_probe,
                     })
-                } else if matches!(request.action.as_str(), "replace_source" | "append_paragraph" | "move_source" | "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break" | "delete_plain_range" | "replace_plain_range") {
-                    let origin = (matches!(request.action.as_str(), "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break" | "delete_plain_range" | "replace_plain_range")).then(|| {
+                } else if matches!(request.action.as_str(), "replace_source" | "append_paragraph" | "move_source" | "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break" | "delete_plain_range" | "replace_plain_range" | "split_plain_paragraph" | "insert_inline_continuation") {
+                    let origin = (matches!(request.action.as_str(), "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break" | "delete_plain_range" | "replace_plain_range" | "split_plain_paragraph" | "insert_inline_continuation")).then(|| {
                         request.inline_origin.clone().ok_or("The edit needs a location in the displayed PDF")
                     }).transpose()?;
                     let plan = visual::plan_direct_text(&request)?;
@@ -253,6 +256,9 @@ impl Plan {
                         style_change: request.inline_format.is_some(),
                         same_target_page: plan.exact_range_crosses_line_boundary,
                         delete_markers: plan.delete_markers,
+                        paired_after_markers: plan.paired_after_markers,
+                        preserve_first_target: plan.preserve_first_target,
+                        numbered_continuation: plan.numbered_continuation,
                         heading_format: plan.heading_format,
                         bullet_labels: plan.bullet_labels,
                     }};
@@ -424,6 +430,41 @@ fn is_rendered_bullet_label(text: &str) -> bool {
         && verification::is_supported_bullet_label(value))
 }
 
+enum ContinuationLabel {
+    Bullet(String),
+    Number(u32),
+}
+
+impl ContinuationLabel {
+    fn precedes(&self, next: &Self) -> bool {
+        match (self, next) {
+            (Self::Bullet(a), Self::Bullet(b)) => a == b,
+            (Self::Number(a), Self::Number(b)) => a.checked_add(1) == Some(*b),
+            _ => false,
+        }
+    }
+}
+
+fn continuation_label(glyphs: &[verification::Glyph], numbered: bool) -> Option<(ContinuationLabel, f64)> {
+    let mut targets = glyphs.iter().filter(|glyph| glyph.target);
+    if !numbered {
+        let first = targets.next()?;
+        return is_rendered_bullet_label(&first.text)
+            .then(|| (ContinuationLabel::Bullet(first.text.clone()), first.bounds.x + first.bounds.width));
+    }
+    let mut digits = String::new();
+    for glyph in targets {
+        if glyph.text == "." && !digits.is_empty() {
+            return Some((ContinuationLabel::Number(digits.parse().ok()?), glyph.bounds.x + glyph.bounds.width));
+        }
+        if glyph.text.len() != 1 || !glyph.text.as_bytes()[0].is_ascii_digit() || digits.len() == 6 {
+            return None;
+        }
+        digits.push_str(&glyph.text);
+    }
+    None
+}
+
 fn exclude_list_label(glyphs: &mut [verification::Glyph]) -> Result<Rect> {
     // The proof starts before TeX's generated label to preserve paragraph
     // layout. Keep that label in the protected, unedited evidence.
@@ -589,6 +630,7 @@ fn require_retained_underlines(seen: &[bool]) -> Result<()> {
 struct InlineEvidence {
     outside: BTreeMap<String,usize>,
     outside_order: Option<[u8; 32]>,
+    first_target_order: Option<[u8; 32]>,
     target_pages: BTreeSet<usize>,
     graphics: usize,
     protected_graphics: Vec<GraphicIdentity>,
@@ -899,12 +941,12 @@ impl Backend {
         verification::compare(&original.view, &marked.view, Operation::Identity).map_err(fail)?;
         Ok(probe)
     }
-    /// A PDF mark cannot span distinct page content streams. For an exact
-    /// deletion across a page boundary, mark the two original paragraphs
-    /// separately and compare their combined glyph footprint with the result.
-    fn split_delete_evidence(
+    /// A PDF mark cannot span page content streams. Inspect each complete
+    /// paragraph independently and compare the text outside their union.
+    fn paired_inline_evidence(
         &self, baseline: &Build, probe: &Build, markers: &[String; 2],
-        origin: &visual::InlineOrigin, cancel: &Cancellation,
+        origin: Option<&visual::InlineOrigin>, expected_pages: Option<[usize; 2]>,
+        numbered_item: Option<bool>, cancel: &Cancellation,
     ) -> Result<InlineEvidence> {
         let verifier = self.verifier.as_ref().ok_or("Layout verification is unavailable in this build")?
             .as_ref().map_err(Clone::clone)?;
@@ -914,38 +956,52 @@ impl Backend {
         let marked_pdf = probe.directory.join(".out/preview.pdf");
         let sha = &baseline.receipt.outputs.get(".out/preview.pdf").ok_or("PDF receipt is missing")?.sha256;
         let marked_sha = &probe.receipt.outputs.get(".out/preview.pdf").ok_or("Probe receipt is missing")?.sha256;
-        let last = origin.delete_end_page.ok_or("The deletion is missing the second page")?;
-        let expected_pages = [origin.page, last];
         let mut evidence = InlineEvidence::default();
         let mut counts = [0, 0];
+        let mut pages = [None, None];
+        let mut first_glyph = [None, None];
         let mut outside_order = Some(Sha256::new());
+        let mut first_target_order = Sha256::new();
+        let mut original_label = None;
         let rect = |bounds: Rect| [bounds.x, bounds.y, bounds.width, bounds.height];
         let (mut start, mut total) = (0, None);
         loop {
             cancel.check()?;
             let plain = verifier.inspect_digest_window(&pdf, sha, None, start, 4, cancel)?;
             if total.replace(plain.page_total).is_some_and(|value| value != plain.page_total) {
-                return Err("The PDF changed during deletion verification.".into());
+                return Err("The PDF changed during paragraph verification.".into());
             }
             let mut targets = vec![false; plain.view.glyphs.len()];
             let mut reference: Option<Vec<verification::Glyph>> = None;
             for (index, marker) in markers.iter().enumerate() {
                 let mut tagged = verifier.inspect_digest_window(&marked_pdf, marked_sha, Some(marker), start, 4, cancel)?;
                 if tagged.page_total != plain.page_total || tagged.links != plain.links {
-                    return Err("The deletion probe changed the PDF pages or links.".into());
+                    return Err("The paragraph probe changed the PDF pages or links.".into());
                 }
                 counts[index] += tagged.target_instances;
                 if counts[index] > 1 {
                     return Err("The selected paragraph has several rendered copies.".into());
                 }
+                if let Some(numbered) = numbered_item.filter(|_| tagged.target_instances == 1) {
+                    let (label, right) = continuation_label(&tagged.view.glyphs, numbered)
+                        .ok_or("The new item needs a standard list label.")?;
+                    if index == 0 {
+                        original_label = Some((label, right));
+                        exclude_list_label(&mut tagged.view.glyphs)?;
+                    } else if original_label.as_ref().is_none_or(|(previous, before_right)| {
+                        !previous.precedes(&label) || (right - before_right).abs() > 1.0
+                    }) {
+                        return Err("The new item must preserve the list's numbering or bullet and indentation.".into());
+                    }
+                }
                 if index == 0 && tagged.target_instances == 1 {
                     let first = InlineOriginEvidence::from_window(&tagged.view.glyphs, start)
                         .ok_or("The first selected paragraph has no visible origin.")?;
-                    first.verify(origin)?;
+                    if let Some(origin) = origin { first.verify(origin)?; }
                     evidence.origin = Some(first);
                 }
                 if tagged.view.glyphs.len() != plain.view.glyphs.len() {
-                    return Err("The deletion probe changed the glyph sequence.".into());
+                    return Err("The paragraph probe changed the glyph sequence.".into());
                 }
                 if reference.as_ref().is_some_and(|reference| {
                     tagged.view.glyphs.iter().zip(reference).any(|(glyph, original)| {
@@ -954,13 +1010,17 @@ impl Backend {
                 }) {
                     return Err("The two inspections disagree on glyph identity.".into());
                 }
-                for (is_selected, glyph) in targets.iter_mut().zip(&mut tagged.view.glyphs) {
+                for (at, (is_selected, glyph)) in targets.iter_mut().zip(&mut tagged.view.glyphs).enumerate() {
                     if glyph.target {
+                        first_glyph[index].get_or_insert((start, at));
                         let page = start + glyph.page + 1;
-                        if *is_selected || page != expected_pages[index] {
+                        if *is_selected || *pages[index].get_or_insert(page) != page
+                            || expected_pages.is_some_and(|expected| expected[index] != page)
+                        {
                             return Err("The selected paragraph does not match its original PDF page.".into());
                         }
                         *is_selected = true;
+                        if index == 0 { first_target_order.update(glyph.text.as_bytes()); }
                         evidence.target_pages.insert(page);
                         glyph.target = false;
                     }
@@ -978,10 +1038,13 @@ impl Backend {
             start += plain.view.pages.len();
             if Some(start) == total {break}
         }
-        if counts != [1, 1] || evidence.target_pages != BTreeSet::from(expected_pages) {
-            return Err("Both selected paragraphs need unique PDF occurrences.".into());
+        if counts != [1, 1] || pages.iter().any(Option::is_none) || pages[0] > pages[1]
+            || first_glyph.iter().any(Option::is_none) || first_glyph[0] >= first_glyph[1]
+        {
+            return Err("Both paragraphs need unique PDF occurrences in document order.".into());
         }
         evidence.outside_order = outside_order.map(|value| value.finalize().into());
+        evidence.first_target_order = Some(first_target_order.finalize().into());
         Ok(evidence)
     }
 
@@ -1005,6 +1068,7 @@ impl Backend {
         let tagged=probe.map(|(build,marker)|bind(build).map(|(pdf,sha)|(pdf,sha,marker))).transpose()?;
         let mut evidence = InlineEvidence { heading_format, ..InlineEvidence::default() };
         let mut outside_order = preserve_outside_order.then(Sha256::new);
+        let mut first_target_order = preserve_outside_order.then(Sha256::new);
         let mut retained_seen = vec![false; retained_markers.len()];
         let (mut start,mut total)=(0,None);
         loop {
@@ -1070,6 +1134,7 @@ impl Backend {
                 }
                 for glyph in &mut marked.view.glyphs {
                     if glyph.target {
+                        if let Some(order) = &mut first_target_order { order.update(glyph.text.as_bytes()); }
                         evidence.target_pages.insert(start + glyph.page + 1);
                     } else {
                         record_outside_text(&mut evidence.outside, &mut outside_order, glyph.text.clone());
@@ -1093,6 +1158,7 @@ impl Backend {
         require_retained_underlines(&retained_seen)?;
         evidence.protected_graphics.sort_unstable();
         evidence.outside_order = outside_order.map(|order| order.finalize().into());
+        evidence.first_target_order = first_target_order.map(|order| order.finalize().into());
         Ok(evidence)
     }
     fn predict_layout(&self,build:&Build,marker:&str,dx:f64,dy:f64,cancel:&Cancellation)->Result<CheckedInspection>{
@@ -1347,7 +1413,8 @@ impl Backend {
                 });
                 private_builds.push(before);
             }
-            Policy::DirectText { marker, retained_markers, before_probe, after_probe, origin: Some(origin), list_item, style_change, same_target_page, delete_markers, heading_format, bullet_labels, .. } => {
+            Policy::DirectText { marker, retained_markers, before_probe, after_probe, origin: Some(origin), list_item, style_change, same_target_page, delete_markers, paired_after_markers, preserve_first_target, numbered_continuation, heading_format, bullet_labels, .. } => {
+                let preserve_order = *same_target_page || paired_after_markers.is_some();
                 let retained_markers: Vec<_> = retained_markers.iter().map(String::as_str).collect();
                 let sources = before_probe.as_ref().ok_or("The inline edit is missing its source proof")?;
                 let retained = if delete_markers.is_none() {
@@ -1360,17 +1427,20 @@ impl Backend {
                 same_recipe(&plan.baseline, &probe)?;
                 let verify_before = || -> Result<Arc<InlineEvidence>> {
                     if let Some(markers) = delete_markers {
-                        return self.split_delete_evidence(&plan.baseline, &probe, markers, origin, &lease.cancel).map(Arc::new);
+                        let last = origin.delete_end_page.ok_or("The deletion is missing the second page")?;
+                        return self.paired_inline_evidence(
+                            &plan.baseline, &probe, markers, Some(origin), Some([origin.page, last]), None, &lease.cancel,
+                        ).map(Arc::new);
                     }
                     if let Some(evidence) = retained.and_then(|probe| probe.evidence.as_ref()).filter(|evidence| bullet_labels.is_none() && evidence.heading_format == *heading_format
-                        && (!*same_target_page || evidence.outside_order.is_some())) {
+                        && (!preserve_order || evidence.outside_order.is_some())) {
                         lease.cancel.check()?;
                         plan.baseline.receipt.verify()?;
                         evidence.verify_origin(origin)?;
                         return Ok(Arc::clone(evidence));
                     }
                     self.inline_evidence(
-                        &plan.baseline, Some((&probe, marker)), Some(origin), *list_item, *heading_format, bullet_labels.map(|(before, _)| before), &retained_markers, *same_target_page, &lease.cancel,
+                        &plan.baseline, Some((&probe, marker)), Some(origin), *list_item, *heading_format, bullet_labels.map(|(before, _)| before), &retained_markers, preserve_order, &lease.cancel,
                     ).map(Arc::new)
                 };
                 let (before, next) = if let Some(sources) = after_probe {
@@ -1401,14 +1471,32 @@ impl Backend {
                 if let Some(probe) = &next {
                     same_recipe(&build, probe)?;
                 }
-                let after = self.inline_evidence(
-                    &build, next.as_ref().map(|probe| (probe.as_ref(), marker.as_str())), None,
-                    *list_item, *heading_format, bullet_labels.map(|(_, after)| after), &retained_markers, *same_target_page, &lease.cancel,
-                )?;
-                if *same_target_page {
-                    if before.outside_order.is_none() || before.outside_order != after.outside_order {
-                        return Err("Surrounding text changed order during the text edit.".into());
+                let after = if let Some(markers) = paired_after_markers {
+                    let probe = next.as_ref().ok_or("Missing paragraph split proof")?;
+                    self.paired_inline_evidence(
+                        &build, probe, markers, None, None, list_item.then_some(*numbered_continuation), &lease.cancel,
+                    )?
+                } else {
+                    self.inline_evidence(
+                        &build, next.as_ref().map(|probe| (probe.as_ref(), marker.as_str())), None,
+                        *list_item, *heading_format, bullet_labels.map(|(_, after)| after), &retained_markers, preserve_order, &lease.cancel,
+                    )?
+                };
+                if preserve_order && (before.outside_order.is_none() || before.outside_order != after.outside_order) {
+                    return Err("Surrounding text changed order during the text edit.".into());
+                }
+                if *preserve_first_target && (before.first_target_order.is_none() ||
+                    before.first_target_order != after.first_target_order)
+                {
+                    return Err("The preceding passage changed during the insertion.".into());
+                }
+                if paired_after_markers.is_some() {
+                    let permissible = BTreeSet::from([origin.page, origin.page.saturating_add(1)]);
+                    if before.target_pages != BTreeSet::from([origin.page]) || !after.target_pages.is_subset(&permissible) {
+                        return Err("Both new paragraphs must fit on the original page or the next page.".into());
                     }
+                }
+                if *same_target_page {
                     let mut expected = BTreeSet::from([origin.page]);
                     if let Some(last) = origin.delete_end_page { expected.insert(last); }
                     let after_stayed = if after_probe.is_some() {
@@ -1436,7 +1524,7 @@ impl Backend {
                 {
                     return Err("This style did not change the appearance of the selected text.".into());
                 }
-                inline_probe = next.map(|build| RetainedInlineProbe {
+                inline_probe = next.filter(|_| paired_after_markers.is_none()).map(|build| RetainedInlineProbe {
                     build,
                     marker: marker.clone(),
                     evidence: (bullet_labels.is_none() && after.can_retain()).then(|| Arc::new(after)),

@@ -162,7 +162,7 @@ export type InlineFlowView = { file: string, primary: InlineRangeView, paragraph
 
 export type InlineProjectRequest = { main: string, sources: { [key in string]?: string }, };
 
-export type InlineRangeView = { range: [number, number], expected: string, text: string, partial_start?: boolean, literal_text?: string, numbered_heading?: boolean, list_item?: boolean, ordinary_bullet?: boolean, };
+export type InlineRangeView = { range: [number, number], expected: string, text: string, partial_start?: boolean, literal_text?: string, numbered_heading?: boolean, heading_after?: number, list_item?: boolean, ordinary_bullet?: boolean, numbered_tail?: boolean, };
 
 export type InlineGlyph = { text: string, x: number, y: number, width: number, height: number, };
 

@@ -67,6 +67,14 @@ export function validateObjectLayout(prepared,policy,previousPageCount) {
       throw Error('The joined PDF passage could not be verified.');
     return;
   }
+  if(policy.kind==='inline-continuation'){
+    if(!prepared.verifiedContinuation)throw Error('The new passage must map to the compiled PDF.');
+    return;
+  }
+  if(policy.kind==='inline-paragraph-split'){
+    if(!prepared.verifiedParagraphSplit)throw Error('Both new paragraphs must map to the compiled PDF.');
+    return;
+  }
   if(policy.kind==='inline-list-split'){findSplitBullet(prepared,policy);return}
   if(policy.kind==='inline-text'||policy.kind==='inline-soft-break'||policy.kind==='inline-list-join'){if(policy.text.trim())findInlineFlow(prepared,policy);return}
   if(policy.kind==='move'&&prepared.pageCount!==previousPageCount)throw new Error('The move changed the number of pages. The original document was preserved.');

@@ -530,38 +530,39 @@ test('Shift+Enter inserts a line break inside a PDF list item', async()=>{
  assert.deepEqual(ranges,[[6,0,5]]);
 });
 
-test('Enter sends a collapsed bullet caret through the structural draft lane', async()=>{
+test('Enter previews a bullet split before any compile and checks grapheme boundaries',async()=>{
  const t=await setup(), forwarded=[];
- t.run("$('auto').checked=true");
  const literal='A short bullet.';
  const context={entry:{listItem:true,ordinaryBullet:true,text:literal},surface:{
    value:literal,selection:{anchor:7,head:7},caretBoundaries:null,
    insert(text){this.value=this.value.slice(0,7)+text+this.value.slice(7);}
  }};
- t.run('(spy)=>{flushInlineEdit=spy;}')((target,format,{splitAt})=>{
+ t.run(`context=>{
+   inlineSessions.add(context);$('auto').checked=true;
+   self.timers=[];setTimeout=(fn,delay)=>{self.timers.push({fn,delay});return self.timers.length};
+   clearTimeout=()=>{};
+ }`)(context);
+ t.run('(spy)=>{flushInlineEdit=spy;}')((target,format,options)=>{
    assert.equal(target,context);
-   forwarded.push([format,splitAt]);
+   forwarded.push({options,at:target.pendingSplit.at});
  });
- const keydown=t.run('inlineKeydown');
- const event={key:'Enter',preventDefault(){}};
+ const keydown=t.run('inlineKeydown'),event={key:'Enter',preventDefault(){}};
+ context.surface.caretBoundaries=new Set([0,1,2,4,5,6,8,9,10,11,12]);
  keydown(event,context);
- assert.deepEqual(forwarded,[[null,7]]);
- context.surface.value='A e\u0301 bullet.';
- context.surface.selection={anchor:3,head:3};
- context.surface.caretBoundaries=new Set([0,1,2,4,5,6,7,8,9,10,11,12]);
- keydown(event,context);
- assert.equal(forwarded.length,1);
- context.surface.value=literal;
+ assert.equal(context.pendingSplit,undefined);
  context.surface.caretBoundaries=null;
  context.surface.selection={anchor:2,head:7};
  keydown(event,context);
- t.run("$('auto').checked=false");
+ assert.equal(context.pendingSplit,undefined);
  context.surface.selection={anchor:7,head:7};
  keydown(event,context);
- assert.equal(forwarded.length,1);
- assert.equal(context.pendingSplit.at,7);
- assert.equal(context.pendingSplit.text,literal);
  assert.equal(context.surface.value,'A short\n bullet.');
+ assert.equal(context.pendingSplit.at,7);
+ assert.deepEqual(forwarded,[]);
+ t.run('self.timers.find(timer=>timer.delay===650).fn()');
+ assert.equal(forwarded.length,1);
+ assert.equal(forwarded[0].at,7);
+ assert.equal(forwarded[0].options.automatic,true);
 });
 
 test('Backspace queues a bullet join without compiling and Ctrl+Z cancels the pending join',async()=>{
@@ -569,7 +570,7 @@ test('Backspace queues a bullet join without compiling and Ctrl+Z cancels the pe
  const context={entry:{listItem:true,ordinaryBullet:true,text:'Second.'},surface:{
    value:'Second.',selection:{anchor:0,head:0}
  }};
- t.run('(candidate,context)=>{precedingBullet=()=>candidate;inlineSessions.add(context);}')(
+ t.run('(candidate,context)=>{adjacentBulletJoin=()=>candidate;inlineSessions.add(context);}')(
    join,context);
  t.run("$('auto').checked=false;flushInlineEdit=()=>{throw Error('unexpected compile')}");
  const keydown=t.run('inlineKeydown');
@@ -2072,4 +2073,149 @@ test('explicit compile accepts one settled composition as one history step',asyn
  assert.equal(f.t.native.sources['main.tex'],'Original café');
  assert.equal(f.t.native.history.length,1);
  assert.equal(f.input.value,'Original café');
+});
+
+test('forward Delete delegates only at the end of a bullet',async()=>{
+ const t=await setup(), calls=[];
+ const first={listItem:true,ordinaryBullet:true,text:'First bullet.'};
+ const second={listItem:true,ordinaryBullet:true,text:'Second bullet.'};
+ const join={first,second,selection:{}};
+ const context={entry:first,surface:{value:first.text,selection:{anchor:3,head:3}}};
+ t.run('(candidate,calls)=>{adjacentBulletJoin=(index,entry,forward)=>{calls.push({entry,forward});return candidate}}')(join,calls);
+ t.run('target=>inlineSessions.add(target)')(context);
+ t.run("$('auto').checked=false;flushInlineEdit=()=>{throw Error('unexpected compile')}");
+ let prevented=false;
+ const keydown=t.run('inlineKeydown'),event={key:'Delete',preventDefault(){prevented=true}};
+ keydown(event,context);
+ assert.equal(prevented,false);
+ const end=first.text.length;
+ context.surface.selection={anchor:end,head:end};
+ keydown(event,context);
+ assert.equal(prevented,true);
+ assert.equal(context.pendingJoin,join);
+ assert.equal(calls.length,1);
+ assert.equal(calls[0].entry,first);
+ assert.equal(calls[0].forward,true);
+});
+
+test('PDF Enter queues an exact paragraph split and retains later typing with Auto compile off',async()=>{
+ const f=await clipboardPDFDraft(),calls=[];
+ const context=f.t.run('inlineEditContext');
+ Object.assign(context.entry,{page:1});
+ const surface=context.surface;
+ surface.rowAt=()=>context.entry.rows[0];
+ surface.select=(head,_row,anchor=head)=>f.select(anchor,head);
+ f.select(8,8);
+ f.t.run('(calls)=>{$("auto").checked=false;textOperation=async(selection,options)=>{calls.push({selection,options});return false}}')(calls);
+ const event={key:'Enter',preventDefault(){this.prevented=true}};
+ f.input.onkeydown(event);
+ assert.equal(event.prevented,true);
+ assert.equal(f.input.value,'Original\nsource');
+ assert.equal(f.t.native.sources['main.tex'],'Original source');
+ assert.equal(await f.t.run('flushInlineEdit')(context,null,{automatic:true}),false);
+ assert.deepEqual(calls,[]);
+ surface.insert('new ');
+ assert.equal(f.input.value,'Original\nnew source');
+ assert.equal(await f.t.run('flushInlineEdit')(context),false);
+ assert.equal(calls.length,1);
+ assert.equal(calls[0].selection.content,' ');
+ assert.equal(calls[0].options.inlinePolicy.kind,'inline-paragraph-split');
+ assert.equal(calls[0].options.inlinePolicy.secondStart,10);
+ assert.equal(calls[0].options.content,'Original\nsource');
+ assert.equal(f.input.value,'Original\nnew source');
+});
+
+test('Enter at a mapped heading opens a visible prose draft and preserves the title and range',async()=>{
+ const f=await clipboardPDFDraft(),calls=[];
+ const context=f.t.run('inlineEditContext');
+ Object.assign(context.entry,{headingAfter:40,page:1});
+ f.t.run('(calls)=>{$("auto").checked=false;textOperation=async(selection,options)=>{calls.push({selection,options});return false}}')(calls);
+ const end=f.original.length;
+ f.select(end,end);
+ const event={key:'Enter',preventDefault(){this.prevented=true}};
+ f.input.onkeydown(event);
+ assert.equal(event.prevented,true);
+ assert.equal(f.input.value,f.original+'\n');
+ assert.equal(context.pendingContinuation.kind,'heading');
+ assert.equal(await f.t.run('flushInlineEdit')(context,null,{automatic:true}),false);
+ assert.equal(calls.length,0);
+ f.surface.insert('New paragraph.');
+ assert.equal(await f.t.run('flushInlineEdit')(context),false);
+ assert.equal(calls.length,1);
+ assert.equal(calls[0].selection,context.entry);
+ assert.equal(calls[0].options.content,'New paragraph.');
+ assert.equal(calls[0].options.inlinePolicy.secondStart,42);
+ assert.equal(calls[0].options.historySelection.head,end);
+ assert.equal(f.input.value,f.original+'\nNew paragraph.');
+});
+
+test('a verified structural result finds the new row on its physical page',async()=>{
+ const t=await setup();
+ t.run(String.raw`{
+   const earlier={line:{page:2,x:10},start:0,end:5};
+   const inserted={line:{page:2,x:20},start:6,end:12};
+   const target={entry:{page:2,text:'First\nSecond',rows:[earlier,inserted]},offset:6};
+   const old={focus(){}},page1={number:1},page2={number:2};
+   state.view.pages=[page1,page2];
+   document.activeElement=old;
+   const current={surface:{element:old,value:'First\nSecond',selection:{anchor:6,head:6}}};
+   const surface={page:page2,rowAt:()=>inserted,select(head){this.selection={head}},
+     drawSelection(){}};
+   openInlineEdit=(line,page)=>{self.opened=[line.x,page.number];inlineEditContext={surface};return true};
+   revealInlineRow=(page,line)=>{self.revealed=[page.number,line.x]};
+   closeInlineEdit=()=>{};
+   restoreInlineCaret(current,'First\nSecond',6,target,target.offset,'paragraph split',{deferred:true});
+   self.result=surface.selection.head;
+ }`);
+ assert.deepEqual(Array.from(t.run('self.opened')),[20,2]);
+ assert.deepEqual(Array.from(t.run('self.revealed')),[2,20]);
+ assert.equal(t.run('self.result'),6);
+});
+
+test('a queued structural draft rebinds its source bytes after a previous publication',async()=>{
+ const f=await clipboardPDFDraft(),calls=[];
+ const context=f.t.run('inlineEditContext'),old=context.entry;
+ old.page=1;
+ context.surface.rowAt=()=>context.entry.rows[0];
+ context.surface.select=(head,_row,anchor=head)=>f.select(anchor,head);
+ context.surface.adoptPage=()=>null;
+ f.select(8,8);
+ f.input.onkeydown({key:'Enter',preventDefault(){}});
+ assert.equal(context.pendingPlainSplit.selection.start,8);
+ const next={...old,start:7,end:7+old.text.length,expected_source:'Before '+old.text};
+ f.t.run(`(next,calls)=>{
+   state.sources['main.tex']=next.expected_source;
+   state.view.inlineIndex={bySource:new Map([['main.tex',new Map([[7,next]])]])};
+   rebindInlineContext(inlineEditContext,7,next.text);
+   $('auto').checked=false;
+   textOperation=async(selection,options)=>{calls.push({selection,options});return false};
+ }`)(next,calls);
+ assert.equal(f.input.value,'Original\nsource');
+ assert.equal(await f.t.run('flushInlineEdit')(context),false);
+ assert.equal(calls[0].selection.start,15);
+ assert.equal(calls[0].selection.end,16);
+ assert.equal(calls[0].options.historySelection.head,15);
+});
+
+test('Enter adds numbered items only after the tail of a standard numbered list',async()=>{
+ const f=await clipboardPDFDraft(),context=f.t.run('inlineEditContext');
+ f.t.elements.get('auto').checked=false;
+ context.entry.listItem=true;
+ context.surface.rowAt=()=>context.entry.rows[0];
+ f.select(f.original.length,f.original.length);
+ const event={key:'Enter',preventDefault(){this.prevented=true}};
+ f.input.onkeydown(event);
+ assert.equal(event.prevented,true);
+ assert.equal(f.input.value,f.original);
+ assert.equal(context.pendingContinuation,undefined);
+
+ context.entry.numberedTail=true;
+ f.select(3,3);
+ f.input.onkeydown(event);
+ assert.equal(f.input.value,f.original);
+ f.select(f.original.length,f.original.length);
+ f.input.onkeydown(event);
+ assert.equal(context.pendingContinuation.kind,'list-item');
+ assert.equal(f.input.value,f.original+'\n');
+ assert.equal(f.builds(),0);
 });
