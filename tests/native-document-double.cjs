@@ -2,9 +2,9 @@
 // machine and byte-preservation behavior are tested separately in Rust.
 class NativeDocumentDouble {
  constructor(control){this.control=control;this.sources={'main.tex':'Original source','custom.sty':'Style source'};
-  this.revision=0;this.main='main.tex';this.engine='auto';this.history=[];this.redo=[];this.pending=new Map();}
+  this.revision=0;this.main='main.tex';this.engine='auto';this.history=[];this.redo=[];this.selection=null;this.pending=new Map();}
  snapshot(){return structuredClone({sources:this.sources,revision:this.revision,main:this.main,engine:this.engine,
-  can_undo:!!this.history.length,can_redo:!!this.redo.length,selection:null,recovery:{draft_id:null,protected_revision:null,error:null}});}
+  can_undo:!!this.history.length,can_redo:!!this.redo.length,selection:this.selection,recovery:{draft_id:null,protected_revision:null,error:null}});}
  record(){this.history.push(this.snapshot());this.redo=[];}
  async invoke(name,args){
   if(name==='inline_flows')return this.control.flows?.(args.sources[args.main]).map(primary=>({file:args.main,primary,paragraphs:[]}))??[];
@@ -38,7 +38,10 @@ class NativeDocumentDouble {
   if(name==='document_commit'){
    const pending=this.pending.get(args.token);
    if(!pending||pending.base!==this.revision||pending.build!==args.buildId)throw new Error('Invalid native candidate');
-   this.record();this.sources=structuredClone(pending.sources);this.revision++;this.pending.delete(args.token);return this.snapshot();
+   if(args.historySelection)this.selection=args.historySelection.before;
+   this.record();this.sources=structuredClone(pending.sources);
+   this.selection=args.historySelection?.after??null;
+   this.revision++;this.pending.delete(args.token);return this.snapshot();
   }
   if(name==='document_discard'){this.pending.delete(args.token);return null;}
   if(name==='document_edit'){
@@ -52,7 +55,7 @@ class NativeDocumentDouble {
   if(name==='document_history'){
    if(args.revision!==this.revision)throw new Error('Stale history');
    const from=args.redo?this.redo:this.history,to=args.redo?this.history:this.redo;
-   if(from.length){to.push(this.snapshot());const old=from.pop();this.sources=old.sources;this.main=old.main;this.engine=old.engine;this.revision++;}
+   if(from.length){to.push(this.snapshot());const old=from.pop();this.sources=old.sources;this.main=old.main;this.engine=old.engine;this.selection=old.selection;this.revision++;}
    this.pending.clear();return this.snapshot();
   }
   throw new Error('Unexpected command '+name);

@@ -56,6 +56,7 @@ impl Fixture {
             patch: candidate.recovery_patch(),
             origin,
             group: group.map(TypingGroup),
+            visual_selection: None,
         };
         self.session
             .commit(candidate, origin, group.map(TypingGroup))
@@ -436,4 +437,62 @@ fn unknown_store_entries_pause_new_protection_but_do_not_hide_valid_crash_drafts
     );
     f.store.discard(&id, &f.disk.root).unwrap();
     assert_eq!(fs::read(unknown).unwrap(), b"Keep");
+}
+
+#[test]
+fn a_visual_patch_replays_both_history_positions_in_one_revision() {
+    use texloom_core::document::VisualHistorySelection;
+    let mut f = Fixture::new("Before.\r\nW");
+    let mut journal = f.store.begin(&f.disk, &f.session).unwrap();
+    let selection = |offset| Selection {
+        file: "main.tex".into(),
+        anchor: offset,
+        head: offset,
+        secondary: vec![],
+    };
+    let before = selection("Before.\r\n".len());
+    let after = selection("Before.\r\nÉ".len());
+    let candidate = f
+        .session
+        .prepare(Patch {
+            base: Revision(0),
+            profile: None,
+            files: vec![FileChange::Edit {
+                file: "main.tex".into(),
+                edits: vec![Replacement {
+                    range: before.head..before.head + 1,
+                    expected: "W".into(),
+                    text: "É".into(),
+                }],
+            }],
+        })
+        .unwrap();
+    let history = VisualHistorySelection {
+        before: Some(before.clone()),
+        after: Some(after.clone()),
+    };
+    let patch = candidate.recovery_patch();
+    f.session.commit_visual(candidate, history.clone()).unwrap();
+    f.record(
+        &mut journal,
+        0,
+        Mutation::Patch {
+            patch,
+            origin: Origin::Canvas,
+            group: None,
+            visual_selection: Some(history),
+        },
+    )
+    .unwrap();
+    let id = journal.id().to_owned();
+    drop(journal);
+    let mut saved = f.store.recover(&id, &f.disk.root).unwrap().session;
+    assert_eq!(saved.revision(), Revision(1));
+    assert_eq!(saved.selection(), Some(&after));
+    assert!(saved.undo().unwrap());
+    assert_eq!(saved.selection(), Some(&before));
+    assert_eq!(saved.sources()["main.tex"], "Before.\r\nW");
+    assert!(saved.redo().unwrap());
+    assert_eq!(saved.selection(), Some(&after));
+    assert_eq!(saved.sources()["main.tex"], "Before.\r\nÉ");
 }

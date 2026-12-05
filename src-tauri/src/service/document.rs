@@ -3,7 +3,7 @@
 use super::*;
 use texloom_core::document::{
     self as core, projection::EditorProjection, FileChange, Origin, Patch, Profile, ProfileChange,
-    Replacement, Revision, Selection, TypingGroup,
+    Replacement, Revision, Selection, TypingGroup, VisualHistorySelection,
 };
 mod typing_recovery;
 mod source_intent;
@@ -129,7 +129,8 @@ pub struct SourceEditReply {
     pub selection: Option<EditorSelection>,
     pub recovery: RecoveryStatus,
 }
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "typegen", derive(ts_rs::TS))]
 pub struct EditorSelection {
     pub file: String,
@@ -137,6 +138,25 @@ pub struct EditorSelection {
     pub head: usize,
     pub secondary: Vec<EditorRange>,
 }
+impl EditorSelection {
+    fn to_source(self, sources: &core::Sources) -> Result<Selection> {
+        if self.secondary.len() > 9999 {
+            return Err("Too many cursors".into());
+        }
+        let projection = EditorProjection::new(sources.get(&self.file).ok_or("Source file is missing")?);
+        let offset = |value| projection.source_offset(value).map_err(fail);
+        let secondary = self.secondary.into_iter().map(|range| {
+            Ok((offset(range.anchor)?, offset(range.head)?))
+        }).collect::<Result<_>>()?;
+        Ok(Selection {
+            file: self.file,
+            anchor: offset(self.anchor)?,
+            head: offset(self.head)?,
+            secondary,
+        })
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "typegen", derive(ts_rs::TS))]
 pub struct EditorRange {
@@ -233,36 +253,13 @@ impl Backend {
         head: usize,
         secondary: Vec<EditorRange>,
     ) -> Result<SelectionReply> {
-        if secondary.len() > 9999 {
-            return Err("Too many cursors".into());
-        }
         let mut docs = self.documents.lock().map_err(fail)?;
         let slot = docs.get_mut(id).ok_or("Reopen this project")?;
         slot.require_resolved_source_intents()?;
         if slot.session.revision() != Revision(base) {
             return Err("The source revision changed".into());
         }
-        let p = EditorProjection::new(
-            slot.session
-                .sources()
-                .get(&file)
-                .ok_or("Source file is missing")?,
-        );
-        let secondary = secondary
-            .into_iter()
-            .map(|r| {
-                Ok((
-                    p.source_offset(r.anchor).map_err(fail)?,
-                    p.source_offset(r.head).map_err(fail)?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let selection = Selection {
-            file,
-            anchor: p.source_offset(anchor).map_err(fail)?,
-            head: p.source_offset(head).map_err(fail)?,
-            secondary,
-        };
+        let selection = EditorSelection { file, anchor, head, secondary }.to_source(slot.session.sources())?;
         let changed = slot.session.selection() != Some(&selection);
         slot.session.set_selection(selection.clone()).map_err(fail)?;
         if changed {
@@ -360,7 +357,7 @@ impl Backend {
             self.mark_cache_unclean()?;
         }
         let mutation = candidate.changed().then(|| texloom_build::recovery::Mutation::Patch {
-            patch: candidate.recovery_patch(), origin: Origin::Source, group: group.map(TypingGroup),
+            patch: candidate.recovery_patch(), origin: Origin::Source, group: group.map(TypingGroup), visual_selection: None,
         });
         candidate.commit(&mut slot.session, group.map(TypingGroup)).map_err(fail)?;
         if slot.session.revision() != Revision(base) {
@@ -395,7 +392,7 @@ impl Backend {
             self.mark_cache_unclean()?;
         }
         let mutation = candidate.changed().then(|| texloom_build::recovery::Mutation::Patch {
-            patch: candidate.recovery_patch(), origin: Origin::Settings, group: None,
+            patch: candidate.recovery_patch(), origin: Origin::Settings, group: None, visual_selection: None,
         });
         slot.session
             .commit(candidate, Origin::Settings, None)
@@ -620,6 +617,16 @@ impl Backend {
         token: &str,
         build_id: &str,
     ) -> Result<DocumentSnapshot> {
+        self.document_commit_with_selection(id, token, build_id, None)
+    }
+
+    pub fn document_commit_with_selection(
+        &self,
+        id: &str,
+        token: &str,
+        build_id: &str,
+        history: Option<crate::document_protocol::VisualSelectionRequest>,
+    ) -> Result<DocumentSnapshot> {
         let mut docs = self.documents.lock().map_err(fail)?;
         let slot = docs.get_mut(id).ok_or("Reopen this project")?;
         slot.require_resolved_source_intents()?;
@@ -635,6 +642,12 @@ impl Backend {
             return Err("The source revision changed".into());
         }
         approval.check(id, slot.session.revision().0, build_id)?;
+        let history = history.map(|history| -> Result<VisualHistorySelection> {
+            Ok(VisualHistorySelection {
+                before: history.before.map(|selection| selection.to_source(slot.session.sources())).transpose()?,
+                after: history.after.map(|selection| selection.to_source(pending.candidate.sources())).transpose()?,
+            })
+        }).transpose()?;
         if pending.candidate.changed() {
             self.mark_cache_unclean()?;
         }
@@ -645,10 +658,12 @@ impl Backend {
         let base = slot.session.revision().0;
         let mutation = pending.candidate.changed().then(|| texloom_build::recovery::Mutation::Patch {
             patch: pending.candidate.recovery_patch(), origin: Origin::Canvas, group: None,
+            visual_selection: history.clone(),
         });
-        slot.session
-            .commit(pending.candidate, Origin::Canvas, None)
-            .map_err(fail)?;
+        match history {
+            Some(selection) => slot.session.commit_visual(pending.candidate, selection),
+            None => slot.session.commit(pending.candidate, Origin::Canvas, None),
+        }.map_err(fail)?;
         if let Some(approval) = pending.approval {
             approval.retain_inline_probe();
         }

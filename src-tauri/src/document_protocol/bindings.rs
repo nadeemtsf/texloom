@@ -36,6 +36,7 @@ pub fn declarations() -> String {
         ProfileRequest,
         HistoryRequest,
         CommitRequest,
+        VisualSelectionRequest,
         DraftParagraphPosition, DraftSourceIntent, SourceDraftOutcome, SourceDraftRefusalReason, SourceDraftReply, SourceTarget, SourceTargetsReply,
         SourceTargetsRequest, SourceIntentRequest, SourceIntentStatusRequest,
         SourceTargetsCommand, SourceIntentCommand, SourceIntentStatusCommand,

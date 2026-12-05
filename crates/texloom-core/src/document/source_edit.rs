@@ -111,6 +111,7 @@ impl Session {
             Origin::Source,
             group,
             revision,
+            self.selection.clone(),
             after_selection.clone(),
         );
         self.sources.insert(prepared.file, prepared.text);

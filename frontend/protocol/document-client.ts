@@ -1,5 +1,5 @@
 /** Ordered browser replica. Rust owns text/history and visual approvals. */
-import type { DocumentRequests, EditorChange, EditorRange, BuildPurpose, CompileResult, SourceLocation, SourceRectangle, SelectionPoint, ResolvedSelection, DraftSourceIntent, SourceDraftReply, SourceTargetsReply } from '../../web/generated/document-ipc.js';
+import type { DocumentRequests, EditorChange, EditorRange, BuildPurpose, CompileResult, SourceLocation, SourceRectangle, SelectionPoint, ResolvedSelection, VisualSelectionRequest, DraftSourceIntent, SourceDraftReply, SourceTargetsReply } from '../../web/generated/document-ipc.js';
 import { acceptCompilation, acceptSourceLocation, acceptSourceRectangle, acceptResolvedSelection, assertSourceLine, BuildProtocolError, invokeUnit, requestBuild } from './build-protocol.js';
 import type { CompileContext } from './build-protocol.js';
 import {
@@ -188,7 +188,10 @@ export class DocumentClient {
     const reply = await requestBuild(this.invoke, 'resolve_text_selection', { projectId: this.projectId, revision: snapshot.revision, buildId, page, points, candidate });
     this.assertMappingCurrent(snapshot); return acceptResolvedSelection(reply, { snapshot, buildId, page });
   }
-  commit(token: string, buildId: string): Promise<Snapshot> { return this.enqueue('document_commit', { token, buildId }, false).then(snapshot => { this.candidates.delete(token); return snapshot; }); }
+  commit(token: string, buildId: string, historySelection?: VisualSelectionRequest): Promise<Snapshot> {
+    return this.enqueue('document_commit', { token, buildId, ...(historySelection ? {historySelection} : {}) }, false)
+      .then(snapshot => { this.candidates.delete(token); return snapshot; });
+  }
   async discard(token: string): Promise<void> {
     try { await invokeUnit(this.invoke, 'document_discard', { projectId: this.projectId, token }); }
     finally { this.candidates.delete(token); }

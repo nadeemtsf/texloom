@@ -1,6 +1,6 @@
 //! Request records used by the actual Tauri handlers. The opt-in generator
 //! exports these and the real response records; it adds no IPC commands.
-use crate::service::{EditorChange, EditorRange, DraftSourceIntent};
+use crate::service::{EditorChange, EditorRange, EditorSelection, DraftSourceIntent};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
@@ -61,6 +61,17 @@ pub struct CommitRequest {
     pub project_id: String,
     pub token: String,
     pub build_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typegen", ts(optional))]
+    pub history_selection: Option<VisualSelectionRequest>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature = "typegen", derive(ts_rs::TS))]
+pub struct VisualSelectionRequest {
+    pub before: Option<EditorSelection>,
+    pub after: Option<EditorSelection>,
 }
 
 #[derive(Serialize, Deserialize)]

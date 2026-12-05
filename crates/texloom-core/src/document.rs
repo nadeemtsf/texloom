@@ -139,6 +139,15 @@ struct HistoryEntry {
     last_revision: Revision,
 }
 
+/// Checked source coordinates for one visual history entry.
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "recovery-serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "recovery-serde", serde(deny_unknown_fields))]
+pub struct VisualHistorySelection {
+    pub before: Option<Selection>,
+    pub after: Option<Selection>,
+}
+
 /// Only the creating session can commit this immutable candidate. The service
 /// must validate compiler/PDF results before committing a visual candidate.
 pub struct Prepared {
@@ -275,6 +284,24 @@ impl Session {
         origin: Origin,
         group: Option<TypingGroup>,
     ) -> EditResult<Revision> {
+        self.commit_with_selection(prepared, origin, group, None)
+    }
+
+    pub fn commit_visual(
+        &mut self,
+        prepared: Prepared,
+        history: VisualHistorySelection,
+    ) -> EditResult<Revision> {
+        self.commit_with_selection(prepared, Origin::Canvas, None, Some(history))
+    }
+
+    fn commit_with_selection(
+        &mut self,
+        prepared: Prepared,
+        origin: Origin,
+        group: Option<TypingGroup>,
+        history: Option<VisualHistorySelection>,
+    ) -> EditResult<Revision> {
         if !Arc::ptr_eq(&self.owner, &prepared.owner) {
             return Err(EditError::ForeignSession);
         }
@@ -285,7 +312,19 @@ impl Session {
             return Ok(self.revision);
         }
         let revision = self.next_revision()?;
-        let after_selection = self.selection.as_ref().and_then(|selection| {
+        let (before, after) = match history {
+            Some(history) => {
+                if let Some(selection) = &history.before {
+                    validate_selection(&self.sources, selection)?;
+                }
+                if let Some(selection) = &history.after {
+                    validate_selection(&prepared.sources, selection)?;
+                }
+                (history.before, history.after)
+            }
+            None => (self.selection.clone(), None),
+        };
+        let after_selection = after.or_else(|| before.as_ref().and_then(|selection| {
             let selected_change = prepared.forward.files.iter().find(|change| change.file() == selection.file);
             match selected_change {
                 Some(FileChange::Edit { file, edits }) => position::ChangeMap::from_prepared(
@@ -294,13 +333,14 @@ impl Session {
                 Some(FileChange::Remove { .. }) => None,
                 _ => validate_selection(&prepared.sources, selection).ok().map(|_| selection.clone()),
             }
-        });
+        }));
         self.record_history(
             prepared.forward,
             prepared.inverse,
             origin,
             group,
             revision,
+            before,
             after_selection.clone(),
         );
         self.sources = prepared.sources;
@@ -316,9 +356,9 @@ impl Session {
         origin: Origin,
         group: Option<TypingGroup>,
         revision: Revision,
+        before_selection: Option<Selection>,
         after_selection: Option<Selection>,
     ) {
-        let before_selection = self.selection.clone();
         let bytes = change_bytes(&forward) + change_bytes(&inverse);
         let coalesce = origin == Origin::Source
             && group.is_some()

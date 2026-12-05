@@ -78,7 +78,7 @@ impl Backend {
                 slot.protection.journal = Some(store.begin(disk, &slot.session)?);
             }
             slot.protection.journal.as_mut().ok_or("Recovery protection is unavailable")?.record(
-                &store, base, Mutation::Patch { patch, origin: Origin::Source, group: None }, proposed, disk)
+                &store, base, Mutation::Patch { patch, origin: Origin::Source, group: None, visual_selection: None }, proposed, disk)
         })();
         slot.protection.error = result.as_ref().err().cloned();
         result

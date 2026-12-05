@@ -32,7 +32,9 @@ export type ProfileRequest = { projectId: string, revision: number, main: string
 
 export type HistoryRequest = { projectId: string, revision: number, redo: boolean, };
 
-export type CommitRequest = { projectId: string, token: string, buildId: string, };
+export type CommitRequest = { projectId: string, token: string, buildId: string, historySelection?: VisualSelectionRequest, };
+
+export type VisualSelectionRequest = { before: EditorSelection | null, after: EditorSelection | null, };
 
 export type DraftParagraphPosition = "before" | "after";
 

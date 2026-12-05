@@ -1081,7 +1081,7 @@ function finishJob(){
     else scheduleCompile();
   }
 }
-async function commitSources(sources,{file=state.file,policy=null,operation=null,expectedIdentity=sessionIdentity(state),trace=null,historySelection=null}={}){
+async function commitSources(sources,{file=state.file,policy=null,operation=null,expectedIdentity=sessionIdentity(state),trace=null,historySelection,historyDestination=null}={}){
   if(!fresh()||sessionIdentity(state)!==expectedIdentity)return toast('Compile the latest source before applying this edit.');
   const client=state.client,baseRevision=client.snapshot.revision;
   let nativeCandidate=null,prepared=null,committed=false,commitAttempted=false;
@@ -1094,12 +1094,17 @@ async function commitSources(sources,{file=state.file,policy=null,operation=null
     prepared=candidate.prepared;
     if(sessionIdentity(state)!==expectedIdentity)throw new StaleCandidate();
     state.mutating=true;editorReadOnly();updateControls();
-    if(historySelection){
-      await client.selection(historySelection.file,historySelection.anchor,historySelection.head);
-      if(sessionIdentity(state)!==expectedIdentity)throw new StaleCandidate();
+    let history;
+    if(historySelection!==undefined){
+      const destination=historyDestination?.(prepared);
+      const entry=destination?.entry;
+      const after=entry?.file===file&&entry.expected_source===sources[file]?
+        pdfSourceSelection(entry,destination.selection):null;
+      history={before:historySelection?{...historySelection,secondary:[]}:null,
+        after:after?{...after,secondary:[]}:null};
     }
     commitAttempted=true;
-    await client.commit(nativeCandidate.token,candidate.result.build_id);
+    await client.commit(nativeCandidate.token,candidate.result.build_id,history);
     committed=true;
     trace?.mark('native-committed');
     state.file=file;state.lastHistory=0;syncEditor();
@@ -1148,7 +1153,7 @@ async function commitSources(sources,{file=state.file,policy=null,operation=null
     }
   }
 }
-async function textOperation(selection,{dx,dy,content,literalEdits,spacingEdits,plain=false,detach=false,inlinePolicy=null,inlineFormat=null,historySelection=null}={},trace=diagnostics.begin('text-edit')){
+async function textOperation(selection,{dx,dy,content,literalEdits,spacingEdits,plain=false,detach=false,inlinePolicy=null,inlineFormat=null,historySelection,historyDestination=null}={},trace=diagnostics.begin('text-edit')){
   if(!fresh()){trace?.finish('refused');return toast('Compile the current source before changing the canvas.')}
   if(selection.kind==='source'&&state.sources[selection.file]!==selection.expected_source){trace?.finish('stale');return toast('That source selection changed. Select it again.')}
   const identity=sessionIdentity(state),id=selection.kind==='object'?selection.id:'text-'+crypto.randomUUID().slice(0,8);
@@ -1192,7 +1197,7 @@ async function textOperation(selection,{dx,dy,content,literalEdits,spacingEdits,
       }
     }
     const ok=await commitSources(plan.sources,{file:plan.file,expectedIdentity:identity,
-      operation:{kind:'text',request},trace,policy,historySelection});
+      operation:{kind:'text',request},trace,policy,historySelection,historyDestination});
     accepted=!!ok;
     if(ok&&!detach&&!direct)canvas.selectObject(id,{record:false});
     const view=state.view;trace?.finish(ok?'published':'refused',{paint:!!ok&&!view.lazy,isCurrent:()=>state.view===view&&fresh()});
@@ -1222,7 +1227,8 @@ async function reorderText(selection,{line,before,wholeParagraph=false}){
       selection:[selection.start,selection.end],expected:selection.content,
       neighbor:[neighbor.start,neighbor.end],before_neighbor:before};
     const plan=await invoke('plan_text_object',{request});
-    await commitSources(plan.sources,{file:plan.file,operation:{kind:'text',request},expectedIdentity:identity});
+    const historySelection={file:selection.file,anchor:selection.start,head:selection.end};
+    await commitSources(plan.sources,{file:plan.file,operation:{kind:'text',request},expectedIdentity:identity,historySelection});
   }catch(error){toast(message(error))}
 }
 function moveText(selection,dx,dy,trace=diagnostics.begin('text-move')){
@@ -1593,6 +1599,7 @@ function openInlineEdit(line,page,x,{extend=false,drag=false,word=false,vertical
     };
     node.onbeforeinput=event=>{
       context.selectionInput=null;
+      if(!event.isComposing&&!context.composing)capturePdfDraftSelection(context);
       if(selectionOnly||context.pendingAdjacentDelete||pdfTextRange?.owner===context){
         event.preventDefault();return;
       }
@@ -1614,6 +1621,7 @@ function openInlineEdit(line,page,x,{extend=false,drag=false,word=false,vertical
       surface.verticalX=null;
       surface.refresh();
       if(surface.value===context.entry.text){
+        context.historyBefore=null;
         context.pendingPlainDelete=null;
         context.pendingPlainSplit=null;
         context.pendingContinuation=null;
@@ -1643,6 +1651,7 @@ function openInlineEdit(line,page,x,{extend=false,drag=false,word=false,vertical
       if(event?.isTrusted===false)return;
       context.trustedEmptyCompositionInput=false;
       context.selectionInput=null;
+      capturePdfDraftSelection(context);
       clearTimeout(context.compositionEnd);context.compositionEnd=null;
       const baselineCurrent=fresh()||inlineTransaction&&state.revision===state.compiled;
       const selection=event?.isTrusted&&!selectionOnly&&!pdfTextRange&&baselineCurrent&&
@@ -1790,6 +1799,17 @@ function revealInlineRow(page,line){
   else if(bottom>viewport.bottom)scroller.scrollTop+=Math.ceil(bottom-viewport.bottom);
 }
 
+function pdfSourceSelection(entry,selection){
+  if(!selection)return null;
+  const anchor=sourceCaretForPdfPoint({entry,offset:selection.anchor});
+  const head=sourceCaretForPdfPoint({entry,offset:selection.head});
+  return anchor&&head?{file:entry.file,anchor:anchor.position,head:head.position}:null;
+}
+function collapsedSelection(offset){return {anchor:offset,head:offset}}
+function capturePdfDraftSelection(context,selection=context.surface.selection){
+  if(!selection||inlineDirty(context)||context.inFlight)return;
+  context.historyBefore={entry:context.entry,selection:pdfSourceSelection(context.entry,selection)};
+}
 function selectedInlineText(context){
   const selection=context.surface.selection;
   if(!selection||selection.anchor===selection.head)return null;
@@ -2063,9 +2083,12 @@ async function cutInlineText(event,context){
       toast('Text copied. The PDF selection could not be cut.');
       return;
     }
-  }else if(!surface.deleteSelection()||surface.value===selected.value){
-    toast('Text copied. The draft text could not be cut.');
-    return;
+  }else{
+    capturePdfDraftSelection(context,current);
+    if(!surface.deleteSelection()||surface.value===selected.value){
+      toast('Text copied. The draft text could not be cut.');
+      return;
+    }
   }
   context.cutDraft=surface.value;
 }
@@ -2082,8 +2105,9 @@ function pasteInlineText(event,context){
   if(exact){
     if(!fresh()||hasInlineDrafts())return toast('Wait for the current PDF edit to finish.');
     if(!applyPlainPdfChange(context,selection,exact))toast('The PDF selection could not be replaced.');
-  }else if(surface.insert(text)===false){
-    toast('Texloom could not paste into this PDF passage.');
+  }else{
+    capturePdfDraftSelection(context,selection);
+    if(surface.insert(text)===false)toast('Texloom could not paste into this PDF passage.');
   }
 }
 
@@ -2208,10 +2232,16 @@ async function commitAdjacentPdfDelete(context,automatic){
   const policy={kind:'inline-text',file:entry.file,page:entry.page,line:deletion.line,
     start:deletion.endPage?deletion.proofStart:entry.start,text:deletion.endPage?deletion.joined:deletion.text,
     exactDelete:true,deleteEndPage:deletion.endPage};
+  const destination=view=>{
+    const projected=view.verifiedInlineDeletion;
+    if(projected)return {entry:projected.entry,selection:collapsedSelection(projected.offset+deletion.caretInParagraph)};
+    const next=view.inlineIndex?.bySource.get(entry.file)?.get(entry.start);
+    return next?.text===deletion.text?{entry:next,selection:collapsedSelection(deletion.displayRange.start)}:null;
+  };
   context.inFlight=true;
   inlineTransaction=(async()=>{
     if(!await textOperation(deletion.selection,{content:deletion.joined,plain:true,
-        inlinePolicy:policy,historySelection:deletion.history})){
+        inlinePolicy:policy,historySelection:deletion.history,historyDestination:destination})){
       context.pendingAdjacentDelete=null;
       context.error=pending.cut?'Text copied. The cut could not be verified.':
         'The selected deletion could not be verified.';
@@ -2317,6 +2347,7 @@ function inlineKeydown(event,context){
     while(value[end]===' ')end++;
     const before=value.slice(0,start).split('\n').at(-1),after=value.slice(end).split('\n')[0];
     if(!before.trim()||!after.trim())return toast('A line break needs text on both sides.');
+    capturePdfDraftSelection(context,selection);
     surface.select(end,surface.rowAt(end),start);
     if(!context.entry.listItem)context.pendingSoftBreak=true;
     surface.insert('\n');
@@ -2391,7 +2422,10 @@ function inlineKeydown(event,context){
   }
   if(event.key==='Tab'&&!event.ctrlKey&&!event.metaKey&&!event.altKey){
     event.preventDefault();
-    if(!event.shiftKey)context.surface.insert('\t');
+    if(!event.shiftKey){
+      capturePdfDraftSelection(context);
+      context.surface.insert('\t');
+    }
     return;
   }
   if((event.ctrlKey||event.metaKey)&&event.key==='Enter'){
@@ -2647,17 +2681,36 @@ async function flushInlineEdit(context,format=null,{automatic=false,splitAt=null
   }
   const structuralCaret=continuation?entry.end:split?entry.start+splitAt:
     join?forwardJoin?join.first.end:join.second.start:null;
-  const historySelection=(paragraphSplit??exact)?.history??(structuralCaret===null?null:
-    {file:entry.file,anchor:structuralCaret,head:structuralCaret});
+  const latestSelection=context.surface.selection??context.lastSelection;
+  const recorded=structuralCaret!==null?{file:entry.file,anchor:structuralCaret,head:structuralCaret}:
+    format?pdfSourceSelection(entry,latestSelection):
+    context.historyBefore?.entry===entry?context.historyBefore.selection:null;
+  const historySelection=(paragraphSplit??exact)?.history??recorded;
+  const afterSelection=latestSelection?{anchor:latestSelection.anchor,head:latestSelection.head}:null;
+  const historyDestination=view=>{
+    if(paragraphSplit||multilineReplacement){
+      const target=view.verifiedParagraphSplit;
+      const tail=multilineReplacement?replacement.replacement.split('\n').at(-1).length:0;
+      return target?{entry:target.entry,selection:collapsedSelection(target.offset+tail)}:null;
+    }
+    if(continuation){
+      const target=view.verifiedContinuation;
+      return target?{entry:target.entry,selection:collapsedSelection(target.offset+continuationBody.length)}:null;
+    }
+    if(structure)return null;
+    const next=view.inlineIndex?.bySource.get(entry.file)?.get(entry.start);
+    return next?.text===text?{entry:next,selection:afterSelection}:null;
+  };
   context.inFlight=true;
   inlineTransaction=(async()=>{
     if(!await textOperation(continuation?.selection||paragraphSplit?.selection||exact?.selection||join?.selection||entry,{
-      content,plain:true,inlinePolicy:policy,inlineFormat:format,historySelection
+      content,plain:true,inlinePolicy:policy,inlineFormat:format,historySelection,historyDestination
     })){
       if(!format)context.error=cut?'Text copied. The cut could not be verified. Your draft is still on the page.':
         'Texloom could not verify this edit. Your draft is still on the page.';
       return false;
     }
+    context.historyBefore=null;
     if(context.pendingPlainDelete===pendingDelete)context.pendingPlainDelete=null;
     if(context.pendingReplacement===pendingReplacement)context.pendingReplacement=null;
     if(context.cutDraft===text)context.cutDraft=null;
@@ -2686,6 +2739,10 @@ async function flushInlineEdit(context,format=null,{automatic=false,splitAt=null
       const editedStart=join?.first.start??entry.start;
       const start=old.file===entry.file&&old.start>editedStart?old.start+delta:old.start;
       rebindInlineContext(other,start,other===context?text:old.text);
+      if(other===context&&other.entry!==old&&inlineDirty(other)){
+        const selection=pdfSourceSelection(other.entry,afterSelection);
+        other.historyBefore={entry:other.entry,selection};
+      }
     }
     if(split)restoreInlineCaret(context,caretBase,caretBaseOffset,findSplitBullet(state.view,policy),0,'bullet split',{deferred});
     if(join){
@@ -2753,7 +2810,7 @@ editor.onDidChangeModelContent(event=>{
   if(state.suppress||!state.project)return;
   preliminary?.clear();
   const trace=diagnostics.begin('source-feedback');
-  if(Date.now()-state.lastHistory>650)state.typingGroup++;
+  if(!state.composing&&Date.now()-state.lastHistory>650)state.typingGroup++;
   state.lastHistory=Date.now();
   const changes=event.changes.map(c=>({offset:c.rangeOffset,length:c.rangeLength,text:c.text}));
   state.client.edit(state.file,changes,state.typingGroup).catch(()=>{});sourceChanged();
@@ -2765,8 +2822,11 @@ editor.onDidChangeModelContent(event=>{
 model.undo=()=>undo();model.redo=()=>undo(true);
 editor.addAction({id:'texloom.undo',label:'Undo',precondition:'texloomCanUndo',contextMenuGroupId:'1_modification',contextMenuOrder:1,run:()=>undo()});
 editor.addAction({id:'texloom.redo',label:'Redo',precondition:'texloomCanRedo',contextMenuGroupId:'1_modification',contextMenuOrder:2,run:()=>undo(true)});
-editor.getDomNode()?.addEventListener('compositionstart',()=>{preliminary?.clear();state.composing=true;state.lastHistory=0;canvas.clear();updateControls()});
-editor.getDomNode()?.addEventListener('compositionend',()=>{state.composing=false;state.lastHistory=0;scheduleCompile();updateControls()});
+editor.onDidCompositionStart(()=>{
+  if(!state.composing)state.typingGroup++;
+  preliminary?.clear();state.composing=true;state.lastHistory=0;canvas.clear();updateControls();
+});
+editor.onDidCompositionEnd(()=>{state.composing=false;state.lastHistory=0;scheduleCompile();updateControls()});
 editor.onDidChangeCursorPosition(()=>{const position=editor.getPosition();$('cursor').textContent='Ln '+position.lineNumber+', Col '+position.column});
 function sendSelection(selections=editor.getSelections()){
   if(state.suppress||!state.client||state.opening||state.mutating||state.client.error)return;
