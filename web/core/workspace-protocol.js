@@ -186,9 +186,10 @@ export function acceptWorkspaceReply(name, args, value) {
                 const numberedTail = Object.hasOwn(flow, 'numbered_tail');
                 const literal = Object.hasOwn(flow, 'literal_text');
                 const partial = Object.hasOwn(flow, 'partial_start');
+                const generated = Object.hasOwn(flow, 'generated_anchors');
                 record(flow, ['range', 'expected', 'text', ...(heading ? ['numbered_heading'] : []),
                     ...(headingAfter ? ['heading_after'] : []), ...(item ? ['list_item'] : []),
-                    ...(bullet ? ['ordinary_bullet'] : []), ...(numberedTail ? ['numbered_tail'] : []), ...(literal ? ['literal_text'] : []), ...(partial ? ['partial_start'] : [])]);
+                    ...(bullet ? ['ordinary_bullet'] : []), ...(numberedTail ? ['numbered_tail'] : []), ...(literal ? ['literal_text'] : []), ...(partial ? ['partial_start'] : []), ...(generated ? ['generated_anchors'] : [])]);
                 require(!literal || (nonempty(flow.literal_text) && flow.literal_text !== flow.text));
                 require(!partial || (!heading && !item && flow.partial_start === true));
                 require(!heading || typeof flow.numbered_heading === 'boolean');
@@ -200,6 +201,23 @@ export function acceptWorkspaceReply(name, args, value) {
                 require(integer(start, previousEnd) && integer(end, start + 1) && end <= limit &&
                     source.slice(start, end) === flow.expected.replace(/\r\n?/gu, '\n'));
                 require(!headingAfter || heading && integer(flow.heading_after, end + 1) && flow.heading_after <= source.length);
+                if (generated) {
+                    require(Array.isArray(flow.generated_anchors) && flow.generated_anchors.length > 0);
+                    const literalText = literal ? flow.literal_text : flow.text;
+                    require(text(literalText));
+                    let displayEnd = 0, literalEnd = 0, lastCommand = start - 1;
+                    for (const anchor of flow.generated_anchors) {
+                        require(Array.isArray(anchor) && anchor.length === 4);
+                        const [from, to, literalFrom, command] = anchor;
+                        require(integer(from, displayEnd) && integer(to, from + 1) && to <= flow.text.length &&
+                            integer(literalFrom, literalEnd) && literalFrom + to - from <= literalText.length &&
+                            flow.text.slice(from, to) === literalText.slice(literalFrom, literalFrom + to - from) &&
+                            integer(command, lastCommand + 1) && command < end && source[command] === '\\');
+                        displayEnd = to;
+                        literalEnd = literalFrom + to - from;
+                        lastCommand = command;
+                    }
+                }
                 return { start, end };
             };
             const { start, end } = checkRange(group.primary, ends.get(group.file) ?? 0, source.length);

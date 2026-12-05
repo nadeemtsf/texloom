@@ -2549,3 +2549,229 @@ fn inline_paragraph_paste_real_engine_workflow() {
         assert_eq!(backend.open_project(Some(path.clone())).unwrap().sources, sources(&changed));
     }
 }
+
+#[test]
+#[ignore = "requires installed pdfLaTeX and the pinned Windows verifier"]
+fn included_tex_atoms_real_engine_workflow_rejects_an_identical_occurrence_on_the_wrong_page() {
+    let main = concat!(
+        "\\documentclass{article}\n\\pagestyle{empty}\n\\begin{document}\nIntro.\n",
+        "\\clearpage \\input{./chapter}\n\\newpage \\input{twin}\n\\end{document}"
+    );
+    const INCLUDED: &str = "Quiet 256~MiB limit---then 64\\nobreakspace{}KiB.\r\n";
+    let mut fixture = Fixture::new(main);
+    prepare_test_verifier(&mut fixture);
+    let path = fixture.root.join("project");
+    let chapter = path.join("chapter.tex");
+    let twin = path.join("twin.tex");
+    fs::write(&chapter, INCLUDED).unwrap();
+    fs::write(&twin, INCLUDED).unwrap();
+    let backend = &fixture.backend;
+    let project = backend
+        .open_project_with_profile(
+            Some(path.join("main.tex").to_string_lossy().into_owned()),
+            Some(ProjectProfile {
+                schema: 1,
+                main: "main.tex".into(),
+                engine: "pdflatex".into(),
+            }),
+        )
+        .unwrap();
+    let id = &project.id;
+    let baseline = backend.compile_document(id, 0, None, None, 1).unwrap();
+    assert!(
+        baseline.ok && baseline.verification_eligible,
+        "{}",
+        baseline.log
+    );
+    let before = backend.layout_build(&baseline.build_id).unwrap();
+    let inspection = backend
+        .inspect_layout(&before, None, &Cancellation::default())
+        .unwrap();
+    let baseline_glyphs: Vec<_> = inspection
+        .view
+        .glyphs
+        .iter()
+        .filter(|glyph| glyph.text == "Q")
+        .collect();
+    assert_eq!(baseline_glyphs.len(), 2);
+    assert_ne!(baseline_glyphs[0].page, baseline_glyphs[1].page);
+    let at = INCLUDED.find("limit").unwrap();
+    let request_at = |glyph: &verification::Glyph| -> ObjectEditRequest {
+        serde_json::from_value(json!({
+            "sources":project.sources,"main":"main.tex","file":"chapter.tex",
+            "action":"replace_plain_range","id":"included-tex-atoms","selection":[at,at+5],
+            "expected":"limit","content":"Quiet 256\u{a0}MiB quota—then 64\u{a0}KiB.","plain":true,
+            "inline_origin":{"page":glyph.page+1,"x":glyph.bounds.x,"y":glyph.bounds.y+glyph.bounds.height/2.0},
+        })).unwrap()
+    };
+    let mut expected = project.sources.clone();
+    expected.insert("chapter.tex".into(), INCLUDED.replace("limit", "quota"));
+    let wrong = backend
+        .document_prepare_visual(
+            id,
+            0,
+            expected.clone(),
+            &baseline.build_id,
+            Some(VisualOperation::Text {
+                request: request_at(baseline_glyphs[1]),
+            }),
+        )
+        .unwrap();
+    assert!(backend
+        .compile_document(id, 0, Some(&wrong.token), None, 2)
+        .is_err());
+    backend.document_discard(id, &wrong.token).unwrap();
+    assert_eq!(
+        backend.document_snapshot(id).unwrap().sources,
+        project.sources
+    );
+    let correct = backend
+        .document_prepare_visual(
+            id,
+            0,
+            expected.clone(),
+            &baseline.build_id,
+            Some(VisualOperation::Text {
+                request: request_at(baseline_glyphs[0]),
+            }),
+        )
+        .unwrap();
+    let result = backend
+        .compile_document(id, 0, Some(&correct.token), None, 3)
+        .unwrap();
+    assert!(result.ok && result.verification_eligible, "{}", result.log);
+    let commit = backend
+        .document_commit(id, &correct.token, &result.build_id)
+        .unwrap();
+    backend.save_document(id, commit.revision).unwrap();
+    assert_eq!(
+        fs::read_to_string(&chapter).unwrap(),
+        expected["chapter.tex"]
+    );
+    assert_eq!(fs::read_to_string(&twin).unwrap(), INCLUDED);
+}
+
+#[test]
+#[ignore = "requires installed TeX engines and the pinned Windows verifier"]
+fn generated_source_lookup_real_engine_workflow_uses_the_displayed_page_and_rejects_a_stale_build() {
+    let main = concat!(
+        "\\documentclass{article}\n\\pagestyle{empty}\n\\newcommand{\\Name}{Quince}\n",
+        "\\begin{document}\n\\section{Introduction}\\label{sec:intro}\n",
+        "\\clearpage \\input{./chapter}\n\\newpage \\input{twin}\n\\end{document}\n",
+    );
+    const INCLUDED: &str = concat!(
+        "Original declaration stays elsewhere.\r\n\r\n",
+        "First \\Name{} on this page.\r\n\r\n",
+        "The reference is \\ref{sec:intro} here.\r\n",
+    );
+    for engine in ["pdflatex", "xelatex", "lualatex"] {
+        let mut fixture = Fixture::new(main);
+        prepare_test_verifier(&mut fixture);
+        let root = fixture.root.join("project");
+        for file in ["chapter.tex", "twin.tex"] {
+            fs::write(root.join(file), INCLUDED).unwrap();
+        }
+        let backend = &fixture.backend;
+        let project = backend
+            .open_project_with_profile(
+                Some(root.join("main.tex").to_string_lossy().into_owned()),
+                Some(ProjectProfile {
+                    schema: 1,
+                    main: "main.tex".into(),
+                    engine: engine.into(),
+                }),
+            )
+            .unwrap();
+        let id = &project.id;
+        let flows = visual::project_inline_flows(&visual::InlineProjectRequest {
+            main: "main.tex".into(),
+            sources: project.sources.clone(),
+        })
+        .unwrap();
+        for file in ["chapter.tex", "twin.tex"] {
+            let text = flows
+                .iter()
+                .find(|flow| flow.file == file && flow.primary.text.contains("Quince"))
+                .unwrap();
+            let command = EditorProjection::new(INCLUDED)
+                .editor_offset(INCLUDED.find("\\Name").unwrap())
+                .unwrap();
+            let generated = "Quince";
+            let normal_start = text.primary.text.split_once(generated).unwrap().0;
+            let literal = text.primary.literal_text.as_deref().unwrap_or(&text.primary.text);
+            let literal_start = literal.split_once(generated).unwrap().0;
+            let start = normal_start.encode_utf16().count();
+            let end = start + generated.encode_utf16().count();
+            let literal_start = literal_start.encode_utf16().count();
+            assert_eq!(
+                text.primary.generated_anchors.as_deref(),
+                Some(&[[start, end, literal_start, command]][..])
+            );
+        }
+
+        let baseline = backend.compile_document(id, 0, None, None, 1).unwrap();
+        assert!(
+            baseline.ok && baseline.verification_eligible,
+            "{engine}: {}",
+            baseline.log
+        );
+        let artifact = backend.layout_build(&baseline.build_id).unwrap();
+        let inspection = backend
+            .inspect_layout(&artifact, None, &Cancellation::default())
+            .unwrap();
+        let lookup = |glyph: &verification::Glyph| {
+            backend.inverse(
+                &baseline.build_id,
+                glyph.page + 1,
+                glyph.bounds.x + glyph.bounds.width / 2.0,
+                glyph.bounds.y + glyph.bounds.height / 2.0,
+            )
+        };
+        for (page, file) in [(1, "chapter.tex"), (2, "twin.tex")] {
+            for (character, line) in [("Q", 3), ("1", 5)] {
+                let mut glyphs = inspection
+                    .view
+                    .glyphs
+                    .iter()
+                    .filter(|glyph| glyph.page == page && glyph.text == character);
+                let glyph = glyphs
+                    .next()
+                    .unwrap_or_else(|| panic!("{engine} page {} lacks {character}", page + 1));
+                assert!(glyphs.next().is_none());
+                let mapped = lookup(glyph).unwrap();
+                assert_eq!(
+                    (mapped.file.as_str(), mapped.line),
+                    (file, line),
+                    "{engine}"
+                );
+            }
+        }
+        assert_eq!(
+            backend.document_snapshot(id).unwrap().sources,
+            project.sources
+        );
+        for file in ["chapter.tex", "twin.tex"] {
+            assert_eq!(fs::read(root.join(file)).unwrap(), INCLUDED.as_bytes());
+        }
+        backend
+            .document_edit(
+                id,
+                0,
+                "main.tex",
+                vec![EditorChange {
+                    offset: 0,
+                    length: 0,
+                    text: "% a newer revision\n".into(),
+                }],
+                None,
+            )
+            .unwrap();
+        let first = inspection
+            .view
+            .glyphs
+            .iter()
+            .find(|glyph| glyph.text == "Q")
+            .unwrap();
+        assert!(matches!(lookup(first), Err(error) if error.contains("source changed")));
+    }
+}

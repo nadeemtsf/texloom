@@ -29,7 +29,7 @@ import {validateSelectionProbe} from './core/selection-proof.js';
 import {bidiCaretAtOffset,bidiCaretAtX,moveBidiCaret} from './core/bidi-geometry.js';
 import {bindBidiPage,buildInlineIndex,findBidiCandidates,findInlineFlow,findSplitBullet,insertedAtInlineChange,isRTLLine,adjacentBulletJoin} from './core/inline-text.js';
 import {InlineSurface,inlineSelectionMark} from './core/inline-surface.js';
-import {exactPdfParagraph,exactPdfParagraphSplit,extendPlainParagraphDelete,inlineRangeParts,literalPdfHistoryRange,moveRangeHead,moveRangeRow,moveRangeWord,planAdjacentPdfDelete,planPlainParagraphChange,planPlainParagraphDelete,rangePointAtRow,reprojectRangePoint,tailPdfParagraph} from './core/inline-range.js';
+import {exactPdfParagraph,exactPdfParagraphSplit,extendPlainParagraphDelete,generatedSourceUseAtRow,inlineRangeParts,literalPdfHistoryRange,moveRangeHead,moveRangeRow,moveRangeWord,planAdjacentPdfDelete,planPlainParagraphChange,planPlainParagraphDelete,rangePointAtRow,reprojectRangePoint,sourceCaretForPdfPoint,tailPdfParagraph} from './core/inline-range.js';
 import {createWorkspaceInvoke} from './core/workspace-protocol.js';
 import {ProjectControls,renderProjectRecents} from './core/project-controls.js';
 import {HomeLauncher} from './core/home-launcher.js';
@@ -1334,10 +1334,27 @@ async function revealPDFSource(line,page,x){
     identity===sessionIdentity(state)&&state.client===client&&state.view===view&&
     state.file===file&&document.activeElement===focus&&!inlineEditContext?.composing&&!hasInlineDrafts();
   try{
+    const mapped=view.inlineIndex?.byLine.get(line.originalLine||line);
+    const exact=mapped&&!mapped.entry.repeatedText&&
+      mapped.entry.expected_source===state.sources[mapped.entry.file];
+    const point=exact&&x>=mapped.row.line.x&&rangePointAtRow(mapped.entry,mapped.row,x);
+    const literal=point&&sourceCaretForPdfPoint(point);
+    if(literal){
+      if(!current())return;
+      if(literal.file!==state.file)activateSourceFile(literal.file);
+      const position=model.getPositionAt(literal.position);
+      editor.setPosition(position);
+      editor.revealLineInCenter(position.lineNumber);
+      editor.focus();
+      return;
+    }
     const target=await client.inverse(state.result.build_id,page.number,x,line.baseline-line.height*0.35);
     if(!current())return;
     if(target.file!==state.file)activateSourceFile(target.file);
-    editor.setPosition({lineNumber:target.line,column:1});
+    const generated=exact&&mapped.entry.file===target.file?
+      generatedSourceUseAtRow(mapped.entry,mapped.row,x):null;
+    const command=generated===null?null:model.getPositionAt(generated);
+    editor.setPosition(command?.lineNumber===target.line?command:{lineNumber:target.line,column:1});
     editor.revealLineInCenter(target.line);
     editor.focus();
   }catch(error){if(current())toast(message(error))}

@@ -70,3 +70,16 @@ test('only an eligible image control can offer source reference removal',()=>{
   for(const bad of [{...image,kind:'spacing'},{...image,reason:'Unsupported'},{...image,removable_image:false}])
     assert.throws(()=>acceptWorkspaceReply('describe_adapters',args,[bad]),WorkspaceProtocolError);
 });
+
+test('generated anchors stay inside both projected text ranges and point to authored commands',()=>{
+  const authored='2--4 \\Name{}';
+  const args={main:'main.tex',sources:{'main.tex':authored}};
+  const primary={range:[0,authored.length],expected:authored,text:'2–4 Ada',literal_text:'2--4 Ada'};
+  const check=generated_anchors=>acceptWorkspaceReply('inline_flows',args,[
+    {file:'main.tex',primary:{...primary,generated_anchors},paragraphs:[]},
+  ]);
+  const anchors=[[4,7,5,5]];
+  assert.deepEqual(check(anchors)[0].primary.generated_anchors,anchors);
+  for(const bad of [[],[[4,8,5,5]],[[4,7,4,5]],[[4,7,5,6]],[[4,7,5,13]],[[4,7,5,5],[4,7,5,5]]])
+    assert.throws(()=>check(bad),WorkspaceProtocolError);
+});

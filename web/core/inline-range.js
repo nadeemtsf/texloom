@@ -1,4 +1,4 @@
-import {buildPlainProjection,paragraphGap} from './inline-plain-source.js';
+import {buildPlainProjection,literalParagraphSourceOffset,paragraphGap} from './inline-plain-source.js';
 import {bidiCaretAtOffset,bidiCaretAtX} from './bidi-geometry.js';
 import {caretOffset, graphemeBoundaries, sourceReader, wordDeletionBoundary} from './inline-text.js';
 
@@ -131,9 +131,9 @@ function literalParagraphs(entry){
   if(entry.listItem||entry.rows[0]?.line.originalLine)return null;
   const {text,content,start}=entry;
   const cached=plainProjections.get(entry);
-  if(cached?.text===text&&cached.content===content&&cached.start===start)return cached.paragraphs;
+  if(cached?.text===text&&cached.content===content&&cached.start===start&&cached.literalPunctuation===entry.literalPunctuation)return cached.paragraphs;
   const paragraphs=buildPlainProjection(entry);
-  plainProjections.set(entry,{text,content,start,paragraphs});
+  plainProjections.set(entry,{text,content,start,paragraphs,literalPunctuation:entry.literalPunctuation});
   return paragraphs;
 }
 
@@ -296,6 +296,40 @@ export function exactPdfParagraphSplit(index,file,firstStart,secondStart,firstTe
   const second=exactPdfParagraph(index,file,secondStart,secondText);
   if(!first||!second||second.entry.page<first.entry.page||second.entry.page>first.entry.page+1)return null;
   return second;
+}
+
+/** Return the authored editor position for a verified literal PDF caret. */
+export function sourceCaretForPdfPoint(point){
+  const {entry,offset}=point;
+  const boundaries=mappedBoundaries(entry);
+  if(!Number.isInteger(offset)||boundaries&&!boundaries.has(offset))return null;
+  const ordinary=!entry.listItem&&entry.headingAfter===undefined;
+  const paragraphs=ordinary?literalParagraphs(entry):buildPlainProjection(entry);
+  if(!paragraphs&&ordinary&&entry.generatedAnchors?.length&&!entry.rows[0]?.line.originalLine){
+    const position=literalParagraphSourceOffset(entry,offset);
+    return position===null?null:{file:entry.file,position};
+  }
+  let remaining=offset;
+  for(const {text,editorOffsets} of paragraphs||[]){
+    const position=editorOffsets[remaining];
+    if(position!==undefined)return {file:entry.file,position};
+    remaining-=text.length+1;
+  }
+  return null;
+}
+
+/** A generated value can link to its use site after SyncTeX confirms its line. */
+export function generatedSourceUseAtRow(entry,row,x){
+  if(!entry.generatedAnchors||!row.offsets||!row.stops)return null;
+  for(const [from,to,position] of entry.generatedAnchors){
+    if(from>=row.end||to<=row.start)continue;
+    const start=row.offsets.indexOf(Math.max(from,row.start));
+    const end=row.offsets.indexOf(Math.min(to,row.end));
+    // Use glyph geometry instead of the nearest caret. That caret can be on
+    // the near side of this span while the click was in the neighboring glyph.
+    if(start>=0&&end>start&&x>=row.stops[start]&&x<row.stops[end])return position;
+  }
+  return null;
 }
 
 /** Reproject a saved selection from exact editor offsets onto a new PDF view. */
