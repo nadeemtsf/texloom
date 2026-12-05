@@ -342,3 +342,19 @@ test('source carets and exact edits keep each kind of authored TeX space and pun
  assert.equal(planPlainParagraphChange(literal,{anchor:2,head:2},{key:'Delete'}).selection.content,'-');
  assert.equal(sourceCaretForPdfPoint({entry:prose('A generated word','A \\word{}'),offset:4}),null);
 });
+
+test('a generated paragraph does not block precise literal carets in neighboring CRLF paragraphs',()=>{
+ const first='Unique literal source stays.',generated='First Quince on this page.',last='Last—literal.';
+ const rawFirst=first,rawGenerated='First \\Name{} on this page.',rawLast='Last---literal.';
+ const entry=prose([first,generated,last].join('\n'),[rawFirst,rawGenerated,rawLast].join('\r\n\r\n'));
+ const macro=first.length+1+generated.indexOf('Quince');
+ entry.generatedAnchors=[[macro,macro+'Quince'.length,entry.start+rawFirst.length+2+rawGenerated.indexOf('\\Name')]];
+ assert.deepEqual(sourceCaretForPdfPoint({entry,offset:12}),{file:entry.file,position:entry.start+12});
+ assert.equal(sourceCaretForPdfPoint({entry,offset:macro+1}),null);
+ assert.equal(sourceCaretForPdfPoint({entry,offset:first.length+2}),null);
+ const lastStart=first.length+generated.length+2;
+ assert.deepEqual(sourceCaretForPdfPoint({entry,offset:lastStart+5}),{
+   file:entry.file,position:entry.start+rawFirst.length+rawGenerated.length+4+'Last---'.length,
+ });
+ assert.equal(planPlainParagraphChange(entry,{anchor:12,head:12},{key:'Delete'}),null);
+});

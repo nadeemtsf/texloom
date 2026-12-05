@@ -2330,23 +2330,26 @@ test('collapsing Project Files keeps a pending PDF draft and repositions its edi
  assert.equal(f.t.native.sources['main.tex'],f.original);
 });
 
-test('Ctrl-click finds the exact literal column in an included file and bypasses inverse search',async()=>{
+test('Ctrl-click finds the exact literal column beside generated text in an included file',async()=>{
  const t=await setup(),calls=[];
  const line={text:'Line—next.',x:10,width:100,baseline:40,height:10};
- const plain='﻿Above.\r\nLine---next.';
+ const authored='Line---next.\r\n\r\nFirst \\Name{} on this page.';
+ const plain='﻿Above.\r\n'+authored;
  t.native.invoke=async(name,args)=>{calls.push({name,args});return {file:'main.tex',line:1}};
- t.run(`(line,plain)=>{
+ t.run(`(line,plain,authored)=>{
    state.mode='inline';state.sources['included.tex']=plain;
    const text=line.text;
    const offsets=Array.from({length:text.length+1},(_,index)=>index);
    const row={line,start:0,end:text.length,offsets,stops:offsets.map(i=>10+i*10)};
-   const entry={kind:'source',file:'included.tex',start:7,text,content:'Line---next.',expected_source:plain,rows:[row]};
+   const from=text.length+1+'First '.length;
+   const entry={kind:'source',file:'included.tex',start:7,text:text+'\\nFirst Quince on this page.',
+     content:authored,expected_source:plain,rows:[row],generatedAnchors:[[from,from+6,27]]};
    state.view.inlineIndex={byLine:new Map([[line,{entry,row}]])};
    model.getPositionAt=offset=>({lineNumber:2,column:offset-6});
    editor.setPosition=position=>{self.sourcePosition=position};
    editor.revealLineInCenter=line=>{self.revealedLine=line};
    editor.focus=()=>{self.sourceFocused=true};
- }`)(line,plain);
+ }`)(line,plain,authored);
  await t.run('revealPDFSource')(line,{number:2},60);
  assert.deepEqual(calls,[]);
  assert.equal(t.run('state.file'),'included.tex');

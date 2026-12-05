@@ -61,3 +61,22 @@ export function buildPlainProjection(entry){
   }
   return paragraphs;
 }
+
+// Resolve a single displayed paragraph for source navigation when another
+// paragraph in the same entry contains a generated value.
+export function literalParagraphSourceOffset(entry,offset){
+  const shown=entry.text.split('\n'),raw=entry.content.split(plainDeleteBreak);
+  if(raw.length!==shown.length*2-1||shown.some(text=>!text))return null;
+  let displayStart=0,editorStart=entry.start;
+  for(const [i,text] of shown.entries()){
+    const content=raw[i*2],displayEnd=displayStart+text.length;
+    if(offset>=displayStart&&offset<=displayEnd){
+      if(entry.generatedAnchors.some(([from,to])=>from<displayEnd&&to>displayStart))return null;
+      const projection=buildPlainProjection({text,content,start:editorStart,literalPunctuation:entry.literalPunctuation});
+      return projection?.[0].editorOffsets[offset-displayStart]??null;
+    }
+    displayStart=displayEnd+1;
+    editorStart+=(content+(raw[i*2+1]??'')).replaceAll('\r\n','\n').length;
+  }
+  return null;
+}

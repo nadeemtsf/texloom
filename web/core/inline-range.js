@@ -1,4 +1,4 @@
-import {buildPlainProjection,paragraphGap} from './inline-plain-source.js';
+import {buildPlainProjection,literalParagraphSourceOffset,paragraphGap} from './inline-plain-source.js';
 import {bidiCaretAtOffset,bidiCaretAtX} from './bidi-geometry.js';
 import {caretOffset, graphemeBoundaries, sourceReader, wordDeletionBoundary} from './inline-text.js';
 
@@ -303,7 +303,12 @@ export function sourceCaretForPdfPoint(point){
   const {entry,offset}=point;
   const boundaries=mappedBoundaries(entry);
   if(!Number.isInteger(offset)||boundaries&&!boundaries.has(offset))return null;
-  const paragraphs=entry.listItem||entry.headingAfter!==undefined?buildPlainProjection(entry):literalParagraphs(entry);
+  const ordinary=!entry.listItem&&entry.headingAfter===undefined;
+  const paragraphs=ordinary?literalParagraphs(entry):buildPlainProjection(entry);
+  if(!paragraphs&&ordinary&&entry.generatedAnchors?.length&&!entry.rows[0]?.line.originalLine){
+    const position=literalParagraphSourceOffset(entry,offset);
+    return position===null?null:{file:entry.file,position};
+  }
   let remaining=offset;
   for(const {text,editorOffsets} of paragraphs||[]){
     const position=editorOffsets[remaining];
