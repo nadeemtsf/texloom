@@ -76,7 +76,7 @@ test('a missing recent project leaves the previous project and view available',a
  await t.elements.get('home-tab').onclick();
  assert.equal(t.elements.get('workspace-editor').inert,true);
  const tools=t.elements.get('home-recents');
- assert.equal(tools.children[0].textContent,'Missing Article · main.tex');
+ assert.deepEqual(tools.children[0].children.map(child=>child.textContent),['Missing Article · main.tex',recent.path]);
  await tools.children[0].onclick();
  assert.equal(t.elements.get('toast').textContent,'Project moved');
  assert.equal(t.context.shell.homeLauncher.onHome,true);
@@ -192,7 +192,7 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
       addEventListener(){},replaceChildren(...children){this.children=children},
       append(...children){for(const child of children)child.parentElement=this;this.children.push(...children)},
       remove(){if(this.parentElement)this.parentElement.children=this.parentElement.children.filter(x=>x!==this)},
-      focus(){},showModal(){this.open=true},close(){this.open=false}};
+      focus(){context.document.activeElement=this;this.onfocus?.()},showModal(){this.open=true},close(){this.open=false}};
   }
   for(const match of markup.matchAll(/\bid="([^"]+)"/g)){
     assert.ok(!elements.has(match[1]),'Duplicate HTML ID: '+match[1]);
@@ -640,4 +640,132 @@ test('a compile that finishes after a tab switch updates only its originating pr
  await shell.switchProjectTab(original.project.id,{schedule:false});
  assert.equal(shell.state.result.build_id,'alpha-preview');
  assert.equal(shell.state.busy,false);
+});
+
+test('compiler output opens with keyboard focus and is parked while Home is visible',async()=>{
+ const t=boot();await t.context.startup;
+ const toggle=t.elements.get('log-toggle'),panel=t.elements.get('log-panel'),close=t.elements.get('close-log');
+ assert.equal(toggle.getAttribute('aria-expanded'),'false');
+ toggle.onclick();
+ assert.equal(toggle.getAttribute('aria-expanded'),'true');
+ assert.equal(t.context.document.activeElement,close);
+ await t.elements.get('home-tab').onclick();
+ assert.equal(panel.inert,true);
+ assert.equal(panel.classList.contains('home-parked'),true);
+ assert.equal(toggle.getAttribute('aria-expanded'),'false');
+ t.elements.get('editor-tab').onclick();
+ assert.equal(panel.inert,false);
+ assert.equal(panel.classList.contains('hidden'),false);
+ assert.equal(toggle.getAttribute('aria-expanded'),'true');
+ let prevented=false,stopped=false;
+ close.focus();panel.onkeydown({key:'Escape',preventDefault(){prevented=true},stopPropagation(){stopped=true}});
+ assert.equal(prevented,true);
+ assert.equal(stopped,true);
+ assert.equal(panel.classList.contains('hidden'),true);
+ assert.equal(toggle.getAttribute('aria-expanded'),'false');
+ assert.equal(t.context.document.activeElement,toggle);
+});
+
+test('compiler announces the settled outcome and retains the prior PDF on failure or cancellation',async()=>{
+ const t=boot({deferCompile:true});await tick();
+ const announcement=t.elements.get('compile-announcement'),visible=t.elements.get('compile-state');
+ const state=t.context.shell.state;
+ const compile=()=>t.elements.get('compile').onclick();
+ assert.equal(announcement.textContent,'Compiling candidate…');
+ t.context.finishCompile(structuredClone(finalReply));await t.context.startup;
+ assert.equal(announcement.textContent,'PDF compiled. 1 page.');
+ assert.equal(visible.textContent,'');
+ const previous=state.view;
+ const failing=compile();await tick();
+ t.context.failCompile(Error('Synthetic compiler failure'));await failing;
+ assert.equal(state.view,previous);
+ assert.equal(visible.textContent,'Compile failed');
+ assert.equal(announcement.textContent,'Compilation failed. The previous PDF is still visible. Open Compiler output for details.');
+ const canceled=compile();await tick();
+ await t.elements.get('cancel-compile').onclick();
+ t.context.finishCompile(structuredClone(finalReply));await canceled;
+ assert.equal(state.view,previous);
+ assert.equal(visible.textContent,'Compile canceled');
+ assert.equal(announcement.textContent,'Compilation canceled.');
+});
+
+test('an old compiler failure does not announce failure for a newer source draft',async()=>{
+ const t=boot({deferCompile:true});await tick();
+ t.context.finishCompile(structuredClone(finalReply));await t.context.startup;
+ const compile=t.elements.get('compile').onclick();await tick();
+ await changeSource(t,source=>source.replace('Native shell fixture','newer draft'));
+ t.context.failCompile(Error('Stale compiler result'));await compile;
+ assert.equal(t.elements.get('compile-state').textContent,'');
+ assert.equal(t.elements.get('compile-announcement').textContent,'');
+ assert.doesNotMatch(t.elements.get('banner').textContent,/Stale compiler result/);
+});
+
+test('project tabs show unsaved changes for the owning project without replacing the active button',async()=>{
+ const t=boot();await t.context.startup;
+ const {state,updateControls,openProject,switchProjectTab}=t.context.shell;
+ const button=id=>t.elements.get('project-tabs').children.flatMap(tab=>tab.children).find(control=>control.dataset.projectTab===id);
+ const first=button('fixture');
+ assert.equal(first.dataset.unsaved,'false');
+ first.focus();
+ const original=state.sources['main.tex'];
+ state.sources['main.tex']=original+'Unsaved change';
+ updateControls();
+ assert.equal(button('fixture'),first);
+ assert.equal(t.context.document.activeElement,first);
+ assert.equal(first.dataset.unsaved,'true');
+ assert.equal(first.getAttribute('aria-label'),'Fixture, unsaved changes');
+ await openProject('C:/other/main.tex');
+ assert.equal(button('fixture').dataset.unsaved,'true');
+ assert.equal(button('opened-path').dataset.unsaved,'false');
+ assert.equal(await switchProjectTab('fixture',{schedule:false}),true);
+ state.saved={'main.tex':state.sources['main.tex']};
+ updateControls();
+ assert.equal(button('fixture').dataset.unsaved,'false');
+ assert.equal(button('fixture').getAttribute('aria-label'),'Fixture');
+});
+
+test('Home distinguishes recent projects with identical names and opens the selected path',async()=>{
+ const entries=['Alpha','Beta'].map(folder=>({
+   name:'Article',main:'main.tex',path:'C:/Synthetic/'+folder+'/Article/main.tex',engine:'auto',opened:100,
+ }));
+ const t=boot({example:false,recents:entries});await t.context.startup;
+ const buttons=t.elements.get('home-recents').children;
+ assert.equal(buttons.length,2);
+ for(const [index,entry] of entries.entries()){
+   assert.deepEqual(buttons[index].children.map(el=>el.textContent),['Article · main.tex',entry.path]);
+   assert.equal(buttons[index].title,entry.path);
+ }
+ await buttons[1].onclick();
+ assert.deepEqual(t.calls.filter(([command])=>command==='open_recent').map(([,args])=>args.path),[entries[1].path]);
+});
+
+test('the split control adjusts both by keyboard and pointer without compiling the project',async()=>{
+ const t=boot();await t.context.startup;
+ const divider=t.elements.get('pane-divider'),panes=t.elements.get('workspace-panes');
+ const updates=[],compileCount=t.compileStates.length;
+ panes.style.setProperty=(name,value)=>updates.push([name,value]);
+ panes.getBoundingClientRect=()=>({width:800});
+ divider.setPointerCapture=pointer=>{divider.pointer=pointer};
+ divider.hasPointerCapture=pointer=>divider.pointer===pointer;
+ divider.releasePointerCapture=()=>{divider.pointer=null};
+ function key(key,modifiers={}){
+  const event={key,preventDefault(){this.handled=true},...modifiers};
+  divider.onkeydown(event);return !!event.handled;
+ }
+ assert.equal(key('ArrowRight'),true);
+ assert.equal(divider.getAttribute('aria-valuenow'),'49');
+ assert.equal(key('End'),true);
+ assert.equal(divider.getAttribute('aria-valuenow'),'70');
+ assert.equal(key('ArrowLeft',{ctrlKey:true}),false);
+ divider.ondblclick();
+ assert.equal(divider.getAttribute('aria-valuenow'),'44');
+ divider.onpointerdown({button:0,isPrimary:true,pointerId:2,clientX:420,preventDefault(){}});
+ divider.onpointermove({pointerId:3,clientX:900});
+ assert.equal(divider.getAttribute('aria-valuenow'),'44');
+ divider.onpointermove({pointerId:2,clientX:500});
+ assert.equal(divider.getAttribute('aria-valuenow'),'54');
+ divider.onpointercancel({pointerId:2});
+ assert.equal(divider.getAttribute('aria-valuenow'),'44');
+ assert.deepEqual(updates.at(-1),['--source-pane-share','44%']);
+ assert.equal(t.compileStates.length,compileCount);
 });

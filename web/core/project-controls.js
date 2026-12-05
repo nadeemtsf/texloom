@@ -3,7 +3,12 @@ export function renderProjectRecents(document,list,recent,openRecent) {
   for(const entry of recent){
     const button=document.createElement('button');
     button.type='button';
-    button.textContent=entry.name+' · '+entry.main;
+    const name=document.createElement('span'),location=document.createElement('span');
+    name.className='recent-project-name';
+    name.textContent=entry.name+' · '+entry.main;
+    location.className='recent-project-location';
+    location.textContent=entry.path;
+    button.append(name,location);
     button.title=entry.path;
     button.onclick=()=>openRecent(entry);
     list.append(button);

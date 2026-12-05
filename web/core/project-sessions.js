@@ -3,7 +3,7 @@
 const projectFields=[
   'project','client','sources','saved','savedProfile','file','engine','revision','compiled',
   'result','pdf','view','canUndo','canRedo','typingGroup','recovery','restoredDirty','zoom','compileApproved',
-  'mode','busy','pending','cancelRequested'
+  'mode','busy','pending','cancelRequested','compileFeedback'
 ];
 
 export function canParkProject(state,{preview=false}={}){
