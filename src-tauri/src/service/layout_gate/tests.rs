@@ -2775,3 +2775,151 @@ fn generated_source_lookup_real_engine_workflow_uses_the_displayed_page_and_reje
         assert!(matches!(lookup(first), Err(error) if error.contains("source changed")));
     }
 }
+
+#[test]
+#[ignore = "requires installed pdfLaTeX and the pinned Windows verifier"]
+fn paragraph_spacing_real_engine_workflow_keeps_rendered_content_and_exact_source_through_save_and_undo() {
+    let main = concat!(
+        "\\documentclass[12pt]{article}\n\\pagestyle{empty}\n",
+        "\\setlength{\\parindent}{40pt}\n\\setlength{\\parindent}{12pt}\n",
+        "\\begin{document}\nQuiet heading.\n\n",
+        "\\input{signature}\n\nStable footer.\n\\end{document}\n",
+    );
+    const SIGNATURE: &str = concat!(
+        "\\noindent\\begin{minipage}{\\linewidth}\r\n",
+        "First line\\\\*[ +02.0 pt ]\r\n",
+        "Second line.\r\n\\end{minipage}\r\n",
+    );
+    let mut fixture = Fixture::new(main);
+    prepare_test_verifier(&mut fixture);
+    let root = fixture.root.join("project");
+    let main_path = root.join("main.tex");
+    let included_path = root.join("signature.tex");
+    fs::write(&included_path, SIGNATURE).unwrap();
+    let backend = &fixture.backend;
+    let profile = || ProjectProfile {
+        schema: 1,
+        main: "main.tex".into(),
+        engine: "pdflatex".into(),
+    };
+    let path = || Some(main_path.to_string_lossy().into_owned());
+    let project = backend
+        .open_project_with_profile(path(), Some(profile()))
+        .unwrap();
+    let id = &project.id;
+    let original = backend.compile_document(id, 0, None, None, 1).unwrap();
+    assert!(
+        original.ok && original.verification_eligible,
+        "{}",
+        original.log
+    );
+
+    // The first of two assignments has no effect when the second overrides it.
+    let ignored = AdapterRequest {
+        sources: project.sources.clone(),
+        main: "main.tex".into(),
+        file: "main.tex".into(),
+        expected_source: main.into(),
+        control: Some(0),
+        selection: None,
+        key: "length".into(),
+        value: "18pt".into(),
+    };
+    let wait = |request: AdapterRequest| {
+        let plan = super::super::plan_adapter(request.clone()).unwrap();
+        backend
+            .document_prepare_visual(
+                id,
+                0,
+                plan.sources,
+                &original.build_id,
+                Some(VisualOperation::Adapter { request }),
+            )
+            .unwrap()
+    };
+    let unused = wait(ignored);
+    assert!(
+        matches!(backend.compile_document(id, 0, Some(&unused.token), None, 2), Err(message)
+        if message.contains("no visible effect"))
+    );
+    backend.document_discard(id, &unused.token).unwrap();
+    assert_eq!(
+        backend.document_snapshot(id).unwrap().sources,
+        project.sources
+    );
+
+    let controls = super::super::describe_project_adapters(
+        &visual::InlineProjectRequest {
+            sources: project.sources.clone(),
+            main: "main.tex".into(),
+        },
+        "signature.tex",
+    )
+    .unwrap();
+    let gap = controls
+        .iter()
+        .find(|control| control.kind == "paragraph-spacing")
+        .unwrap();
+    let request = AdapterRequest {
+        sources: project.sources.clone(),
+        main: "main.tex".into(),
+        file: "signature.tex".into(),
+        expected_source: SIGNATURE.into(),
+        control: Some(gap.id),
+        selection: None,
+        key: "break_length".into(),
+        value: "14".into(),
+    };
+    let pending = wait(request);
+    let changed = backend
+        .compile_document(id, 0, Some(&pending.token), None, 3)
+        .unwrap();
+    assert!(
+        changed.ok && changed.verification_eligible,
+        "{}",
+        changed.log
+    );
+
+    let y_positions = |build_id| {
+        let build = backend.layout_build(build_id).unwrap();
+        let inspected = backend
+            .inspect_layout(&build, None, &Cancellation::default())
+            .unwrap();
+        ["Q", "F", "S"].map(|letter| {
+            inspected
+                .view
+                .glyphs
+                .iter()
+                .find(|g| g.text == letter)
+                .unwrap()
+                .bounds
+                .y
+        })
+    };
+    let before = y_positions(&original.build_id);
+    let after = y_positions(&changed.build_id);
+    assert!((after[0] - before[0]).abs() < 0.1 && (after[1] - before[1]).abs() < 0.1);
+    assert!((after[2] - before[2] - 12.0 * 72.0 / 72.27).abs() < 0.5);
+
+    let edited = backend
+        .document_commit(id, &pending.token, &changed.build_id)
+        .unwrap();
+    backend.save_document(id, edited.revision).unwrap();
+    assert_eq!(fs::read(&main_path).unwrap(), main.as_bytes());
+    assert_eq!(
+        fs::read(&included_path).unwrap(),
+        SIGNATURE.replace("+02.0", "14").as_bytes()
+    );
+    let reopened = Backend::new(fixture.root.join("reopened"))
+        .open_project_with_profile(path(), Some(profile()))
+        .unwrap();
+    assert_eq!(
+        reopened.sources["signature.tex"],
+        SIGNATURE.replace("+02.0", "14")
+    );
+    let undone = backend
+        .document_history(id, edited.revision, false)
+        .unwrap();
+    backend.save_document(id, undone.revision).unwrap();
+    assert_eq!(fs::read(&included_path).unwrap(), SIGNATURE.as_bytes());
+}

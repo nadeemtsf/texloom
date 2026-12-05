@@ -258,6 +258,7 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
       if(name==='compile_document')compileStates.push({saving:context.shell.state.saving,opening:context.shell.state.opening,projectId:context.shell.state.project.id});
       if(name==='compile_document'&&deferCompile){context.progressRequest=args;return new Promise((resolve,reject)=>{context.finishCompile=resolve;context.failCompile=reject})}
       if(deferCompile&&['verify_build','pin_displayed_build','cancel_compilation','export_document_build'].includes(name))return null;
+      if(name==='describe_adapters')return [];
       if(name==='plan_adapter'&&adapterFailure)throw Error(adapterFailure);
       throw Error('Test compiler unavailable');
     }};
@@ -275,7 +276,7 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
   const startup=example?"$('home-example').onclick()":'launchApp()';
   let script=app.replace(/^import .*;\r?$/gm,'').replace(/void launchApp\(\);\s*$/,'globalThis.startup = '+startup+';');
   if(enablePreliminary)script=script.replace('const ENABLE_PRELIMINARY_PREVIEW = false;','const ENABLE_PRELIMINARY_PREVIEW = true;');
-  vm.runInNewContext(script+'\nglobalThis.shell={state,preliminary,updateControls,applyLayoutControl,showFailure,projectControls,homeLauncher,projectSessions,openProject,switchProjectTab,compile};',context,{filename:'web/app.js'});
+  vm.runInNewContext(script+'\nglobalThis.shell={state,preliminary,updateControls,applyLayoutControl,getLayoutContext:()=>layoutContext,showFailure,projectControls,homeLauncher,projectSessions,openProject,switchProjectTab,compile};',context,{filename:'web/app.js'});
   return {context,calls,compileStates,elements,options,model,handlers,autoTimers};
 }
 
@@ -595,15 +596,16 @@ test('a refused layout value stays readable inside the open modal and cannot cha
   const {state,applyLayoutControl}=t.context.shell;
   state.result={verification_eligible:true};state.compiled=state.revision;
   const before=structuredClone(state.sources),revision=state.revision,callCount=t.calls.length;
-  t.elements.get('controls-dialog').showModal();
-  const context={identity:transactions.sessionIdentity(state),file:state.file,source:state.sources[state.file],sources:before,main:state.project.main};
+  await t.elements.get('layout-controls').onclick();
+  const context=t.context.shell.getLayoutContext();
+  assert.equal(context.file,state.file);
   await applyLayoutControl(context,{control:0,key:'factor',value:'4',selection:null});
   assert.equal(t.elements.get('controls-dialog').open,true);
   assert.equal(t.elements.get('controls-message').textContent,explanation);
   assert.notEqual(t.elements.get('toast').textContent,explanation);
   assert.deepEqual({...state.sources},before);assert.equal(state.revision,revision);
   assert.equal(state.canUndo,false);assert.equal(state.canRedo,false);
-  assert.deepEqual(t.calls.slice(callCount).map(([name])=>name),['plan_adapter']);
+  assert.deepEqual(t.calls.slice(callCount).map(([name])=>name),['describe_adapters','plan_adapter']);
 });
 
 test('stale layout controls explain the refusal in the modal before asking native code to plan',async()=>{

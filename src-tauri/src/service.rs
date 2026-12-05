@@ -20,7 +20,7 @@ mod adapters;
 mod project_workflows;
 pub use project_workflows::{ProjectProfile,RecentProject,ImportedProject,EncodingIssue,EncodingReview,EncodingChoice,ImportedImage};
 pub use adapters::{AdapterControl, AdapterParameter, AdapterPlan, AdapterRequest};
-pub use adapters::{describe as describe_adapters, plan as plan_adapter};
+pub use adapters::{describe as describe_adapters, describe_project as describe_project_adapters, plan as plan_adapter};
 pub use layout_gate::{InlineGlyphPage, InlineGlyphRequest, VisualOperation};
 #[cfg(feature = "typegen")]
 pub use layout_gate::InlineGlyph;

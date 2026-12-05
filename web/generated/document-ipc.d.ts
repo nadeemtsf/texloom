@@ -186,7 +186,7 @@ export type ProjectRequest = { projectId: string, };
 
 export type DraftRequest = { draftId: string, };
 
-export type SourceControlsRequest = { source: string, };
+export type SourceControlsRequest = { source?: string, project?: InlineProjectRequest, file?: string, };
 
 export type AdapterCommandRequest = { request: AdapterRequest, };
 

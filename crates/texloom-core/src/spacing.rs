@@ -61,7 +61,7 @@ fn factor(unit: &str) -> Option<f64> {
         _ => None,
     }
 }
-fn parameter(source: &str, range: Range<usize>) -> Parameter {
+pub(crate) fn parameter(source: &str, range: Range<usize>) -> Parameter {
     let raw = &source[range.clone()];
     let start = range.start + raw.len() - raw.trim_start().len();
     let text = raw.trim();
@@ -118,6 +118,15 @@ pub fn describe(fragment: &str, document: &str) -> Result<Vec<Parameter>> {
     }
     Ok(result)
 }
+pub(crate) fn numeric_replacement(parameter: &Parameter, value: &str) -> Result<Option<String>> {
+    let old = parameter.value.ok_or("This spacing expression requires source editing")?;
+    let value = decimal(value)?;
+    if (value * factor(&parameter.unit).ok_or("Unsupported spacing unit")?).abs() > 400.0 {
+        return Err("Keep explicit line spacing within 400 PDF points".into());
+    }
+    Ok((value != old).then(|| value.to_string()))
+}
+
 pub fn apply(fragment: &str, expected: &str, document: &str, edits: &[Edit]) -> Result<String> {
     if fragment != expected {
         return Err("The selected content changed. Reopen its editor.".into());
@@ -135,15 +144,8 @@ pub fn apply(fragment: &str, expected: &str, document: &str, edits: &[Edit]) -> 
         let p = parameters
             .get(edit.id)
             .ok_or("The spacing parameter no longer exists")?;
-        let old = p
-            .value
-            .ok_or("This spacing expression requires source editing")?;
-        let value = decimal(&edit.value)?;
-        if (value * factor(&p.unit).ok_or("Unsupported spacing unit")?).abs() > 400.0 {
-            return Err("Keep explicit line spacing within 400 PDF points".into());
-        }
-        if value != old {
-            patches.push((p.range.clone(), value.to_string()))
+        if let Some(number) = numeric_replacement(p, &edit.value)? {
+            patches.push((p.range.clone(), number));
         }
     }
     patches.sort_by_key(|(r, _)| std::cmp::Reverse(r.start));

@@ -1,5 +1,6 @@
 //! Parameter adapters retain surrounding tokens and refuse unknown grammars.
 use super::{argument, command, comment_end, skip_literal, skip_space, Result};
+use crate::{document::Sources, inline_flow, spacing};
 use std::{collections::BTreeSet, ops::Range};
 
 #[derive(Clone, Debug)]
@@ -22,6 +23,7 @@ pub struct Control {
 #[derive(Clone)]
 enum Slot {
     Value(Range<usize>),
+    BreakLength(spacing::Parameter),
     Column(Range<usize>),
     Image {
         options: Option<Range<usize>>,
@@ -142,7 +144,7 @@ fn parameter(key: &str, label: &str, value: &str, editable: bool) -> Parameter {
         reason: (!editable).then(|| "This expression requires source editing.".into()),
     }
 }
-fn scan(source: &str) -> Vec<Parsed> {
+fn scan(source: &str, flows: impl IntoIterator<Item = inline_flow::InlineFlow>) -> Vec<Parsed> {
     let mut found = Vec::new();
     let mut i = 0;
     let newlines = source
@@ -213,7 +215,17 @@ fn scan(source: &str) -> Vec<Parsed> {
                     }else{first};
                     let text=&source[value.clone()];params.push(parameter("length","Length",text,dimension(text,true,false)));slots.push(Slot::Value(value));
                 }
-                return Ok(Some((if cmd=="\\fontsize"{"typography"}else{"spacing"}.into(),cmd.trim_start_matches('\\').into(),params,slots,None,finish)))
+                let (kind, label) = match cmd {
+                    "\\fontsize" => ("typography", "fontsize"),
+                    "\\vspace" => ("paragraph-spacing", "Vertical gap at this command"),
+                    "\\setlength" => match source[argument(source, after)?.0].trim() {
+                        "\\parindent" => ("paragraph-spacing", "First-line indentation in this TeX scope"),
+                        "\\parskip" => ("paragraph-spacing", "Paragraph gap in this TeX scope"),
+                        _ => ("spacing", "setlength"),
+                    },
+                    _ => ("spacing", "hspace"),
+                };
+                return Ok(Some((kind.into(),label.into(),params,slots,None,finish)))
             }
             if cmd=="\\begin" {
                 let (env,next)=argument(source,end)?;let env=&source[env];
@@ -277,6 +289,39 @@ fn scan(source: &str) -> Vec<Parsed> {
             _ => (),
         }
     }
+    // Append projected breaks so existing command control IDs remain stable.
+    for flow in flows {
+        for (start, range) in inline_flow::explicit_line_breaks(source, &flow) {
+            if found.len() >= 2000 {
+                return found;
+            }
+            let parameter = spacing::parameter(source, range.clone());
+            let value = if parameter.reason.is_none() { &source[parameter.range.clone()] } else { &source[range.clone()] };
+            let label = if parameter.reason.is_none() {
+                format!("Extra space after this line ({})", parameter.unit)
+            } else {
+                "Extra space after this line".into()
+            };
+            found.push(Parsed {
+                control: Control {
+                    id: found.len(),
+                    kind: "paragraph-spacing".into(),
+                    label,
+                    line: line(start),
+                    parameters: vec![Parameter {
+                        key: "break_length".into(),
+                        label: "Length".into(),
+                        value: value.into(),
+                        reason: parameter.reason.clone(),
+                    }],
+                    reason: None,
+                    removable_image: false,
+                },
+                slots: vec![Slot::BreakLength(parameter)],
+                command: start..range.end + 1,
+            });
+        }
+    }
     found
 }
 fn placement(value: &str) -> bool {
@@ -285,8 +330,23 @@ fn placement(value: &str) -> bool {
             && value.chars().all(|c| "htbp!H".contains(c))
             && (!value.contains('H') || value == "H")
 }
+fn project_break_flows(source: &str, sources: &Sources, main: &str, file: &str) -> Vec<inline_flow::InlineFlow> {
+    if !source.contains(r"\\") {
+        return Vec::new();
+    }
+    inline_flow::project_inline_flows(sources, main).into_iter()
+        .filter_map(|(path, flow)| (path == file).then_some(flow)).collect()
+}
+
 pub fn describe(source: &str) -> Vec<Control> {
-    scan(source).into_iter().map(|p| p.control).collect()
+    let flows = if source.contains(r"\\") { inline_flow::inline_flows(source) } else { Vec::new() };
+    scan(source, flows).into_iter().map(|p| p.control).collect()
+}
+
+pub fn describe_project(sources: &Sources, main: &str, file: &str) -> Result<Vec<Control>> {
+    let source = sources.get(file).ok_or("The source file is missing")?;
+    Ok(scan(source, project_break_flows(source, sources, main, file))
+        .into_iter().map(|p| p.control).collect())
 }
 
 // Deletion has a narrower source scope than resizing. Removing a standalone
@@ -317,11 +377,26 @@ pub fn apply(source: &str, expected: &str, id: usize, key: &str, value: &str) ->
     if source != expected {
         return Err("The source changed. Review its controls again.".into());
     }
-    let mut parsed = scan(source);
-    if id >= parsed.len() {
+    let flows = if source.contains(r"\\") { inline_flow::inline_flows(source) } else { Vec::new() };
+    apply_control(source, scan(source, flows), id, key, value).map(|(source, _)| source)
+}
+
+pub fn apply_project(
+    sources: &Sources, main: &str, file: &str, expected: &str, id: usize, key: &str, value: &str,
+) -> Result<(String, bool)> {
+    let source = sources.get(file).ok_or("The source file is missing")?;
+    if source != expected {
+        return Err("The source changed. Review its controls again.".into());
+    }
+    apply_control(source, scan(source, project_break_flows(source, sources, main, file)), id, key, value)
+}
+
+fn apply_control(source: &str, mut controls: Vec<Parsed>, id: usize, key: &str, value: &str) -> Result<(String, bool)> {
+    if id >= controls.len() {
         return Err("That source control no longer exists".into());
     }
-    let parsed = parsed.swap_remove(id);
+    let parsed = controls.swap_remove(id);
+    let paragraph_spacing = parsed.control.kind == "paragraph-spacing";
     if let Some(reason) = parsed.control.reason {
         return Err(reason);
     }
@@ -331,7 +406,7 @@ pub fn apply(source: &str, expected: &str, id: usize, key: &str, value: &str) ->
         }
         let mut result = source.to_owned();
         result.replace_range(parsed.command, "");
-        return Ok(result);
+        return Ok((result, false));
     }
     let index = parsed
         .control
@@ -342,6 +417,13 @@ pub fn apply(source: &str, expected: &str, id: usize, key: &str, value: &str) ->
     let parameter = &parsed.control.parameters[index];
     if let Some(reason) = &parameter.reason {
         return Err(reason.clone());
+    }
+    if let Slot::BreakLength(parameter) = &parsed.slots[index] {
+        let mut result = source.to_owned();
+        if let Some(number) = spacing::numeric_replacement(parameter, value)? {
+            result.replace_range(parameter.range.clone(), &number);
+        }
+        return Ok((result, paragraph_spacing));
     }
     let value = value.trim();
     let valid = match key {
@@ -359,7 +441,7 @@ pub fn apply(source: &str, expected: &str, id: usize, key: &str, value: &str) ->
         "size" | "leading" => dimension(value, false, true),
         _ => {
             value.is_empty() && ["image", "layout"].contains(&parsed.control.kind.as_str())
-                || dimension(value, parsed.control.kind == "spacing", false)
+                || dimension(value, parsed.control.kind == "spacing" || paragraph_spacing, false)
         }
     };
     if !valid {
@@ -367,6 +449,7 @@ pub fn apply(source: &str, expected: &str, id: usize, key: &str, value: &str) ->
     }
     let (range, replacement) = match &parsed.slots[index] {
         Slot::Value(range) => (range.clone(), value.into()),
+        Slot::BreakLength(_) => unreachable!("line breaks use their existing unit"),
         Slot::Column(range) => {
             let kind = source.as_bytes()[range.start];
             let kind = if matches!(kind, b'p' | b'm' | b'b') {
@@ -406,7 +489,7 @@ pub fn apply(source: &str, expected: &str, id: usize, key: &str, value: &str) ->
                         (slot.clone(), format!("{key}={value}"))
                     }
                 } else if value.is_empty() {
-                    return Ok(source.into());
+                    return Ok((source.into(), paragraph_spacing));
                 } else {
                     (
                         range.end..range.end,
@@ -414,18 +497,18 @@ pub fn apply(source: &str, expected: &str, id: usize, key: &str, value: &str) ->
                     )
                 }
             } else if value.is_empty() {
-                return Ok(source.into());
+                return Ok((source.into(), paragraph_spacing));
             } else {
                 (*after..*after, format!("[{key}={value}]"))
             }
         }
     };
     if source[range.clone()] == replacement {
-        return Ok(source.into());
+        return Ok((source.into(), paragraph_spacing));
     }
     let mut result = source.to_string();
     result.replace_range(range, &replacement);
-    Ok(result)
+    Ok((result, paragraph_spacing))
 }
 
 pub fn style(
@@ -727,5 +810,95 @@ fn remove_only_the_named_standalone_image_use_and_preserve_source_separators() {
         let controls = describe(unsupported);
         assert!(!controls[0].removable_image, "{unsupported}");
         assert!(apply(unsupported, unsupported, controls[0].id, "remove_image_reference", "").is_err());
+    }
+}
+
+#[cfg(test)]
+mod paragraph_controls {
+    use super::*;
+
+    #[test]
+    fn keeps_scope_and_updates_only_the_existing_paragraph_assignments() {
+        let source = concat!(
+            "\\documentclass{article}\r\n",
+            "\\setlength{\\parindent}{12pt}\r\n",
+            "{\\setlength{\\parskip}{3mm}}\r\n",
+            "\\setlength{\\parskip}{2pt plus 1pt}\r\n",
+            "\\begin{document}\r\nNormal text.\r\n\\end{document}\r\n",
+        );
+        let sources = Sources::from([("main.tex".into(), source.into())]);
+        let controls = describe_project(&sources, "main.tex", "main.tex").unwrap();
+        let edit = |id, value| {
+            apply_project(
+                &sources, "main.tex", "main.tex", source, id, "length", value,
+            )
+        };
+
+        assert!(controls[0].label.starts_with("First-line indentation"));
+        assert!(controls[1].label.starts_with("Paragraph gap"));
+        assert_eq!(
+            edit(0, "0pt").unwrap(),
+            (source.replace("12pt", "0pt"), true)
+        );
+        assert_eq!(
+            edit(1, "5mm").unwrap(),
+            (source.replace("3mm", "5mm"), true)
+        );
+        assert!(controls[2].parameters[0].reason.is_some());
+        assert!(edit(2, "4pt").is_err());
+    }
+
+    #[test]
+    fn exposes_explicit_prose_breaks_in_one_literal_input_and_preserves_the_unit() {
+        let main = concat!(
+            "\\documentclass{article}\n\\begin{document}\n\\input{chapter}\n\\end{document}\n",
+        );
+        let chapter = concat!(
+            "\\begin{minipage}{\\linewidth}\r\n",
+            "Top row\\\\*[ +02.0 pt ]\r\nBottom row.\r\n",
+            "Next row\\\\\r\nNo length here.\r\n",
+            "\\end{minipage}\r\n",
+            "\\begin{tabular}{l}\r\nTable\\\\[9pt]\r\nRow\r\n\\end{tabular}\r\n",
+        );
+        let mut sources = Sources::from([
+            ("main.tex".into(), main.into()),
+            ("chapter.tex".into(), chapter.into()),
+        ]);
+        let controls = describe_project(&sources, "main.tex", "chapter.tex").unwrap();
+        let breaks: Vec<_> = controls
+            .iter()
+            .filter(|control| control.kind == "paragraph-spacing")
+            .collect();
+        let [control] = breaks.as_slice() else {
+            panic!("{controls:?}")
+        };
+        assert_eq!(control.line, 2);
+        assert_eq!(control.parameters[0].value, "+02.0");
+        assert!(control.label.ends_with("(pt)"));
+
+        let edit = |value| {
+            apply_project(
+                &sources,
+                "main.tex",
+                "chapter.tex",
+                chapter,
+                control.id,
+                "break_length",
+                value,
+            )
+        };
+        assert_eq!(edit("2").unwrap(), (chapter.to_owned(), true));
+        assert_eq!(edit("9").unwrap(), (chapter.replace("+02.0", "9"), true));
+        assert!(edit("9mm").is_err());
+        assert!(edit("402").is_err());
+
+        sources.insert(
+            "main.tex".into(),
+            main.replace("\\end{document}", "\\input{chapter}\n\\end{document}"),
+        );
+        let repeated = describe_project(&sources, "main.tex", "chapter.tex").unwrap();
+        assert!(repeated
+            .iter()
+            .all(|control| control.kind != "paragraph-spacing"));
     }
 }

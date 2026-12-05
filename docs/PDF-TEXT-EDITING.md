@@ -69,6 +69,12 @@ A future incremental experiment should compare full and incremental PDFs and Syn
 
 With Auto compile off, use Compile or Save to apply the structural draft. An unsuccessful verification leaves the draft on the page and preserves the last verified PDF and source.
 
+## Paragraph spacing
+
+Use **Layout controls** to change an existing first-line indentation or paragraph gap assignment, a vertical gap, or the extra space at a supported explicit line break. Ctrl-click in the PDF to locate the LaTeX command in an included file. A parameter on the source cursor's line is selected when it is the only option on that line. When several commands share a line or the selection spans a mixed range, choose the exact parameter. Indentation and paragraph-gap assignments affect their existing TeX scope.
+
+Explicit line breaks keep their existing unit. A plain break without a length, an inherited default, a computed length or a table-row break requires source editing. Texloom compiles the change before adding one Undo step. If protected rendered content changes or the new value has no visible effect, the controls stay open so you can try another value.
+
 ## Clipboard
 
 Copy uses the text's reading order. Cut copies first, then checks that the source and selection are still current. A cut across adjacent ordinary paragraphs uses the same checked deletion as Backspace and Delete. If verification refuses a cut, the copied text is still on the clipboard.

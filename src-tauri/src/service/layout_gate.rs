@@ -57,6 +57,7 @@ pub(super) struct Plan {
 }
 enum Policy {
     Semantic,
+    ParagraphSpacing,
     RemoveImageReference,
     Move {
         marker: String,
@@ -202,12 +203,16 @@ impl Plan {
         let (expected, policy) = match operation {
             VisualOperation::Adapter { request } => {
                 if request.sources != *before || request.main != main { return Err("The adapter request does not match the current document".into()); }
-                let policy = if request.key == "remove_image_reference" {
+                let removes_image = request.key == "remove_image_reference";
+                let (plan, paragraph_spacing) = super::adapters::plan_with_policy(request)?;
+                let policy = if paragraph_spacing {
+                    Policy::ParagraphSpacing
+                } else if removes_image {
                     Policy::RemoveImageReference
                 } else {
                     Policy::Semantic
                 };
-                (super::plan_adapter(request)?.sources, policy)
+                (plan.sources, policy)
             }
             VisualOperation::Text { mut request } => {
                 if request.sources != *before || request.main != main {
@@ -746,7 +751,8 @@ fn verify_reorder_order(order: impl IntoIterator<Item = (usize, f64, f64)>) -> R
     Ok(())
 }
 
-struct ImageReferenceEvidence {
+struct LayoutContentEvidence {
+    raster: Vec<verification::RasterDigest>,
     images: BTreeMap<(i64, i64), usize>,
     other_graphics: BTreeMap<i32, usize>,
     text: [u8; 32],
@@ -832,7 +838,7 @@ impl Backend {
         build.receipt.verify()?;
         Plan::prepare(build, before, main, proposed, operation)
     }
-    fn image_reference_evidence(&self, build: &Build, cancel: &Cancellation) -> Result<ImageReferenceEvidence> {
+    fn layout_content_evidence(&self, build: &Build, cancel: &Cancellation) -> Result<LayoutContentEvidence> {
         use sha2::{Digest, Sha256};
         build.receipt.verify()?;
         let sha = &build.receipt.outputs.get(".out/preview.pdf").ok_or("PDF receipt is missing")?.sha256;
@@ -841,16 +847,18 @@ impl Backend {
             .as_ref().map_err(Clone::clone)?;
         let (mut images, mut other_graphics) = (BTreeMap::new(), BTreeMap::new());
         let (mut text, mut links) = (Sha256::new(), Sha256::new());
+        let mut raster = Vec::new();
         let (mut start, mut total, mut outline) = (0, None, None);
         loop {
             let window = verifier.inspect_digest_window(&pdf, sha, None, start, 4, cancel)?;
             if total.is_some_and(|previous| previous != window.page_total) || window.view.pages.is_empty() {
-                return Err("The document changed during image verification.".into());
+                return Err("The document changed during layout verification.".into());
             }
             if start == 0 {
                 outline = window.outline_sha256;
             }
             total = Some(window.page_total);
+            raster.extend(window.view.rasters.into_iter().map(|page| page.pixels));
             for glyph in window.view.glyphs {
                 text.update((glyph.text.len() as u64).to_le_bytes());
                 text.update(glyph.text);
@@ -875,8 +883,9 @@ impl Backend {
             }
             start += window.view.pages.len();
             if start == window.page_total {
-                return Ok(ImageReferenceEvidence {
-                    images, other_graphics, text: text.finalize().into(), links: links.finalize().into(), outline,
+                return Ok(LayoutContentEvidence {
+                    images, other_graphics, text: text.finalize().into(), links: links.finalize().into(),
+                    raster, outline,
                 });
             }
         }
@@ -1355,9 +1364,21 @@ impl Backend {
                 let view = self.inspect_layout(&build, None, &lease.cancel)?;
                 verification::validate(&view.view).map_err(fail)?;
             }
+            Policy::ParagraphSpacing => {
+                let before = self.layout_content_evidence(&plan.baseline, &lease.cancel)?;
+                let after = self.layout_content_evidence(&build, &lease.cancel)?;
+                if before.text != after.text || before.links != after.links || before.outline != after.outline
+                    || before.images != after.images || before.other_graphics != after.other_graphics
+                {
+                    return Err("The spacing change could not preserve the rendered document content.".into());
+                }
+                if before.raster == after.raster {
+                    return Err("This length has no visible effect in the current document.".into());
+                }
+            }
             Policy::RemoveImageReference => {
-                let before = self.image_reference_evidence(&plan.baseline, &lease.cancel)?;
-                let after = self.image_reference_evidence(&build, &lease.cancel)?;
+                let before = self.layout_content_evidence(&plan.baseline, &lease.cancel)?;
+                let after = self.layout_content_evidence(&build, &lease.cancel)?;
                 if !removes_one_image(&before.images, &after.images)
                     || before.other_graphics != after.other_graphics
                     || before.text != after.text || before.links != after.links
