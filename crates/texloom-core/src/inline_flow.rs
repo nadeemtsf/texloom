@@ -12,6 +12,7 @@ struct Piece {
     source: Range<usize>,
     text: String,
     style: Option<usize>,
+    generated: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,6 +68,7 @@ fn push(pieces: &mut Vec<Piece>, source: Range<usize>, text: impl Into<String>) 
         source,
         text: text.into(),
         style: None,
+        generated: false,
     });
 }
 
@@ -105,6 +107,40 @@ pub fn literal_inline_text(source: &str, flow: &InlineFlow) -> Option<String> {
     text
 }
 
+/// Locate projected local macro expansions in both rendered spellings.
+pub fn inline_generated_anchors(source: &str, flow: &InlineFlow) -> Vec<(Range<usize>, usize, usize)> {
+    let Some(last) = flow.pieces.iter().rposition(|piece| piece.generated) else {
+        return Vec::new();
+    };
+    let (mut normal, mut literal) = (0, 0);
+    let mut anchors = Vec::new();
+    for piece in &flow.pieces[..=last] {
+        let width = piece.text.encode_utf16().count();
+        if piece.generated {
+            anchors.push((normal..normal + width, literal, piece.source.start));
+        }
+        normal += width;
+        literal += shorthand(source, piece).map_or(width, str::len);
+    }
+    anchors
+}
+
+#[test]
+fn local_generators_keep_their_use_sites_in_both_display_spellings() {
+    let source = concat!(
+        "\\documentclass{article}\n\\newcommand{\\Name}{Ada 🧪}\n\\begin{document}\n",
+        "A---\\textbf{\\Name{}} meets \\Name{}.\n\\end{document}\n",
+    );
+    let flows = inline_flows(source);
+    let flow = flows.iter().find(|flow| flow.text == "A—Ada 🧪 meets Ada 🧪.").unwrap();
+    let first = source.find("\\Name{}}").unwrap();
+    let second = source.rfind("\\Name{}").unwrap();
+    assert_eq!(
+        inline_generated_anchors(source, flow),
+        vec![(2..8, 4, first), (15..21, 17, second)]
+    );
+}
+
 /// Expand the source positions only when editing a verified literal reading.
 pub fn literal_inline_flow(source: &str, flow: &InlineFlow) -> Option<InlineFlow> {
     let text = literal_inline_text(source, flow)?;
@@ -117,6 +153,7 @@ pub fn literal_inline_flow(source: &str, flow: &InlineFlow) -> Option<InlineFlow
                     source: start..start + ch.len_utf8(),
                     text: ch.to_string(),
                     style: piece.style,
+                    generated: false,
                 });
             }
         } else {
@@ -164,6 +201,7 @@ fn parse(
             }
             end = after;
             let symbol = explicit_text_symbol(name);
+            let mut generated = false;
             let text = match name {
                 "\\\\" => {
                     end = line_break(&source[..range.end], after)?;
@@ -219,6 +257,7 @@ fn parse(
                     {
                         return None;
                     }
+                    generated = true;
                     end = range.end
                         - source[after..range.end]
                             .trim_start_matches([' ', '\t', '\r', '\n'])
@@ -230,6 +269,9 @@ fn parse(
                 return None;
             }
             push(pieces, cursor..end, text);
+            if generated {
+                pieces.last_mut()?.generated = true;
+            }
         } else if ch == '~' {
             push(pieces, cursor..end, NONBREAKING_SPACE);
         } else if ch.is_ascii_whitespace() {
@@ -985,8 +1027,10 @@ fn plain_paragraph(source: &str, part: &InlineFlow) -> bool {
             && (raw.strip_suffix("{}").and_then(explicit_text_symbol) == Some(piece.text.as_str())
                 || (raw.starts_with('\\') && escape_text(&piece.text) == raw)
                 || (raw == r"\ " && piece.text == " ")));
+        let nonbreaking_space = raw == "~" && piece.text == NONBREAKING_SPACE;
         (piece.style.is_none() && head == piece.source.start
-            && (raw == piece.text || folded_space || escaped))
+            && (raw == piece.text || folded_space || escaped || nonbreaking_space
+                || is_punctuation_ligature(raw, &piece.text)))
             .then_some(piece.source.end)
     });
     end == Some(part.range.end)
@@ -1199,7 +1243,21 @@ fn exact_delete_joins_wrapped_crlf_prose_and_leaves_other_source_bytes() {
     assert!(delete_inline_paragraph_selection(source, flow, &(from..to-1)).is_none());
 }
 
-fn literal_inputs<'a>(source: &str, range: Range<usize>, sources: &'a crate::document::Sources) -> Vec<(usize,&'a str)> {
+// Permit otherwise independent literal includes on the same line as a page break.
+fn only_page_breaks(mut text: &str) -> bool {
+    loop {
+        text = text.trim();
+        if text.is_empty() {
+            return true;
+        }
+        let Some(after) = text.strip_prefix(r"\clearpage").or_else(|| text.strip_prefix(r"\newpage")) else {
+            return false;
+        };
+        text = after;
+    }
+}
+
+fn literal_inputs<'a>(source: &str, range: Range<usize>, sources: &'a crate::document::Sources) -> Vec<(usize,&'a str,bool)> {
     let mut inputs=Vec::new();
     let mut cursor=range.start;
     let body=&source[..range.end];
@@ -1216,8 +1274,7 @@ fn literal_inputs<'a>(source: &str, range: Range<usize>, sources: &'a crate::doc
                 if let Some(after)=skip_literal(body,name,after) {cursor=after;continue}
                 if name.starts_with("\\if") { conditions+=1; continue; }
                 if name=="\\fi" { conditions=conditions.saturating_sub(1); continue; }
-                if groups!=0 || conditions!=0 { continue; }
-                if name=="\\begin" {
+                if name=="\\begin" && groups==0 && conditions==0 {
                     let Ok((env,inner))=argument(body,after) else { break };
                     let Some((_,end))=environment_end(body,inner,&body[env]) else { break };
                     cursor=end;
@@ -1227,13 +1284,13 @@ fn literal_inputs<'a>(source: &str, range: Range<usize>, sources: &'a crate::doc
                     let path=body[path].trim_start_matches("./");
                     cursor=end;
                     let line_start=body[..start].rfind('\n').map_or(0,|offset|offset+1);
-                    let remainder=body[end..].split('\n').next().unwrap_or("").trim();
-                    if !body[line_start..start].trim().is_empty() ||
-                        (!remainder.is_empty()&&!remainder.starts_with('%')) {continue}
+                    let remainder = body[end..].split(['\n', '%']).next().unwrap_or("");
+                    let standalone=groups==0&&conditions==0&&
+                        only_page_breaks(&body[line_start..start])&&only_page_breaks(remainder);
                     if !path.split('/').all(|part| !matches!(part,""|"."|"..") &&
                         part.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'|b'.'))) {continue}
                     let file=if path.ends_with(".tex") {path.to_owned()} else {format!("{path}.tex")};
-                    if let Some((file,_))=sources.get_key_value(&file) {inputs.push((start,file.as_str()))}
+                    if let Some((file,_))=sources.get_key_value(&file) {inputs.push((start,file.as_str(),standalone))}
                 }
                 continue;
             }
@@ -1255,7 +1312,13 @@ pub fn project_inline_flows<'a>(sources: &'a crate::document::Sources, main: &st
         if !seen.insert(file) {reused.insert(file);return}
         let source=&sources[file];
         let mut flows=flows_in(source, range.clone(), defs, polyglossia).into_iter().peekable();
-        for (position,input) in literal_inputs(source,range,sources) {
+        for (position,input,standalone) in literal_inputs(source,range,sources) {
+            if !standalone {
+                // Another use at an opaque source location prevents editing
+                // the same file through an otherwise standalone occurrence.
+                reused.insert(input);
+                continue;
+            }
             while flows.peek().is_some_and(|flow|flow.range.start<position) {
                 out.push((file,flows.next().unwrap()));
             }
@@ -1272,7 +1335,7 @@ pub fn project_inline_flows<'a>(sources: &'a crate::document::Sources, main: &st
     walk(main, start..end, sources, &simple_definitions(document), polyglossia, &mut seen, &mut reused, &mut out);
     let mut pending:Vec<_>=reused.iter().copied().collect();
     while let Some(file)=pending.pop() {
-        for (_,child) in literal_inputs(&sources[file],0..sources[file].len(),sources) {
+        for (_,child,_) in literal_inputs(&sources[file],0..sources[file].len(),sources) {
             if reused.insert(child) {pending.push(child)}
         }
     }
@@ -2446,4 +2509,64 @@ fn multiline_clipboard_replacement_inserts_only_escaped_text_and_one_paragraph_b
     assert_eq!(&plan.source[left..right], "\r\n\r\n");
     assert!(edit_inline_paragraph_selection(source, flow, &selection, Some("Quiet 15%\nMiddle\nLast remains.")).is_none());
     assert!(edit_inline_paragraph_selection(source, flow, &selection, Some("Quiet 15%\n\tNew remains.")).is_none());
+}
+
+#[test]
+fn literal_includes_share_a_line_with_page_breaks_only() {
+    let source = |directive: &str| format!("\\begin{{document}}\r\nBefore.\r\n{directive}\r\nAfter.\r\n\\end{{document}}\r\n");
+    let mut sources = crate::document::Sources::from([
+        ("main.tex".into(), source(r"\clearpage \input{./sections/chapter}\newpage% continue")),
+        ("sections/chapter.tex".into(), "Included prose.\r\n".into()),
+    ]);
+    let count_included = |sources: &crate::document::Sources| {
+        project_inline_flows(sources, "main.tex").iter().filter(|(file, _)| *file == "sections/chapter.tex").count()
+    };
+    assert_eq!(count_included(&sources), 1);
+    for unsupported in [
+        r"\clearpageish\input{sections/chapter}",
+        r"\clearpage\input{sections/chapter} visible text",
+        r"\clearpage{\input{sections/chapter}}",
+    ] {
+        sources.insert("main.tex".into(), source(unsupported));
+        assert_eq!(count_included(&sources), 0, "{unsupported}");
+    }
+    sources.insert("main.tex".into(), source("\\newpage\\input{sections/chapter}\r\n\\input{./sections/chapter.tex}"));
+    assert_eq!(count_included(&sources), 0, "two literal uses stay ambiguous");
+}
+
+
+#[test]
+fn an_opaque_second_use_protects_all_literal_occurrences_and_descendants() {
+    for extra in [
+        r"Some prose \input{./outer.tex}",
+        r"{\input{./outer.tex}}",
+        r"\iftrue \input{./outer.tex}\fi",
+    ] {
+        let main = format!("\\begin{{document}}\n\\input{{outer}}\n{extra}\n\\end{{document}}");
+        let sources = crate::document::Sources::from([
+            ("main.tex".into(), main),
+            ("outer.tex".into(), "Outer prose.\n\\input{inside}\n".into()),
+            ("inside.tex".into(), "Internal prose.\n".into()),
+        ]);
+        let mapped = project_inline_flows(&sources, "main.tex");
+        assert!(mapped.iter().all(|(file, _)| *file == "main.tex"), "{extra}");
+    }
+}
+
+#[test]
+fn exact_change_keeps_the_authored_tex_atoms_outside_the_selection() {
+    let source = "\\begin{document}\r\nA 256~MiB limit---needs 64\\nobreakspace{}KiB.\r\n\\end{document}";
+    let flow = &inline_flows(source)[0];
+    let from = source.find("limit").unwrap();
+    let edit = edit_inline_paragraph_selection(
+        source, flow, &(from..from+5), Some("A 256\u{a0}MiB quota—needs 64\u{a0}KiB."),
+    ).unwrap();
+    assert_eq!(edit.source, source.replace("limit", "quota"));
+    let dash = source.find("---").unwrap();
+    assert!(delete_inline_paragraph_selection(source, flow, &(dash..dash+1)).is_none());
+    let deleted = delete_inline_paragraph_selection(source, flow, &(dash..dash+3)).unwrap();
+    assert_eq!(deleted.source, source.replace("---", ""));
+    let literal = literal_inline_flow(source, flow).unwrap();
+    let deleted_one = delete_inline_paragraph_selection(source, &literal, &(dash..dash+1)).unwrap();
+    assert_eq!(deleted_one.source, source.replace("---", "--"));
 }

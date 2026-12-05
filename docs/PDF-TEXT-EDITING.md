@@ -45,6 +45,8 @@ Character edits that fit on a mapped line display a draft at the compiled baseli
 
 Supported text can contain LaTeX nonbreaking spaces such as `256~MiB`, explicit punctuation commands, and ordinary TeX shorthand for dashes and paired quotation marks. Texloom matches the punctuation printed by the project's font. Editing a nearby word preserves the original TeX spelling.
 
+In **Type in PDF**, Ctrl-click rendered text to open its source location without changing the document. A uniquely mapped literal caret opens at its source column. For a supported local macro expansion, Texloom can open the command that produced it when SyncTeX confirms the source line for the displayed build. Repeated or unprojectable text such as cross-references uses the compiler-reported source line. If the lookup is ambiguous or resolves outside the opened project, the app leaves the editor where it was.
+
 Run the packaged Windows pointer, typing, join, Undo and Save regression with Node from the repository root. Supply the path to the executable in a complete portable build. Test documents and results go under `artifacts/native-pdf-typing/`.
 
 ```powershell

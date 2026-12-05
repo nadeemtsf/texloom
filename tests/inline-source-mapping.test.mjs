@@ -2,6 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {buildInlineIndex,measuredCaretStops} from '../web/core/inline-text.js';
 import {InlineSurface} from '../web/core/inline-surface.js';
+import {generatedSourceUseAtRow} from '../web/core/inline-range.js';
 
 const line=text=>({text,page:1,x:20,y:40,width:122,height:12});
 const flow=text=>({file:'main.tex',primary:{text,range:[0,text.length],expected:text},paragraphs:[]});
@@ -87,4 +88,19 @@ test('paragraphs printed under different punctuation conventions keep separate e
   const rows=[line('First A–B.'),line(second)];
   const {entries}=buildInlineIndex({pages:[{lines:rows}]},[group],{'main.tex':source});
   assert.deepEqual(entries.map(({text,literalPunctuation})=>[text,literalPunctuation]),[[rows[0].text,false],[second,true]]);
+});
+
+test('a generated use site follows the punctuation spelling and the clicked glyph',()=>{
+  const raw='A---\\Name{} followed.';
+  const group={file:'main.tex',primary:{expected:raw,range:[0,raw.length],text:'A—Ada followed.',
+    literal_text:'A---Ada followed.',generated_anchors:[[2,5,4,4]]},paragraphs:[]};
+  for(const text of [group.primary.text,group.primary.literal_text]){
+    const rendered=line(text);
+    const {entry,row}=buildInlineIndex({pages:[{lines:[rendered]}]},[group],{'main.tex':raw}).byLine.get(rendered);
+    const from=text.indexOf('Ada'),to=from+3;
+    assert.deepEqual(entry.generatedAnchors,[[from,to,4]]);
+    assert.equal(generatedSourceUseAtRow(entry,row,(row.stops[from]+row.stops[to])/2),4);
+    assert.equal(generatedSourceUseAtRow(entry,row,row.stops[from]-0.01),null);
+    assert.equal(generatedSourceUseAtRow(entry,row,row.stops[to]),null);
+  }
 });

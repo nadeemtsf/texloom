@@ -2329,3 +2329,79 @@ test('collapsing Project Files keeps a pending PDF draft and repositions its edi
  assert.equal(f.builds(),0);
  assert.equal(f.t.native.sources['main.tex'],f.original);
 });
+
+test('Ctrl-click finds the exact literal column in an included file and bypasses inverse search',async()=>{
+ const t=await setup(),calls=[];
+ const line={text:'Line—next.',x:10,width:100,baseline:40,height:10};
+ const plain='﻿Above.\r\nLine---next.';
+ t.native.invoke=async(name,args)=>{calls.push({name,args});return {file:'main.tex',line:1}};
+ t.run(`(line,plain)=>{
+   state.mode='inline';state.sources['included.tex']=plain;
+   const text=line.text;
+   const offsets=Array.from({length:text.length+1},(_,index)=>index);
+   const row={line,start:0,end:text.length,offsets,stops:offsets.map(i=>10+i*10)};
+   const entry={kind:'source',file:'included.tex',start:7,text,content:'Line---next.',expected_source:plain,rows:[row]};
+   state.view.inlineIndex={byLine:new Map([[line,{entry,row}]])};
+   model.getPositionAt=offset=>({lineNumber:2,column:offset-6});
+   editor.setPosition=position=>{self.sourcePosition=position};
+   editor.revealLineInCenter=line=>{self.revealedLine=line};
+   editor.focus=()=>{self.sourceFocused=true};
+ }`)(line,plain);
+ await t.run('revealPDFSource')(line,{number:2},60);
+ assert.deepEqual(calls,[]);
+ assert.equal(t.run('state.file'),'included.tex');
+ assert.deepEqual({...t.run('self.sourcePosition')},{lineNumber:2,column:8});
+ assert.equal(t.run('self.sourceFocused'),true);
+});
+
+test('Ctrl-click uses SyncTeX for repeated text even when it has an editable occurrence',async()=>{
+ const t=await setup(),line={text:'Repeated.',x:8,baseline:30,height:10};
+ t.run(`line=>{
+   state.mode='inline';
+   editor.setPosition=position=>{self.sourcePosition=position};
+   editor.revealLineInCenter=()=>{};editor.focus=()=>{};
+   const entry={file:'main.tex',expected_source:state.sources['main.tex'],repeatedText:true,text:line.text};
+   state.view.inlineIndex={byLine:new Map([[line,{entry,row:{line}}]])};
+ }`)(line);
+ const calls=[];
+ t.native.invoke=async(name,args)=>{calls.push({name,args});return {file:'main.tex',line:1}};
+ await t.run('revealPDFSource')(line,{number:2},30);
+ assert.deepEqual(calls,[{name:'source_from_pdf',args:{buildId:'last-good',page:2,x:30,y:26.5}}]);
+ assert.deepEqual({...t.run('self.sourcePosition')},{lineNumber:1,column:1});
+});
+
+test('Ctrl-click uses a macro use site only if the displayed build confirms its source line',async()=>{
+ const t=await setup(),calls=[];
+ const text='Meet Ada 🧪 now.',raw='Above.\r\nMeet \\Name{} now.';
+ const line={text,x:10,width:text.length*10,baseline:40,height:10};
+ t.run(` (line,raw)=>{
+   state.mode='inline';state.sources['chapter.tex']=raw;
+   const offsets=Array.from({length:line.text.length+1},(_,index)=>index);
+   const row={line,start:0,end:line.text.length,offsets,stops:offsets.map(i=>10+i*10)};
+   const entry={kind:'source',file:'chapter.tex',start:7,text:line.text,content:'Meet \\\\Name{} now.',
+     expected_source:raw,rows:[row],generatedAnchors:[[5,11,12]]};
+   state.view.inlineIndex={byLine:new Map([[line,{entry,row}]])};
+   model.getPositionAt=offset=>({lineNumber:2,column:offset-6});
+   editor.setPosition=position=>{self.sourcePosition=position};
+   editor.revealLineInCenter=()=>{};editor.focus=()=>{};
+ }`)(line,raw);
+ let sourceLine=2;
+ t.run("raw=>{state.client.snapshot.sources['chapter.tex']=raw}")(raw);
+ const before=t.native.snapshot();
+ t.native.invoke=async(name,args)=>{calls.push({name,args});return {file:'chapter.tex',line:sourceLine}};
+ const jump=t.run('revealPDFSource');
+ const position=()=>({...t.run('self.sourcePosition')});
+ await jump(line,{number:2},65);
+ assert.deepEqual(position(),{lineNumber:2,column:6});
+ // A click just before the expansion shares its nearest caret stop.
+ await jump(line,{number:2},59);
+ assert.deepEqual(position(),{lineNumber:2,column:1});
+ sourceLine=1;
+ await jump(line,{number:2},65);
+ assert.deepEqual(position(),{lineNumber:1,column:1});
+ assert.equal(t.run('state.file'),'chapter.tex');
+ assert.equal(calls.length,3);
+ for(const request of calls)assert.equal(request.name,'source_from_pdf');
+ assert.deepEqual(t.native.snapshot(),before);
+ assert.equal(t.native.history.length,0);
+});

@@ -374,8 +374,12 @@ export function buildInlineIndex(view, groups, sources, measure=null) {
   for (const [i,{file,flow,primary,order}] of candidates.entries()) {
     if (!earliest[i] || earliest[i]!==latest[i]) continue;
     const {rows,text,literalPunctuation,multiPage}=earliest[i];
+    const generatedAnchors=flow.generated_anchors?.map(([from,to,literal,position])=>
+      literalPunctuation?[literal,literal+to-from,position]:[from,to,position]);
     const entry={file,kind:'source',start:flow.range[0],end:flow.range[1],content:flow.expected,
+      ...(generatedAnchors?{generatedAnchors}:{}),
       expected_source:sources[file],text,rows,page:rows[0].line.page,literalPunctuation,order,
+      ...(matches[i].length>1 ? {repeatedText:true} : {}),
       ...(multiPage ? {multiPage:true} : {}),
       ...(flow.heading_after===undefined ? {} : {headingAfter:flow.heading_after}),
       ...(flow.list_item ? {listItem:true} : {}),
@@ -392,9 +396,14 @@ export function buildInlineIndex(view, groups, sources, measure=null) {
       const source=slices.get(file),gap=source(previous.end,entry.start);
       if(/^[\t \r\n]*$/u.test(gap)&&gap.split('\n').length>=3){
         const shift=previous.text.length+1;
+        if(generatedAnchors){
+          (previous.generatedAnchors??=[]).push(...generatedAnchors.map(([from,to,position])=>
+            [from+shift,to+shift,position]));
+        }
         previous.text+='\n'+entry.text;
         previous.end=entry.end;
         previous.literalPunctuation??=literalPunctuation;
+        if(entry.repeatedText)previous.repeatedText=true;
         previous.content=source(previous.start,entry.end);
         previous.rows.push(...rows.map(row=>({...row,start:row.start+shift,end:row.end+shift,
           offsets:row.offsets.map(offset=>offset+shift)})));

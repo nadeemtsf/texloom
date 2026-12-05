@@ -136,6 +136,24 @@ mod tests {
     }
 
     #[test]
+    fn exact_delete_uses_the_verified_literal_punctuation_variant() {
+        let main = "\\documentclass{article}\n\\begin{document}\n\\input{chapter}\n\\end{document}";
+        let chapter = "Literal A--B.\r\n";
+        let start = chapter.find("--").unwrap();
+        let request = |literal| serde_json::from_value(json!({
+            "sources": {"main.tex": main, "chapter.tex": chapter},
+            "main": "main.tex", "file": "chapter.tex",
+            "action": "delete_plain_range", "id": "literal-range", "plain": true,
+            "selection": [start, start + 1], "expected": "-", "content": "Literal A-B.",
+            "inline_origin": {"page":1,"x":1.0,"y":1.0,"literal_punctuation":literal}
+        })).unwrap();
+        let plan = plan_direct_text(&request(true)).unwrap();
+        assert_eq!(plan.sources["chapter.tex"], "Literal A-B.\r\n");
+        assert_eq!(plan.sources["main.tex"], main);
+        assert!(plan_direct_text(&request(false)).is_err());
+    }
+
+    #[test]
     fn inline_punctuation_variant_controls_planning_against_the_same_source_range() {
         let main = "\\documentclass{article}\n\\begin{document}\n\\input{chapter}\n\\end{document}";
         let chapter = "Literal A--B.\r\n";
@@ -405,6 +423,10 @@ pub struct InlineRangeView {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature="typegen", ts(optional))]
     pub literal_text: Option<String>,
+    /// Normal display range, literal display start and authored command offset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature="typegen", ts(optional))]
+    pub generated_anchors: Option<Vec<[usize; 4]>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature="typegen", ts(optional))]
     pub numbered_heading: Option<bool>,
@@ -440,6 +462,11 @@ pub struct InlineProjectRequest {
 fn inline_range(source:&str, editor:&EditorProjection, flow:texloom_core::inline_flow::InlineFlow)
     -> Result<InlineRangeView> {
     let literal_text = texloom_core::inline_flow::literal_inline_text(source, &flow);
+    let generated_anchors = texloom_core::inline_flow::inline_generated_anchors(source, &flow).into_iter()
+        .map(|(display, literal, start)| {
+            Ok([display.start, display.end, literal, editor.editor_offset(start).map_err(fail)?])
+        })
+        .collect::<Result<Vec<_>>>()?;
     let ordinary_bullet = texloom_core::inline_flow::is_editable_plain_bullet(source, &flow).then_some(true);
     let numbered_tail = texloom_core::inline_flow::is_editable_numbered_tail(source, &flow);
     Ok(InlineRangeView {
@@ -449,6 +476,7 @@ fn inline_range(source:&str, editor:&EditorProjection, flow:texloom_core::inline
         text: flow.text,
         partial_start: flow.partial_start.then_some(true),
         literal_text,
+        generated_anchors: (!generated_anchors.is_empty()).then_some(generated_anchors),
         numbered_heading: flow.heading.map(|heading| heading.numbered),
         heading_after: flow.heading.map(|heading| editor.editor_offset(heading.after)).transpose().map_err(fail)?,
         list_item: flow.list_item.then_some(true),
@@ -587,10 +615,16 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
                 ),
                 _ => None,
             };
+            let literal = request.inline_origin.as_ref().is_some_and(|origin| origin.literal_punctuation == Some(true));
             let edit = texloom_core::inline_flow::project_inline_flows(&request.sources, &request.main)
                 .into_iter()
                 .filter(|(file, _)| *file == request.file)
                 .find_map(|(_, flow)| {
+                    let flow = if literal {
+                        texloom_core::inline_flow::literal_inline_flow(source, &flow)?
+                    } else {
+                        flow
+                    };
                     if split {
                         texloom_core::inline_flow::split_plain_paragraph(source, &flow, &selection, replacement?)
                     } else {

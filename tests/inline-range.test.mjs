@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {buildInlineIndex} from '../web/core/inline-text.js';
-import {exactPdfParagraph,exactPdfParagraphSplit,extendPlainParagraphDelete,inlineRangeParts,literalPdfHistoryRange,moveRangeHead,moveRangeRow,moveRangeWord,planAdjacentPdfDelete,planPlainParagraphChange,planPlainParagraphDelete,reprojectRangePoint} from '../web/core/inline-range.js';
+import {exactPdfParagraph,exactPdfParagraphSplit,extendPlainParagraphDelete,inlineRangeParts,literalPdfHistoryRange,moveRangeHead,moveRangeRow,moveRangeWord,planAdjacentPdfDelete,planPlainParagraphChange,planPlainParagraphDelete,reprojectRangePoint,sourceCaretForPdfPoint} from '../web/core/inline-range.js';
 
 function twoPassages(gap='\r\n\r\n'){
   const a='First e\u0301.',b='👩🏽‍🔬 second.';
@@ -325,4 +325,20 @@ test('a heading or ordinary bullet can reproject an exact prior caret for Undo',
     const restored=literalPdfHistoryRange({entries:[entry]},{file:entry.file,anchor:44,head:44});
     assert.equal(restored.head.offset,4);
   }
+});
+
+test('source carets and exact edits keep each kind of authored TeX space and punctuation',()=>{
+ const text='A 256\u00a0MiB—64\u00a0KiB and “yes”.';
+ const raw="A 256~MiB---64\\nobreakspace{}KiB and ``yes''.";
+ const entry=prose(text,raw);
+ const at=text.indexOf('—');
+ assert.deepEqual(sourceCaretForPdfPoint({entry,offset:at}),{file:entry.file,position:entry.start+raw.indexOf('---')});
+ assert.deepEqual(sourceCaretForPdfPoint({entry,offset:at+1}),{file:entry.file,position:entry.start+raw.indexOf('---')+3});
+ const dash=planPlainParagraphChange(entry,{anchor:at,head:at},{key:'Delete'});
+ assert.equal(dash.selection.content,'---');
+ const nb=text.lastIndexOf('\u00a0');
+ assert.equal(planPlainParagraphChange(entry,{anchor:nb,head:nb},{key:'Delete'}).selection.content,'\\nobreakspace{}');
+ const literalText='A---B',literal={...prose(literalText,literalText),literalPunctuation:true};
+ assert.equal(planPlainParagraphChange(literal,{anchor:2,head:2},{key:'Delete'}).selection.content,'-');
+ assert.equal(sourceCaretForPdfPoint({entry:prose('A generated word','A \\word{}'),offset:4}),null);
 });

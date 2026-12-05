@@ -2,7 +2,9 @@ const explicitParGap=/(?:[ \t\r]*\n)+[ \t]*\\par(?:\{\})?[ \t]*(?:\r?\n[ \t]*)+/
 const blankLineGap=/(?:[ \t\r]*\n){2,}[ \t\r]*/u.source;
 export const paragraphGap=new RegExp('^(?:'+explicitParGap+'|'+blankLineGap+')$','u');
 
+const punctuationLigatures=new Map([['---','—'],['--','–'],['``','“'],["''","”"]]);
 const escapedProse=new Map([
+  ['~','\u00a0'],['\\nobreakspace{}','\u00a0'],
   ['\\textbackslash{}','\\'],['\\textasciitilde{}','~'],['\\textasciicircum{}','^'],
   ['\\textless{}','<'],['\\textgreater{}','>'],['\\textquotesingle{}',"'"],['\\textasciigrave{}','`'],
   ['\\textendash{}','–'],['\\textemdash{}','—'],['\\textquotedblleft{}','“'],['\\textquotedblright{}','”'],
@@ -24,12 +26,13 @@ export function buildPlainProjection(entry){
     const offsets=[0],editorOffsets=[editorStart];
     let display='',cursor=0,editorCursor=editorStart;
     for(const match of spelling.matchAll(
-      /\\(?:text[A-Za-z]+\{\}|[{}%&#_$ ])|\{\}-\{\}|[ \t\r\n]+|[^ \t\r\n\\{}%&#_$~^\x00-\x1f\x7f]+/gu
+      /\\(?:(?:text[A-Za-z]+|nobreakspace)\{\}|[{}%&#_$ ])|\{\}-\{\}|~|---|--|``|''|[-`']|[ \t\r\n]+|[^ \t\r\n\\{}%&#_$~^`'\x00-\x1f\x7f-]+/gu
     )){
       if(match.index!==cursor)return null;
       const token=match[0];
-      if(token[0]==='\\'||token==='{}-{}'){
-        const shown=escapedProse.get(token)??(token.length===2?token[1]:null);
+      const rendered=entry.literalPunctuation?null:punctuationLigatures.get(token);
+      if(rendered||token[0]==='\\'||token==='{}-{}'||token==='~'){
+        const shown=rendered??escapedProse.get(token)??(token.length===2?token[1]:null);
         if(shown===null)return null;
         cursor+=token.length;
         editorCursor+=token.length;
