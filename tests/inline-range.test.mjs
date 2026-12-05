@@ -278,6 +278,7 @@ test('an exact source paragraph and backward history range resolve through fresh
   assert.equal(restored.head.offset,7);
   assert.equal(restored.range.text,'Joined');
   assert.equal(literalPdfHistoryRange({entries:[entry,{...entry}]},{file:entry.file,anchor:54,head:48}),null);
+  assert.equal(literalPdfHistoryRange({entries:[{...entry,repeatedText:true}]},{file:entry.file,anchor:54,head:48}),null);
 });
 
 test('a whole-paragraph Delete plans the surviving PDF caret using exact source boundaries',()=>{

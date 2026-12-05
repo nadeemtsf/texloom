@@ -338,7 +338,7 @@ export function literalPdfHistoryRange(index,selection){
   const point=position=>{
     let matched=null;
     for(const entry of index.entries){
-      if(entry.file!==selection.file||position<entry.start||position>entry.end||entry.readOnly)continue;
+      if(entry.file!==selection.file||position<entry.start||position>entry.end||entry.readOnly||entry.repeatedText)continue;
       const paragraphs=entry.listItem||entry.headingAfter!==undefined?
         buildPlainProjection(entry):literalParagraphs(entry);
       if(!paragraphs)continue;

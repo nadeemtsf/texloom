@@ -261,6 +261,8 @@ pub enum Mutation {
         patch: Patch,
         origin: Origin,
         group: Option<TypingGroup>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        visual_selection: Option<texloom_core::document::VisualHistorySelection>,
     },
     Undo,
     Redo,
@@ -821,11 +823,14 @@ fn apply(record: Record, session: &mut Session, disk: &mut DiskSnapshot) -> Resu
             patch,
             origin,
             group,
+            visual_selection,
         } => {
             require(
                 patch.base == Revision(record.base),
                 "Recovery patch base mismatch",
             )?;
+            require(visual_selection.is_none() || (origin == Origin::Canvas && group.is_none()),
+                "Visual undo coordinates require a standalone canvas patch")?;
             if let (Origin::Source, None, [FileChange::Edit { file, edits }]) =
                 (origin, &patch.profile, patch.files.as_slice())
             {
@@ -839,7 +844,10 @@ fn apply(record: Record, session: &mut Session, disk: &mut DiskSnapshot) -> Resu
             } else {
                 let candidate = session.prepare(patch).map_err(fail)?;
                 require(candidate.changed(), "Unexpected no-op recovery patch")?;
-                session.commit(candidate, origin, group).map_err(fail)?;
+                match visual_selection {
+                    Some(selection) => session.commit_visual(candidate, selection),
+                    None => session.commit(candidate, origin, group),
+                }.map_err(fail)?;
             }
             true
         }

@@ -40,7 +40,7 @@ async function setup({tracing=false,presentation=false}={}){
  const composition={};
  const editor={onDidChangeModelContent(fn){control.onEdit=fn},onDidChangeCursorPosition(){},onDidChangeCursorSelection(fn){control.onSelection=fn},addCommand(){},
   createContextKey(name,value){const key={value,set(next){this.value=next}};(control.contextKeys??=new Map()).set(name,key);return key},
-  addAction(action){(control.actions??=[]).push(action)},hasTextFocus:()=>false,updateOptions(){},getDomNode:()=>({addEventListener(name,fn){composition[name]=fn}})};
+  addAction(action){(control.actions??=[]).push(action)},hasTextFocus:()=>false,updateOptions(){},onDidCompositionStart(fn){composition.compositionstart=fn},onDidCompositionEnd(fn){composition.compositionend=fn}};
  const control={frames:new Map(),frameId:0,compile:async()=>({ok:true,log:'',seconds:0,engine:'pdflatex',build_id:'new-pdf',objects:[]}),prepare:async result=>({result,pdf:{destroy:async()=>{}},pageCount:1,objects:new Map(),unclosed:new Set(),pageSizes:new Map()})};
  const {NativeDocumentDouble}=require('./native-document-double.cjs');const native=new NativeDocumentDouble(control);
  const context=vm.createContext({
@@ -2471,4 +2471,45 @@ test('Layout controls favor one source parameter at the caret but ask for a choi
  await t.run('openLayoutControls()');
  assert.equal(t.elements.get('controls-choice').value,'');
  assert.equal(t.elements.get('controls-dialog').open,true);
+});
+
+test('PDF typing commits one history entry with the old caret and verified new caret',async()=>{
+ const f=await clipboardPDFDraft();
+ const requests=[],invoke=f.t.native.invoke.bind(f.t.native);
+ f.t.native.invoke=async(name,args)=>{requests.push([name,args]);return invoke(name,args)};
+ f.select(9,9);
+ f.input.onbeforeinput(f.event({inputType:'insertText',data:'X'}));
+ f.select(10,10);
+ f.edit(f.original.slice(0,9)+'X'+f.original.slice(9));
+ assert.equal(await f.t.run('flushInlineEdit')(f.t.run('inlineEditContext')),true);
+ assert.equal(requests.filter(([name])=>name==='document_selection').length,0);
+ const wire=requests.find(([name])=>name==='document_commit')[1].historySelection;
+ assert.deepEqual(JSON.parse(JSON.stringify(wire)),{
+   before:{file:'main.tex',anchor:9,head:9,secondary:[]},
+   after:{file:'main.tex',anchor:10,head:10,secondary:[]},
+ });
+ assert.equal(f.t.native.history.length,1);
+ assert.equal(f.t.native.history[0].selection.head,9);
+ assert.equal(f.t.native.snapshot().selection.head,10);
+});
+
+test('source IME updates keep one typing group even after a long pause',async()=>{
+ const t=await setup(),groups=[];
+ const invoke=t.native.invoke.bind(t.native);
+ t.native.invoke=async(name,args)=>{
+   if(name==='document_edit')groups.push(args.group);
+   return invoke(name,args);
+ };
+ t.composition.compositionstart();
+ t.control.onEdit({changes:[{rangeOffset:0,rangeLength:0,text:'م'}]});
+ await t.run('state.client.flush()');
+ t.run('state.lastHistory=Date.now()-5000');
+ t.control.onEdit({changes:[{rangeOffset:0,rangeLength:1,text:'مَ'}]});
+ await t.run('state.client.flush()');
+ t.composition.compositionend();
+ t.control.onEdit({changes:[{rangeOffset:2,rangeLength:0,text:' '}]});
+ await t.run('state.client.flush()');
+ assert.equal(groups.length,3);
+ assert.equal(groups[0],groups[1]);
+ assert.notEqual(groups[1],groups[2]);
 });

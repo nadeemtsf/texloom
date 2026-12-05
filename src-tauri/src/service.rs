@@ -25,11 +25,11 @@ pub use layout_gate::{InlineGlyphPage, InlineGlyphRequest, VisualOperation};
 #[cfg(feature = "typegen")]
 pub use layout_gate::InlineGlyph;
 pub use document::{
-    CloseReply, DocumentSnapshot, EditorChange, EditorRange, PreparedReply, RecoveryReply, SelectionReply, SourceEditReply,
+    CloseReply, DocumentSnapshot, EditorChange, EditorRange, EditorSelection, PreparedReply, RecoveryReply, SelectionReply, SourceEditReply,
     DraftParagraphPosition, DraftSourceIntent, SourceDraftOutcome, SourceDraftRefusalReason, SourceDraftReply, SourceTarget, SourceTargetsReply,
 };
 #[cfg(feature = "typegen")]
-pub use document::{EditorSelection, RecoveryStatus};
+pub use document::RecoveryStatus;
 #[cfg(feature = "benchmark")]
 pub use document::{SourceDraftCostReply, SourceDraftCostState};
 pub use visual::plan_object_edit as visual_plan;

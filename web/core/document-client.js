@@ -245,7 +245,10 @@ export class DocumentClient {
         this.assertMappingCurrent(snapshot);
         return acceptResolvedSelection(reply, { snapshot, buildId, page });
     }
-    commit(token, buildId) { return this.enqueue('document_commit', { token, buildId }, false).then(snapshot => { this.candidates.delete(token); return snapshot; }); }
+    commit(token, buildId, historySelection) {
+        return this.enqueue('document_commit', { token, buildId, ...(historySelection ? { historySelection } : {}) }, false)
+            .then(snapshot => { this.candidates.delete(token); return snapshot; });
+    }
     async discard(token) {
         try {
             await invokeUnit(this.invoke, 'document_discard', { projectId: this.projectId, token });

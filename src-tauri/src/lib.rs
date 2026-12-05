@@ -351,11 +351,15 @@ async fn document_commit(
     project_id: String,
     token: String,
     build_id: String,
+    history_selection: Option<document_protocol::VisualSelectionRequest>,
 ) -> Result<DocumentSnapshot, String> {
-    let request = document_protocol::CommitRequest { project_id, token, build_id };
+    let request = document_protocol::CommitRequest { project_id, token, build_id, history_selection };
     let backend = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        backend.document_commit(&request.project_id, &request.token, &request.build_id)
+        match request.history_selection {
+            None => backend.document_commit(&request.project_id, &request.token, &request.build_id),
+            Some(selection) => backend.document_commit_with_selection(&request.project_id, &request.token, &request.build_id, Some(selection)),
+        }
     })
     .await
     .map_err(|e| e.to_string())?

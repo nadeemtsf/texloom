@@ -75,6 +75,10 @@ Use **Layout controls** to change an existing first-line indentation or paragrap
 
 Explicit line breaks keep their existing unit. A plain break without a length, an inherited default, a computed length or a table-row break requires source editing. Texloom compiles the change before adding one Undo step. If protected rendered content changes or the new value has no visible effect, the controls stay open so you can try another value.
 
+## Undo and Redo
+
+Verified PDF edits and source typing share one history. A PDF edit records the selection from before the edit and the resulting caret when those positions can be projected to LaTeX. Undo and Redo restore the recorded source positions and return to the PDF when a fresh build confirms the mapping. Unmapped positions fall back to the source view or clear the selection. A source-editor IME composition is grouped as one edit, including provisional changes separated by pauses.
+
 ## Clipboard
 
 Copy uses the text's reading order. Cut copies first, then checks that the source and selection are still current. A cut across adjacent ordinary paragraphs uses the same checked deletion as Backspace and Delete. If verification refuses a cut, the copied text is still on the clipboard.
