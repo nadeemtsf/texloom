@@ -25,7 +25,16 @@ use tauri::{Manager, State};
 async fn background<T:Send+'static>(operation:impl FnOnce()->Result<T,String>+Send+'static)->Result<T,String>{tauri::async_runtime::spawn_blocking(operation).await.map_err(|e|e.to_string())?}
 
 #[tauri::command]
-async fn describe_adapters(source:String)->Result<Vec<service::AdapterControl>,String>{let request=workspace_protocol::SourceControlsRequest{source};background(move||service::describe_adapters(&request.source)).await}
+async fn describe_adapters(
+    source: Option<String>, project: Option<service::InlineProjectRequest>, file: Option<String>,
+) -> Result<Vec<service::AdapterControl>, String> {
+    let request = workspace_protocol::SourceControlsRequest { source, project, file };
+    background(move || match (request.source, request.project, request.file) {
+        (Some(source), None, None) => service::describe_adapters(&source),
+        (None, Some(project), Some(file)) => service::describe_project_adapters(&project, &file),
+        _ => Err("Choose a source file for Layout controls".into()),
+    }).await
+}
 #[tauri::command]
 async fn plan_adapter(request:service::AdapterRequest)->Result<service::AdapterPlan,String>{let request=workspace_protocol::AdapterCommandRequest{request};background(move||service::plan_adapter(request.request)).await}
 

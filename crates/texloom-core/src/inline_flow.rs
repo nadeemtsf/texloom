@@ -970,6 +970,21 @@ fn flows_in(
     }).collect()
 }
 
+/// Expose numeric break arguments only from projected text, away from table rows and macro bodies.
+pub(crate) fn explicit_line_breaks<'a>(
+    source: &'a str,
+    flow: &'a InlineFlow,
+) -> impl Iterator<Item = (usize, Range<usize>)> + 'a {
+    flow.pieces.iter().filter_map(move |piece| {
+        let start = piece.source.start;
+        if piece.text != "\n" || !source.get(piece.source.clone())?.starts_with(r"\\") {
+            return None;
+        }
+        crate::spacing::break_argument(&source[..piece.source.end], start + 2)
+            .ok().flatten().map(|(range, _)| (start, range))
+    })
+}
+
 pub fn inline_paragraphs(source: &str, flow: &InlineFlow) -> Vec<InlineFlow> {
     if flow.hard_lines { return Vec::new(); }
     split_inline_flow(source, flow, |raw, _| raw.trim().is_empty() || explicit_paragraph_gap(raw))

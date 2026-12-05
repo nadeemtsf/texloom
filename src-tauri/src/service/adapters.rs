@@ -45,7 +45,32 @@ pub fn describe(source: &str) -> Result<Vec<AdapterControl>> {
     if source.len() > 4_000_000 {
         return Err("Source exceeds the control inspection limit".into());
     }
-    Ok(texloom_core::adapters::describe(source)
+    Ok(controls(texloom_core::adapters::describe(source)))
+}
+
+pub fn describe_project(project: &InlineProjectRequest, file: &str) -> Result<Vec<AdapterControl>> {
+    relative(&project.main)?;
+    relative(file)?;
+    if !project.sources.contains_key(&project.main) {
+        return Err("The main source is missing".into());
+    }
+    if project.sources.len() > MAX_FILES
+        || project
+            .sources
+            .values()
+            .any(|source| source.len() > 4_000_000)
+    {
+        return Err("The project exceeds the control inspection limit".into());
+    }
+    Ok(controls(texloom_core::adapters::describe_project(
+        &project.sources,
+        &project.main,
+        file,
+    )?))
+}
+
+fn controls(controls: Vec<texloom_core::adapters::Control>) -> Vec<AdapterControl> {
+    controls
         .into_iter()
         .map(|c| AdapterControl {
             id: c.id,
@@ -65,9 +90,14 @@ pub fn describe(source: &str) -> Result<Vec<AdapterControl>> {
                 })
                 .collect(),
         })
-        .collect())
+        .collect()
 }
+
 pub fn plan(request: AdapterRequest) -> Result<AdapterPlan> {
+    plan_with_policy(request).map(|(plan, _)| plan)
+}
+
+pub(super) fn plan_with_policy(request: AdapterRequest) -> Result<(AdapterPlan, bool)> {
     relative(&request.file)?;
     relative(&request.main)?;
     let source = request
@@ -78,7 +108,7 @@ pub fn plan(request: AdapterRequest) -> Result<AdapterPlan> {
         .sources
         .get(&request.main)
         .ok_or("The main source is missing")?;
-    let updated = if request.key == "insert_image" {
+    let (updated, paragraph_spacing) = if request.key == "insert_image" {
         if request.control.is_some() {
             return Err("Image insertion requires a source cursor".into());
         }
@@ -86,12 +116,15 @@ pub fn plan(request: AdapterRequest) -> Result<AdapterPlan> {
             .selection
             .ok_or("Place the source cursor in the document body")?;
         let projection = texloom_core::document::projection::EditorProjection::new(source);
-        texloom_core::adapters::insert_image(
-            source,
-            &request.expected_source,
-            projection.source_offset(end).map_err(fail)?,
-            &request.value,
-        )?
+        (
+            texloom_core::adapters::insert_image(
+                source,
+                &request.expected_source,
+                projection.source_offset(end).map_err(fail)?,
+                &request.value,
+            )?,
+            false,
+        )
     } else if request.key == "style" {
         if request.control.is_some() {
             return Err("Text styling requires an explicit source selection".into());
@@ -100,19 +133,24 @@ pub fn plan(request: AdapterRequest) -> Result<AdapterPlan> {
         let projection = texloom_core::document::projection::EditorProjection::new(source);
         let range = projection.source_offset(start).map_err(fail)?
             ..projection.source_offset(end).map_err(fail)?;
-        texloom_core::adapters::style(
-            source,
-            &request.expected_source,
-            document,
-            range,
-            &request.value,
-        )?
+        (
+            texloom_core::adapters::style(
+                source,
+                &request.expected_source,
+                document,
+                range,
+                &request.value,
+            )?,
+            false,
+        )
     } else {
         if request.selection.is_some() {
             return Err("Parameter changes do not accept replacement ranges".into());
         }
-        texloom_core::adapters::apply(
-            source,
+        texloom_core::adapters::apply_project(
+            &request.sources,
+            &request.main,
+            &request.file,
             &request.expected_source,
             request.control.ok_or("Choose a source control")?,
             &request.key,
@@ -127,8 +165,11 @@ pub fn plan(request: AdapterRequest) -> Result<AdapterPlan> {
         let updated = texloom_core::adapters::ensure_graphics_package(main)?;
         sources.insert(request.main, updated);
     }
-    Ok(AdapterPlan {
-        sources,
-        file: request.file,
-    })
+    Ok((
+        AdapterPlan {
+            sources,
+            file: request.file,
+        },
+        paragraph_spacing,
+    ))
 }

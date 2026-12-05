@@ -110,7 +110,18 @@ export function acceptWorkspaceReply<C extends keyof WorkspaceRequests>(name: C,
       record(f, ['file', 'detected', 'bytes', 'sha256']);
       require(nonempty(f.file) && !files.has(f.file) && nullable(f.detected) && integer(f.bytes) && hash(f.sha256)); files.add(f.file);
     }
-  } else if (name === 'describe_adapters') controls(value, a.source);
+  } else if (name === 'describe_adapters') {
+    if (a.project === undefined) {
+      controls(value, a.source);
+    } else {
+      record(a.project, ['main', 'sources']);
+      buffers(a.project.sources);
+      const file=a.file,main=a.project.main;
+      require(a.source === undefined && nonempty(file) && nonempty(main) &&
+        Object.hasOwn(a.project.sources, main) && Object.hasOwn(a.project.sources,file));
+      controls(value, a.project.sources[file]);
+    }
+  }
   else if (name === 'inline_glyphs') {
     const request=a;
     record(value, ['build_id', 'page', 'glyphs']);

@@ -2408,3 +2408,67 @@ test('Ctrl-click uses a macro use site only if the displayed build confirms its 
  assert.deepEqual(t.native.snapshot(),before);
  assert.equal(t.native.history.length,0);
 });
+
+test('a refused layout change stays open and an accepted retry closes it',async()=>{
+ const t=await setup(), dialog=t.elements.get('controls-dialog');
+ const requests=[];
+ const context=t.run(`layoutContext={identity:sessionIdentity(state),file:state.file,
+   main:state.project.main,source:state.sources[state.file],sources:state.sources}`);
+ dialog.open=true;
+ const invoke=t.native.invoke.bind(t.native);
+ t.native.invoke=(name,args)=>{
+   if(name!=='plan_adapter')return invoke(name,args);
+   requests.push(args.request.value);
+   return Promise.resolve({file:'main.tex',sources:{...context.sources,'main.tex':args.request.value}});
+ };
+ t.run('commitSources=async()=>false');
+ const apply=t.run('applyLayoutControl'),change={control:0,key:'parskip',value:'3pt',selection:null};
+ await apply(context,change);
+ assert.equal(dialog.open,true);
+ assert.match(t.elements.get('controls-message').textContent,/could not be verified/);
+ t.run('commitSources=async()=>true');
+ await apply(context,{...change,value:'4pt'});
+ assert.equal(dialog.open,false);
+ assert.deepEqual(requests,['3pt','4pt']);
+});
+
+test('closing Layout controls during planning prevents a pending submission',async()=>{
+ const t=await setup(),dialog=t.elements.get('controls-dialog');
+ t.run('self.commitCount=0;commitSources=async()=>{self.commitCount++;return true}');
+ const context=t.run('layoutContext={identity:sessionIdentity(state),file:state.file,main:state.project.main,source:state.sources[state.file],sources:state.sources}');
+ dialog.open=true;
+ let resolvePlan,plans=0;
+ t.native.invoke=async(name)=>{
+   assert.equal(name,'plan_adapter');plans++;
+   return new Promise(resolve=>{resolvePlan=resolve});
+ };
+ const apply=t.run('applyLayoutControl'),change={control:0,key:'parskip',value:'4pt',selection:null};
+ const first=apply(context,change);
+ await apply(context,change);
+ assert.equal(plans,1);
+ t.elements.get('controls-close').onclick();
+ resolvePlan({file:'main.tex',sources:{...context.sources,'main.tex':'changed'}});
+ await first;
+ assert.equal(t.run('self.commitCount'),0);
+ assert.equal(dialog.open,false);
+});
+
+test('Layout controls favor one source parameter at the caret but ask for a choice in a mixed selection',async()=>{
+ const t=await setup();
+ const source='Ordinary prose.\nNext line carrying a parameter.';
+ const control={id:2,kind:'paragraph-spacing',label:'Extra space (pt)',line:2,
+   parameters:[{key:'break_length',label:'Length',value:'2',reason:null}],reason:null};
+ t.run("raw=>{state.sources['main.tex']=raw;editor.getPosition=()=>({lineNumber:2})}")(source);
+ const calls=[];
+ t.native.invoke=async(name,args)=>{calls.push({name,args});return [control]};
+ await t.run('openLayoutControls()');
+ assert.equal(t.elements.get('controls-choice').value,'2');
+ assert.equal(calls[0].name,'describe_adapters');
+ assert.equal(calls[0].args.file,'main.tex');
+ assert.equal(calls[0].args.project.sources['main.tex'],source);
+ t.elements.get('controls-close').onclick();
+ t.run("editor.getSelection=()=>({isEmpty:()=>false,getStartPosition:()=>({lineNumber:1,column:1}),getEndPosition:()=>({lineNumber:2,column:3})})");
+ await t.run('openLayoutControls()');
+ assert.equal(t.elements.get('controls-choice').value,'');
+ assert.equal(t.elements.get('controls-dialog').open,true);
+});

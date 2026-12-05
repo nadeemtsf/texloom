@@ -274,23 +274,34 @@ function updateControls(){
 function sourceChanged(revision){
   state.revision=revision??state.revision+1;state.compileFeedback=null;canvas.clear();status();scheduleCompile();updateControls();
 }
-let layoutContext=null;
+let layoutContext=null,layoutRequest=0;
 function layoutFeedback(text){
   if($('controls-dialog').open)$('controls-message').textContent=text;
   else toast(text);
 }
 async function openLayoutControls(){
   if(!state.client||state.busy||state.composing||state.saving)return;
+  const client=state.client,request=++layoutRequest;
   try{
-    await state.client.flush();
+    await client.flush();
+    if(request!==layoutRequest||client!==state.client)return;
     const file=state.file,source=state.sources[file],selection=editor.getSelection?.();
+    const line=editor.getPosition?.()?.lineNumber;
+    const mixed=selection&&!selection.isEmpty()&&selection.getStartPosition().lineNumber!==selection.getEndPosition().lineNumber;
     const context={identity:sessionIdentity(state),file,source,sources:clone(state.sources),main:state.project.main,
       selection:selection&&!selection.isEmpty()?[model.getOffsetAt(selection.getStartPosition()),model.getOffsetAt(selection.getEndPosition())]:null};
-    const controls=await invoke('describe_adapters',{source});
+    const controls=await invoke('describe_adapters',{file,project:{main:context.main,sources:context.sources}});
+    if(request!==layoutRequest||client!==state.client||file!==state.file)return;
     if(context.identity!==sessionIdentity(state))throw new StaleCandidate();
     if(!Array.isArray(controls))throw Error('Invalid layout controls');
     layoutContext=context;$('controls-list').replaceChildren();$('controls-message').textContent='';
     const choice=$('controls-choice');choice.replaceChildren();choice.disabled=!controls.length;
+    const onCaretLine=mixed?[]:controls.filter(control=>control.line===line);
+    const initial=onCaretLine.length===1?onCaretLine[0]:null;
+    if(controls.length&&!initial){
+      const prompt=document.createElement('option');prompt.value='';prompt.textContent='Choose a source parameter';prompt.disabled=true;
+      choice.append(prompt);
+    }
     for(const control of controls){const option=document.createElement('option');option.value=String(control.id);option.textContent=control.label+' · line '+control.line;choice.append(option)}
     const renderControl=control=>{
       $('controls-message').textContent='';
@@ -304,7 +315,9 @@ async function openLayoutControls(){
         if(parameter.key==='keepaspectratio')for(const value of ['true','false']){const option=document.createElement('option');option.value=value;option.textContent=value==='true'?'Keep proportions':'Allow both dimensions';input.append(option)}
         input.value=parameter.value;input.setAttribute('aria-label',control.label+' '+parameter.label);
         const apply=document.createElement('button');apply.type='button';apply.textContent='Apply';
-        input.disabled=apply.disabled=!!(control.reason||parameter.reason);input.title=parameter.reason||(parameter.key==='factor'?'Line spacing multiplier between 0.5 and 3.':'Examples: 35mm, 2cm, 0.5\\linewidth');
+        input.disabled=apply.disabled=!!(control.reason||parameter.reason);
+        input.title=parameter.reason||(parameter.key==='break_length'?'Enter a number in the existing unit.':
+          parameter.key==='factor'?'Line spacing multiplier between 0.5 and 3.':'Examples: 35mm, 2cm, 0.5\\linewidth');
         apply.onclick=()=>applyLayoutControl(context,{control:control.id,key:parameter.key,value:input.value,selection:null});
         row.append(label,input,apply);group.append(row);
       }
@@ -318,23 +331,34 @@ async function openLayoutControls(){
       const show=document.createElement('button');show.type='button';show.textContent='Show source';show.onclick=()=>{$('controls-dialog').close();editor.setPosition({lineNumber:control.line,column:1});editor.revealLineInCenter(control.line);editor.focus()};group.append(show);
       $('controls-list').append(group);
     };
-    choice.onchange=()=>renderControl(controls.find(control=>String(control.id)===choice.value));choice.value=String(controls[0]?.id??'');renderControl(controls[0]);
+    choice.onchange=()=>renderControl(controls.find(control=>String(control.id)===choice.value));
+    choice.value=String(initial?.id??'');renderControl(initial);
     if(!controls.length)$('controls-message').textContent='No supported image, table, font or spacing parameters were found in this file.';
     $('controls-style-apply').disabled=!context.selection;$('controls-dialog').showModal();
-  }catch(error){toast(message(error))}
+  }catch(error){if(request===layoutRequest&&client===state.client)toast(message(error))}
 }
 async function applyLayoutControl(context,edit){
-  $('controls-message').textContent='';
-  if(!context||context.identity!==sessionIdentity(state))return layoutFeedback('The source changed. Reopen Layout controls.');
+  if(!context||context!==layoutContext||context.identity!==sessionIdentity(state))
+    return layoutFeedback('The source changed. Reopen Layout controls.');
+  if(context.applying)return;
   if(!fresh())return layoutFeedback('Compile the current source before applying a layout change.');
+  const dialog=$('controls-dialog');
   const request={sources:context.sources,main:context.main,file:context.file,expected_source:context.source,...edit};
+  context.applying=true;
+  layoutFeedback('Checking the layout change…');
   try{
     const plan=await invoke('plan_adapter',{request});
+    if(context!==layoutContext||!dialog.open)return;
     if(context.identity!==sessionIdentity(state))throw new StaleCandidate();
     if(sameSources(plan.sources,context.sources)){layoutFeedback('No change.');return}
-    $('controls-dialog').close();
-    if(await commitSources(plan.sources,{file:context.file,operation:{kind:'adapter',request},expectedIdentity:context.identity}))layoutContext=null;
-  }catch(error){layoutFeedback(message(error))}
+    const accepted=await commitSources(plan.sources,{file:context.file,operation:{kind:'adapter',request},expectedIdentity:context.identity});
+    if(context!==layoutContext)return;
+    if(accepted){
+      layoutContext=null;
+      dialog.close();
+    }else layoutFeedback(state.cancelRequested?'Layout change canceled.':'The layout change could not be verified. Check Compiler output or revise the value.');
+  }catch(error){if(context===layoutContext)layoutFeedback(message(error))}
+  finally{context.applying=false}
 }
 function scheduleCompile(){
   clearTimeout(state.compileTimer);const client=state.client,epoch=state.buildEpoch;
@@ -3162,6 +3186,7 @@ document.addEventListener('keydown',event=>{
 $('recovery-choice').onchange=renderRecoveryFiles;
 $('layout-controls').onclick=openLayoutControls;
 $('controls-close').onclick=()=>{$('controls-dialog').close();layoutContext=null};
+$('controls-dialog').addEventListener('close',()=>{if(!$('controls-dialog').open)layoutContext=null});
 $('controls-style-apply').onclick=()=>applyLayoutControl(layoutContext,{control:null,selection:layoutContext?.selection,key:'style',value:$('controls-style').value});
 $('recovery-finish').onclick=()=>applySaveRecovery(true);
 $('recovery-rollback').onclick=()=>applySaveRecovery(false);

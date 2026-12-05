@@ -36,8 +36,8 @@
     },
     {
       "id": 1,
-      "kind": "spacing",
-      "label": "vspace",
+      "kind": "paragraph-spacing",
+      "label": "Vertical gap at this command",
       "line": 2,
       "parameters": [
         {
