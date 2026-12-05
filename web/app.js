@@ -35,6 +35,7 @@ import {ProjectControls,renderProjectRecents} from './core/project-controls.js';
 import {HomeLauncher} from './core/home-launcher.js';
 import {canParkProject,ProjectSessions} from './core/project-sessions.js';
 import {PDFSearch} from './core/pdf-search.js';
+import {PDFPageActions} from './core/pdf-page-actions.js';
 import {SetupHelp} from './core/setup-help.js';
 import {installPerformanceDiagnostics,performanceOutcome} from './core/performance-diagnostics.js';
 import {SourceHighlight,selectionSourceRange} from './core/source-highlight.js';
@@ -114,6 +115,11 @@ const pdfNavigation=bindPDFScrolling(surfaceElements.scroller,{
 const sourceHighlight=new SourceHighlight({editor,getState:()=>state,isCurrent:()=>fresh()&&state.mode==='select',activateFile:activateSourceFile});
 const setupHelp=new SetupHelp({document});
 const pdfSearch=new PDFSearch({document,getView:()=>preliminary?.visible?null:state.view,notify:toast});
+const pdfPageActions=new PDFPageActions({document,scroller:surfaceElements.scroller,count:surfaceElements.count,
+  getContext:()=>({view:preliminary?.visible||homeLauncher.onHome||state.opening?null:state.view,
+    generation:homeLauncher.generation,epoch:state.buildEpoch,mode:state.mode}),
+  currentPage:view=>Number(capturePDFScrollAnchor(surfaceElements)?.page??view.pageCount),
+  copyText:text=>navigator.clipboard.writeText(text),notify:toast});
 const canvas=new CanvasController({
   diagnostics,
   getSession:()=>state,
@@ -221,6 +227,7 @@ function canUseHistory(){
 }
 function updateControls(){
   typingRecovery?.renderProtection();
+  pdfPageActions.update();
   const inlinePending=hasInlineDrafts();
   if(activeProjectTabButton&&activeProjectTabButton.dataset.projectTab===state.project?.id)
     setProjectTabUnsaved(activeProjectTabButton,inlinePending||dirty());
@@ -258,7 +265,7 @@ function updateControls(){
   const readOnlyPassage=inlineEditContext&&isPdfSelectionOnly(inlineEditContext.entry);
   $('selection-hint').textContent=pdfTextRange?'Text selected. Use Copy or press Escape.':inlineEditContext?.error||
     (readOnlyPassage?'Select or copy this text. Ctrl+click to edit its source.':inlinePending&&!$('auto').checked&&!state.busy?
-    'PDF edits waiting for Compile or Save.':state.mode==='read'?'Drag over text to highlight and copy it.':
+    'PDF edits waiting for Compile or Save.':state.mode==='read'?'Select text to copy, or choose Copy page text.':
     state.mode==='inline'?'Click to type. Drag to select text.':
     state.result&&!state.result.objects?.length?
       'Click text to select it. Shift-click or draw a box for a group.':
@@ -483,13 +490,13 @@ function restoreInlineDrafts(parked){
 function parkCurrentProject(){
   if(!state.project)return;
   const inline=parkInlineDrafts();
-  pdfSearch.reset();canvas.clear();canvas.unbindPages();
+  const searchState=pdfSearch.suspend();canvas.clear();canvas.unbindPages();
   const display={
     editor:editor.saveViewState(),inline,
     pdf:state.view?parkPDFView(state.view,surfaceElements):null,
     banner:$('banner').textContent,bannerHidden:$('banner').classList.contains('hidden'),
     log:$('log').textContent,logHidden:$('log-panel').classList.contains('hidden'),
-    search:$('pdf-query').value,error:null,
+    search:$('pdf-query').value,searchState,error:null,
   };
   preliminary?.clear();pdfNavigation.cancelZoom();
   clearTimeout(state.compileTimer);
@@ -513,7 +520,7 @@ function restoreProjectTab(id){
     returnPDFView(state.view,surfaceElements,display.pdf);
     canvas.bind(state.view);
     restoreInlineDrafts(display.inline);
-    if(display.search.trim()&&!inlineEditContext)void pdfSearch.find();
+    if(display.search.trim()&&!inlineEditContext)void pdfSearch.restore(display.searchState);
     $('fit').textContent=state.zoom?Math.round(state.view.scale*100)+'%':'Fit';
   }else{
     $('pages').replaceChildren();$('empty').classList.remove('hidden');
@@ -883,6 +890,7 @@ function publishPrepared(prepared,result,{preserveAnchor=false}={}){
   state.pdf=prepared.pdf;state.result={...result,pdf:[]};state.compiled=state.revision;
   prepared.result=state.result;prepared.mode=state.mode;state.view=prepared;state.previewZooming=false;surfaceElements.pages.classList.remove('zooming');
   publishPDFView(prepared,surfaceElements,{preserveAnchor});canvas.bind(prepared);
+  void pdfSearch.refreshFocused();
   $('fit').textContent=state.zoom?Math.round(prepared.scale*100)+'%':'Fit';
   $('log').textContent=result.log;$('banner').classList.add('hidden');
   renderDiagnostics(result.diagnostics||[]);
