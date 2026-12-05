@@ -146,8 +146,8 @@ export function planPlainParagraphChange(entry,{anchor,head},{key,word=false,rep
   if(!Number.isInteger(anchor)||!Number.isInteger(head))return null;
   const split=key==='Enter';
   if(split)replacement='\n';
-  else if(replacement.length>4096||/[\x00-\x1f\x7f-\x9f]/u.test(replacement)||
-      !replacement&&key!=='Backspace'&&key!=='Delete')return null;
+  else if(replacement.length>4096||/[\x00-\x09\x0b-\x1f\x7f-\x9f]/u.test(replacement)||
+      replacement.split('\n').length>2||!replacement&&key!=='Backspace'&&key!=='Delete')return null;
   const paragraphs=literalParagraphs(entry);
   if(!paragraphs)return null;
 

@@ -601,9 +601,9 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
             if request.content.as_deref() != Some(edit.visible.as_str()) {
                 return Err("The resulting text does not match the selected edit.".into());
             }
-            exact_range_crosses_line_boundary = edit.crosses_line_boundary;
-            if let Some(right) = edit.split_at {
-                split_ranges = Some((edit.after.start..selection.start, right..edit.after.end));
+            exact_range_crosses_line_boundary = edit.crosses_line_boundary && edit.split_offsets.is_none();
+            if let Some((left, right)) = edit.split_offsets {
+                split_ranges = Some((edit.after.start..left, right..edit.after.end));
             }
             let before = if let Some(origin) = request.inline_origin.as_ref().filter(|origin| origin.delete_end_page.is_some()) {
                 let end = origin.delete_end_page.unwrap();
