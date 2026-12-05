@@ -80,12 +80,13 @@ const state={
   canUndo:false,canRedo:false,opening:false,mutating:false,composing:false,
   buildEpoch:0,cancelRequested:false,
   recovery:null,restoredDirty:false,
-  busy:false,pending:false,previewZooming:false,zoom:0,mode:'inline',compileTimer:null,renderSerial:0,renderAbort:null,dialog:null,compileApproved:false
+  busy:false,pending:false,compileFeedback:null,previewZooming:false,zoom:0,mode:'inline',compileTimer:null,renderSerial:0,renderAbort:null,dialog:null,compileApproved:false
 };
 let inlineEditContext=null,inlineTransaction=null,pdfTextRange=null,pdfHistorySelection=null;
 let inlineSessions=new Set();
 const projectSessions=new ProjectSessions();
 let closingTabs=false,closingProjectTab=false;
+let activeProjectTabButton=null;
 let inlineCutPending=false;
 const inlineStyleShortcuts=new Map([['b','bold'],['i','italic'],['u','underline']]);
 // Dedicated keys follow native history even when setValue clears Monaco's stack.
@@ -141,7 +142,8 @@ const projectControls=new ProjectControls({document,invoke,getState:()=>state,fl
 
 const homeLauncher=new HomeLauncher({
   home:$('home-page'),editor:$('workspace-editor'),toolbar:$('workspace-toolbar'),
-  homeButton:$('home-tab'),editorButton:$('editor-tab'),recentList:$('home-recents'),onChanged:renderProjectTabs,
+  homeButton:$('home-tab'),editorButton:$('editor-tab'),recentList:$('home-recents'),
+  onChanged:()=>{renderProjectTabs();syncCompilerOutput();updateControls()},
   hasProject:()=>!!state.project,readRecents:()=>invoke('recent_projects',{}),
   renderRecents:(list,entries,openRecent)=>renderProjectRecents(document,list,entries,openRecent),
   openRecent:entry=>projectControls.run(()=>projectControls.openRecent(entry)),
@@ -159,11 +161,19 @@ function toast(text){
   $('toast').textContent=text;$('toast').classList.remove('hidden');clearTimeout(toast.timer);
   toast.timer=setTimeout(()=>$('toast').classList.add('hidden'),5500);
 }
-function dirty(){return state.restoredDirty||!!state.client?.pending||!!state.client?.error||!sameSources(state.sources,state.saved)||!!state.savedProfile&&(state.project?.main!==state.savedProfile.main||state.engine!==state.savedProfile.engine)}
-function status(text){$('status').textContent=text||(dirty()?'Unsaved changes':'All changes saved')}
+function dirty(projectState=state){
+  const {client,sources,saved,savedProfile,project,engine,restoredDirty}=projectState;
+  return restoredDirty||!!client?.pending||!!client?.error||!sameSources(sources,saved)||
+    !!savedProfile&&(project?.main!==savedProfile.main||engine!==savedProfile.engine);
+}
+function status(text){
+  const label=text||(dirty()?'Unsaved changes':'All changes saved'),element=$('status');
+  if(element.textContent!==label)element.textContent=label;
+}
 function acceptDocument(snapshot){
   if(snapshot.revision!==state.revision||snapshot.engine!==state.engine||snapshot.main!==state.project?.main){
     clearPdfTextRange();
+    state.compileFeedback=null;
     preliminary?.clear();
   }
   state.sources={...snapshot.sources};state.revision=snapshot.revision;
@@ -212,6 +222,8 @@ function canUseHistory(){
 function updateControls(){
   typingRecovery?.renderProtection();
   const inlinePending=hasInlineDrafts();
+  if(activeProjectTabButton&&activeProjectTabButton.dataset.projectTab===state.project?.id)
+    setProjectTabUnsaved(activeProjectTabButton,inlinePending||dirty());
   const ready=fresh()&&!inlinePending,object=ready&&!!state.objectSelection;
   for(const id of ['add-text','show-pdf'])$(id).disabled=!ready;
   for(const id of ['object-apply','object-edit','object-source'])$(id).disabled=!object;
@@ -231,7 +243,14 @@ function updateControls(){
   $('undo').disabled=!state.canUndo||!canUseCurrentHistory;
   $('redo').disabled=!state.canRedo||!canUseCurrentHistory;
   undoContext.set(!$('undo').disabled);redoContext.set(!$('redo').disabled);
-  $('compile-state').textContent=state.busy?'Compiling candidate…':'';
+  const compiling=state.busy?'Compiling candidate…':null;
+  for(const [id,text] of [
+    ['compile-state',compiling??state.compileFeedback?.label??''],
+    ['compile-announcement',compiling??state.compileFeedback?.announcement??''],
+  ]){
+    const node=$(id);
+    if(node.textContent!==text)node.textContent=text;
+  }
   const timing=$('last-compile-time'),seconds=state.result?.seconds;
   const label=Number.isFinite(seconds)&&seconds>=0?`Last compile ${seconds.toFixed(2)} s`:'';
   if(timing.textContent!==label)timing.textContent=label;
@@ -246,7 +265,7 @@ function updateControls(){
       'Select text or an object. Drag its frame; double-click to edit.');
 }
 function sourceChanged(revision){
-  state.revision=revision??state.revision+1;canvas.clear();status();scheduleCompile();updateControls();
+  state.revision=revision??state.revision+1;state.compileFeedback=null;canvas.clear();status();scheduleCompile();updateControls();
 }
 let layoutContext=null;
 function layoutFeedback(text){
@@ -371,18 +390,31 @@ function renderFiles(){
   }
   $('main-file').value=state.project.main;$('engine').value=state.engine;
 }
+function setProjectTabUnsaved(button,unsaved){
+  const value=String(!!unsaved);
+  if(button.dataset.unsaved===value)return;
+  button.dataset.unsaved=value;
+  const name=button.textContent;
+  button.setAttribute('aria-label',unsaved?name+', unsaved changes':name);
+}
 function renderProjectTabs(){
   const strip=$('project-tabs');
   const focused=document.activeElement?.dataset;
   const items=[];
   let restoreFocus=null;
+  activeProjectTabButton=null;
   for(const session of projectSessions.items.values()){
     const {project}=session,group=document.createElement('div');
     group.className='project-tab';
     const label=document.createElement('button');
-    label.type='button';label.textContent=project.name;label.title=project.main;
+    label.type='button';label.textContent=project.name;label.title=project.name;
     label.dataset.projectTab=project.id;
-    label.setAttribute('aria-pressed',String(!homeLauncher.onHome&&projectSessions.active===session));
+    const active=projectSessions.active===session;
+    label.setAttribute('aria-pressed',String(!homeLauncher.onHome&&active));
+    if(active)activeProjectTabButton=label;
+    const snapshot=active?state:session.snapshot;
+    const inlinePending=active?hasInlineDrafts():session.presentation?.inline?.dirty;
+    setProjectTabUnsaved(label,inlinePending||snapshot&&dirty(snapshot));
     label.onclick=()=>switchProjectTab(project.id);
     const close=document.createElement('button');
     close.type='button';close.className='project-tab-close';close.textContent='×';
@@ -471,7 +503,7 @@ function restoreProjectTab(id){
   $('banner').textContent=display.banner;
   $('banner').classList.toggle('hidden',display.bannerHidden);
   $('log').textContent=display.log;
-  $('log-panel').classList.toggle('hidden',display.logHidden);
+  setCompilerOutput(!display.logHidden);
   $('pdf-query').value=display.search;
   setupHelp.update(display.error);renderDiagnostics(display.error?.diagnostics||state.result?.diagnostics||[]);
   renderSaveRecoveries();
@@ -551,7 +583,7 @@ async function openProject(path=null,supplied=null,{compileOnOpen=false,replaceR
     projectSessions.remember(project,client);
     Object.assign(state,{project,sources:{...project.sources},saved:{...project.sources},file:project.main,
       revision:snapshot.revision,compiled:-1,result:null,pdf:null,view:null,lastHistory:0,canUndo:false,canRedo:false,
-      busy:false,pending:false,cancelRequested:false,zoom:0,mode:'inline',
+      busy:false,pending:false,cancelRequested:false,compileFeedback:null,zoom:0,mode:'inline',
       recovery:snapshot.recovery,restoredDirty:!!project.restored});
     state.savedProfile={main:snapshot.main,engine:snapshot.engine};state.compileApproved=!path&&!supplied;
     state.client=client;acceptDocument(snapshot);homeLauncher.showEditor();
@@ -561,7 +593,7 @@ async function openProject(path=null,supplied=null,{compileOnOpen=false,replaceR
     surfaceElements.scroller.scrollTop=0;surfaceElements.scroller.scrollLeft=0;
     setupHelp.update(null);
     $('project-name').textContent=project.name;$('pages').replaceChildren();$('empty').classList.remove('hidden');$('page-count').textContent='Not compiled';
-    $('banner').classList.add('hidden');$('log-panel').classList.add('hidden');$('log').textContent='';
+    $('banner').classList.add('hidden');setCompilerOutput(false);$('log').textContent='';
     renderDiagnostics([]);
     syncEditor();status();updateControls();
     if(retired)await disposeRetiredProject(retired);
@@ -831,6 +863,17 @@ async function prepareResult(result,workerStartup,sources=state.sources,policy=n
   }
   return view;
 }
+function compiledFeedback(result,pages){
+  if(result.verification_eligible===false)return {label:'Check compiler output',announcement:'PDF compiled with unresolved diagnostics.'};
+  return {label:'',announcement:`PDF compiled. ${pages} ${pages===1?'page':'pages'}.`};
+}
+function compileFailureFeedback(error,canceled,hasPreview){
+  if(canceled||error.name==='CompilationCancelled')return {label:'Compile canceled',announcement:'Compilation canceled.'};
+  if(error instanceof StaleCandidate)return null;
+  return {label:'Compile failed',announcement:hasPreview?
+    'Compilation failed. The previous PDF is still visible. Open Compiler output for details.':
+    'Compilation failed. Open Compiler output for details.'};
+}
 function publishPrepared(prepared,result,{preserveAnchor=false}={}){
   clearPdfTextRange();
   preliminary?.clear();
@@ -858,6 +901,7 @@ function publishParkedPreview(session,target,prepared,result){
   target.pdf=prepared.pdf;
   target.result={...result,pdf:[]};
   target.compiled=result.revision;
+  target.compileFeedback=compiledFeedback(result,prepared.pageCount);
   prepared.result=target.result;
   target.view=prepared;
   display.pdf??={anchor:null,top:0,left:0};
@@ -926,7 +970,7 @@ async function compile(reason='manual'){
       destination.revision===revision&&snapshot.revision===revision&&
       snapshot.main===main&&snapshot.engine===engine?identity:null;
   };
-  state.busy=true;state.cancelRequested=false;updateControls();
+  state.busy=true;state.cancelRequested=false;state.compileFeedback=null;updateControls();
   let prepared=null,workerStartup=null,published=null;
   try{
     const candidate=await stageCandidate({revision,identity,getIdentity,
@@ -945,6 +989,7 @@ async function compile(reason='manual'){
       publishPrepared(prepared,candidate.result,{preserveAnchor:!!selection&&!selectionAbort.signal.aborted});
       const view=state.view;
       published=view;
+      state.compileFeedback=compiledFeedback(candidate.result,view.pageCount);
       trace?.mark('published');trace?.finish('published',{paint:!view.lazy,isCurrent:()=>state.view===view&&state.client===client&&state.revision===revision&&!job.cancelled});
     }else{
       publishParkedPreview(session,destination,prepared,candidate.result);
@@ -956,9 +1001,13 @@ async function compile(reason='manual'){
     trace?.finish(performanceOutcome(error));
     if(destination===state){
       if(prepared?.pdf&&prepared.pdf===state.pdf){try{canvas.clear()}catch{}}
-      showFailure(error);
+      if(job.cancelled||destination.revision===revision){
+        state.compileFeedback=compileFailureFeedback(error,job.cancelled,!!state.pdf);
+        showFailure(error);
+      }
     }
-    else if(destination&&!job.cancelled&&error.name!=='CompilationCancelled'&&!(error instanceof StaleCandidate)){
+    else if(destination&&destination.revision===revision&&!job.cancelled&&error.name!=='CompilationCancelled'&&!(error instanceof StaleCandidate)){
+      destination.compileFeedback=compileFailureFeedback(error,false,!!destination.pdf);
       const display=session.presentation;
       display.error=error;
       if(error.log)display.log=error.log;
@@ -2809,12 +2858,102 @@ for(const id of ['compile','undo','redo','zoom-in','zoom-out','fit']){
       event.preventDefault();
   });
 }
+function relayoutWorkspacePDF(){
+  const view=state.view;
+  if(!view||homeLauncher.onHome)return;
+  if(!inlineSessions.size){
+    if(!state.zoom)void renderPDF();
+    return;
+  }
+  // A width change moves the page shell. Keep the draft at its existing PDF coordinates.
+  for(const {surface,entry} of inlineSessions){
+    if(surface.page)surface.position(surface.page,entry,view.scale,surfaceElements.scroller);
+  }
+}
+const paneDivider=$('pane-divider'),workspacePanes=$('workspace-panes');
+const defaultSourceShare=44,minSourceShare=30,maxSourceShare=70;
+let sourceShare=defaultSourceShare,paneDrag=null,paneRelayoutFrame=null;
+function applySourceShare(value,{settled=true}={}){
+  const next=Math.max(minSourceShare,Math.min(maxSourceShare,Math.round(value)));
+  if(next!==sourceShare){
+    sourceShare=next;
+    workspacePanes.style.setProperty('--source-pane-share',next+'%');
+    paneDivider.setAttribute('aria-valuenow',String(next));
+  }
+  // Update draft placement during the gesture. Fit calculations for a clean
+  // preview run once after release, using the resulting width.
+  if(!(settled||inlineSessions.size)||paneRelayoutFrame!==null)return;
+  const view=state.view;
+  if(!view)return;
+  paneRelayoutFrame=requestAnimationFrame(()=>{
+    paneRelayoutFrame=null;
+    if(view===state.view)relayoutWorkspacePDF();
+  });
+}
+function finishPaneDrag(event,{cancel=false}={}){
+  if(!paneDrag||event.pointerId!==paneDrag.pointerId)return;
+  const drag=paneDrag;paneDrag=null;
+  paneDivider.classList.remove('resizing');
+  if(paneDivider.hasPointerCapture(drag.pointerId))paneDivider.releasePointerCapture(drag.pointerId);
+  applySourceShare(cancel?drag.start:sourceShare);
+}
+paneDivider.onpointerdown=event=>{
+  if(event.button!==0||!event.isPrimary||paneDrag||homeLauncher.onHome)return;
+  event.preventDefault();
+  if(document.activeElement!==inlineEditContext?.surface.element)paneDivider.focus({preventScroll:true});
+  paneDivider.setPointerCapture(event.pointerId);
+  paneDrag={pointerId:event.pointerId,start:sourceShare,x:event.clientX};
+  paneDivider.classList.add('resizing');
+};
+paneDivider.onpointermove=event=>{
+  if(!paneDrag||event.pointerId!==paneDrag.pointerId)return;
+  const width=workspacePanes.getBoundingClientRect().width;
+  if(width>0)applySourceShare(paneDrag.start+100*(event.clientX-paneDrag.x)/width,{settled:false});
+};
+paneDivider.onpointerup=event=>finishPaneDrag(event);
+paneDivider.onpointercancel=paneDivider.onlostpointercapture=event=>finishPaneDrag(event,{cancel:true});
+paneDivider.onkeydown=event=>{
+  if(event.defaultPrevented||event.isComposing||event.ctrlKey||event.altKey||event.metaKey||paneDrag)return;
+  const value={ArrowLeft:sourceShare-5,ArrowRight:sourceShare+5,Home:minSourceShare,End:maxSourceShare}[event.key];
+  if(!Number.isFinite(value))return;
+  event.preventDefault();applySourceShare(value);
+};
+paneDivider.ondblclick=()=>applySourceShare(defaultSourceShare);
+$('toggle-files').onmousedown=event=>{
+  if(event.button===0&&document.activeElement===inlineEditContext?.surface.element)event.preventDefault();
+};
+$('toggle-files').onclick=()=>{
+  const toggle=$('toggle-files'),pane=$('project-files');
+  const hidden=pane.classList.toggle('hidden');
+  if(hidden&&pane.contains(document.activeElement))toggle.focus({preventScroll:true});
+  $('workspace-editor').classList.toggle('files-collapsed',hidden);
+  toggle.setAttribute('aria-expanded',String(!hidden));
+  toggle.title=hidden?'Show project files':'Hide project files';
+  const view=state.view;
+  if(view)requestAnimationFrame(()=>{if(state.view===view)relayoutWorkspacePDF()});
+};
 $('zoom-in').onclick=()=>renderPDF(Math.min(2.5,(state.zoom||state.view?.scale||1)+0.1));
 $('zoom-out').onclick=()=>renderPDF(Math.max(0.2,(state.zoom||state.view?.scale||1)-0.1));
 $('fit').onclick=()=>renderPDF(0);
-let resizeTimer;window.addEventListener('resize',()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(()=>{if(!state.zoom)renderPDF()},180)});
-$('log-toggle').onclick=()=>$('log-panel').classList.toggle('hidden');$('close-log').onclick=()=>$('log-panel').classList.add('hidden');
-$('banner').onclick=()=>$('log-panel').classList.remove('hidden');
+let resizeTimer;window.addEventListener('resize',()=>{clearTimeout(resizeTimer);resizeTimer=setTimeout(relayoutWorkspacePDF,180)});
+function syncCompilerOutput(){
+  const panel=$('log-panel'),parked=homeLauncher.onHome;
+  panel.inert=parked;
+  panel.classList.toggle('home-parked',parked);
+  $('log-toggle').setAttribute('aria-expanded',String(!parked&&!panel.classList.contains('hidden')));
+}
+function setCompilerOutput(open,{focus=false}={}){
+  $('log-panel').classList.toggle('hidden',!open);
+  syncCompilerOutput();
+  if(focus&&!homeLauncher.onHome)$(open?'close-log':'log-toggle').focus({preventScroll:true});
+}
+$('log-toggle').onclick=()=>setCompilerOutput($('log-panel').classList.contains('hidden'),{focus:true});
+$('close-log').onclick=()=>setCompilerOutput(false,{focus:true});
+$('banner').onclick=()=>setCompilerOutput(true,{focus:true});
+$('log-panel').onkeydown=event=>{
+  if(event.key!=='Escape'||event.isComposing)return;
+  event.preventDefault();event.stopPropagation();setCompilerOutput(false,{focus:true});
+};
 async function disposeRetiredProject(session){
   try{session.snapshot.view?.dispose()}catch(error){toast(message(error))}
   try{await session.snapshot.pdf?.destroy()}catch(error){toast(message(error))}
@@ -2886,7 +3025,7 @@ async function closeSelectedProjectTab(id,duringClose,decision,returnTo){
     resumeProjectCompile();
   }else{
     Object.assign(state,{project:null,client:null,sources:{},saved:{},savedProfile:null,file:'',engine:'auto',
-      revision:0,compiled:-1,result:null,pdf:null,view:null,recovery:null,restoredDirty:false,compileApproved:false,
+      revision:0,compiled:-1,result:null,pdf:null,view:null,recovery:null,restoredDirty:false,compileApproved:false,compileFeedback:null,
       canUndo:false,canRedo:false});
     syncEditor();status();updateControls();void homeLauncher.show();
   }

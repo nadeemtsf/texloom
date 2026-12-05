@@ -34,7 +34,7 @@ async function setup({tracing=false,presentation=false}={}){
  const {applyTextInputAppearance,renderProtectedCommands}=await import('../web/core/text-input-appearance.js');
  const {positionDialogNear,clearDialogPosition}=await import('../web/core/dialog-anchor.js');
  const elements=new Map();
- function element(id){if(!elements.has(id))elements.set(id,{id,value:'',checked:false,disabled:false,open:false,textContent:'',style:{},classList:{add(){},remove(){},toggle(){}},setAttribute(){},replaceChildren(){},append(){},listeners:new Map(),addEventListener(name,fn){this.listeners.set(name,fn)},removeEventListener(name,fn){if(this.listeners.get(name)===fn)this.listeners.delete(name)},contains(){return false},focus(){},showModal(){this.open=true},close(){this.open=false}});return elements.get(id)}
+ function element(id){if(!elements.has(id))elements.set(id,{id,value:'',checked:false,disabled:false,open:false,textContent:'',style:{},dataset:{},classList:{add(){},remove(){},toggle(){},contains(){return false}},setAttribute(){},replaceChildren(){},append(){},listeners:new Map(),addEventListener(name,fn){this.listeners.set(name,fn)},removeEventListener(name,fn){if(this.listeners.get(name)===fn)this.listeners.delete(name)},contains(){return false},focus(){},showModal(){this.open=true},close(){this.open=false}});return elements.get(id)}
  const model={setValue(){},setEOL(){},getValue:()=>'',getOffsetAt:p=>p.column-1};
  const composition={};
  const editor={onDidChangeModelContent(fn){control.onEdit=fn},onDidChangeCursorPosition(){},onDidChangeCursorSelection(fn){control.onSelection=fn},addCommand(){},
@@ -2297,4 +2297,34 @@ test('Cut copies across mapped pages before queueing an exact source range',asyn
  assert.equal(owner.pendingAdjacentDelete.cut,true);
  assert.equal(t.run('state.sources["main.tex"]'),raw);
  assert.equal(await t.run('flushInlineEdit')(owner,null,{automatic:true}),false);
+});
+
+test('collapsing Project Files keeps a pending PDF draft and repositions its editing surface',async()=>{
+ const f=await clipboardPDFDraft();
+ f.edit('Pending visual change');
+ const toggle=f.t.elements.get('toggle-files'),attributes={};
+ toggle.setAttribute=(name,value)=>{attributes[name]=value};
+ let collapsed=false;
+ f.t.run("$('project-files')").classList.toggle=()=>collapsed=!collapsed;
+ f.t.run(`{
+   document.activeElement=$('inline-text');
+   homeLauncher.showEditor();
+   self.positions=0;
+   inlineEditContext.surface.page={number:1};
+   inlineEditContext.surface.position=()=>{self.positions++};
+   requestAnimationFrame=render=>render();
+ }`);
+ let prevented=false;
+ toggle.onmousedown({button:0,preventDefault(){prevented=true}});
+ assert.equal(prevented,true);
+ toggle.onclick();
+ assert.equal(attributes['aria-expanded'],'false');
+ assert.equal(f.t.run('document.activeElement.id'),'inline-text');
+ assert.equal(f.t.run('self.positions'),1);
+ assert.equal(f.input.value,'Pending visual change');
+ toggle.onclick();
+ assert.equal(attributes['aria-expanded'],'true');
+ assert.equal(f.t.run('self.positions'),2);
+ assert.equal(f.builds(),0);
+ assert.equal(f.t.native.sources['main.tex'],f.original);
 });
