@@ -12,6 +12,7 @@ import {ProjectControls,renderProjectRecents} from '../web/core/project-controls
 import {HomeLauncher} from '../web/core/home-launcher.js';
 import {canParkProject,ProjectSessions} from '../web/core/project-sessions.js';
 import {PDFSearch} from '../web/core/pdf-search.js';
+import {PDFPageActions} from '../web/core/pdf-page-actions.js';
 import {bindPDFScrolling} from '../web/core/pdf-scroll.js';
 import {SetupHelp} from '../web/core/setup-help.js';
 import {installPerformanceDiagnostics,performanceOutcome} from '../web/core/performance-diagnostics.js';
@@ -210,7 +211,7 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
     saveViewState:()=>({}),restoreViewState(){},setPosition(position){handlers.lastPosition=position},focus(){}};
   let nativeSource=source;
   const autoTimers=new Map();let nextTimer=0;
-  const context={buildInlineIndex,draftRecoveryEnabled:false,...transactions,bindPDFScrolling,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,DocumentClient,editorText,sameSources,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,renderProjectRecents,HomeLauncher,canParkProject,ProjectSessions,PDFSearch,SetupHelp,installPerformanceDiagnostics,performanceOutcome,AbortController,structuredClone,console,
+  const context={buildInlineIndex,draftRecoveryEnabled:false,...transactions,bindPDFScrolling,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,DocumentClient,editorText,sameSources,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,renderProjectRecents,HomeLauncher,canParkProject,ProjectSessions,PDFSearch,PDFPageActions,SetupHelp,installPerformanceDiagnostics,performanceOutcome,AbortController,structuredClone,console,
     createCompileInvoke,startPDFWorker,PreliminaryPreview,PreliminaryPDFSurface,renderPreliminaryPDF,acceptUnverifiedPreview,
     capturePDFScrollAnchor:()=>null,parkPDFView:()=>({top:0,left:0}),returnPDFView(){},
     Channel:class{constructor(callback){this.onmessage=callback}},

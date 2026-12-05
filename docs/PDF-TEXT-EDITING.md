@@ -1,5 +1,13 @@
 # PDF text editing in Texloom
 
+## Reading and finding text in the PDF
+
+Choose **Read text**, then **Copy page text** to copy the visible page's
+extractable text. Click the page count or press Ctrl+G from the PDF preview to
+jump to a page. Ctrl+F opens Find from the preview. Use Enter or Shift+Enter
+to move between results, and Escape to leave Find. Searching or copying does
+not change the LaTeX files.
+
 ## How Word’s editing behavior translates
 
 Word’s documented file structure stores main-story paragraphs and text runs. Its desktop shortcuts describe moving and extending a selection by character, word, line, and paragraph. Together these support an interaction model with a logical position in the text and a visual position on the current page. The public specification describes the document structure and observable behavior. Word’s private implementation is outside this comparison. [WordprocessingML structure](https://learn.microsoft.com/en-us/office/open-xml/word/structure-of-a-wordprocessingml-document) · [Word keyboard shortcuts](https://support.microsoft.com/en-us/accessibility/word/keyboard-shortcuts-in-word)

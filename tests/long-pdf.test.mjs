@@ -4,7 +4,7 @@ import {prepareLongPDF} from '../web/core/long-pdf.js';
 import {PDFSearch,pdfSearchKey,pdfSearchRange} from '../web/core/pdf-search.js';
 import {capturePDFScrollAnchor,restorePDFScrollAnchor} from '../web/core/pdf-surface.js';
 import {preparePagedPDF} from '../web/core/pdf-page-view.js';
-function element(){return {children:[],dataset:{},style:{setProperty(){}},classList:{add(){},remove(){}},setAttribute(){},append(...items){this.children.push(...items)},replaceChildren(...items){this.children=items},contains:()=>false,getContext:()=>({}),scrollIntoView(){this.scrolled=true},querySelectorAll:()=>[]};}
+function element(){return {children:[],dataset:{},style:{setProperty(){}},classList:{add(){},remove(){}},addEventListener(){},setAttribute(){},append(...items){this.children.push(...items)},replaceChildren(...items){this.children=items},contains:()=>false,getContext:()=>({}),scrollIntoView(){this.scrolled=true},querySelectorAll:()=>[]};}
 test('zoom preserves the page and fraction at the reading viewport center',()=>{
  const scroller={scrollTop:74000,getBoundingClientRect:()=>({top:200,bottom:800})};
  const shell=(page,top,height)=>({dataset:{page:String(page)},getBoundingClientRect:()=>({top,bottom:top+height,height})});
@@ -130,7 +130,12 @@ test('PDF search reaches unpainted pages and ignores an old document result',asy
  const search=new PDFSearch({document:{getElementById:id=>elements.get(id),querySelectorAll:()=>[]},getView:()=>current,notify:error=>{throw Error(error)}});
  await search.find();assert.equal(search.matches.length,2);assert.deepEqual(ensured,[25]);assert.equal(elements.get('pdf-matches').textContent,'1 / 2');await search.step(1);assert.equal(elements.get('pdf-matches').textContent,'2 / 2');
  elements.get('pdf-query').value='ordinary';await search.step(1);assert.equal(search.matches.length,29);assert.equal(search.matches[0].page,1,'Enter after changing a query must search the new text');
- let finish;current.pdf.getPage=async()=>({getTextContent:()=>new Promise(resolve=>finish=resolve)});const pending=search.find();await new Promise(setImmediate);current={...current};finish({items:[{str:'needle'}]});await pending;assert.equal(search.matches.length,0);
+ let finish;
+ current={...current,pdf:{getPage:async()=>({getTextContent:()=>new Promise(resolve=>finish=resolve)})}};
+ const pending=search.find();await new Promise(setImmediate);
+ current={...current,pdf:{getPage:async()=>({getTextContent:async()=>({items:[{str:'replacement'}]})})}};
+ finish({items:[{str:'needle'}]});await pending;
+ assert.equal(search.matches.length,0);
 });
 test('ordinary Arabic finds shaped PDF letters, with original highlight boundaries',async()=>{
  const shaped='ﻣﺭﺣﺑﺎ ﺑﺎﻟﻌﺎﻟﻡ';
@@ -149,4 +154,70 @@ test('normalized search highlights complete ligatures and combining clusters wit
  assert.deepEqual(pdfSearchRange('😀 שלום','שלום'),[3,7]);
  assert.equal(pdfSearchRange('שלום','missing'),null);
  assert.equal(pdfSearchRange('x',''),null);
+});
+
+test('PDF Find key repeats share a pending scan and the last direction wins',async()=>{
+ const elements=new Map(['pdf-query','pdf-matches','pdf-find-next','pdf-find-prev'].map(id=>[id,{...element(),value:'needle'}]));
+ const pages=Array.from({length:3},()=>({shell:element()}));
+ let release;
+ const gate=new Promise(resolve=>{release=resolve});
+ const requested=[],painted=[];
+ const view={pageCount:3,pages,ensurePage:async n=>painted.push(n),pdf:{getPage:async n=>{
+   requested.push(n);
+   return {getTextContent:async()=>{await gate;return {items:[{str:'needle'}]}}};
+ }}};
+ const search=new PDFSearch({document:{getElementById:id=>elements.get(id),querySelectorAll:()=>[]},getView:()=>view,notify:error=>{throw Error(error)}});
+ const pending=search.find(),next=search.step(1),previous=search.step(-1);
+ assert.deepEqual(requested,[1]);
+ release();
+ await Promise.all([pending,next,previous]);
+ assert.deepEqual(requested,[1,2,3]);
+ assert.deepEqual(painted,[3]);
+ assert.equal(elements.get('pdf-matches').textContent,'3 / 3');
+ await search.step(1);
+ assert.equal(elements.get('pdf-matches').textContent,'1 / 3');
+
+ elements.get('pdf-query').value='absent';
+ await search.step(1);
+ const scans=requested.length;
+ await search.step(1);
+ assert.equal(requested.length,scans);
+ assert.equal(elements.get('pdf-matches').textContent,'No matches');
+});
+
+test('ordinary Arabic finds shaped PDF letters, with original highlight boundaries',async()=>{
+ const shaped='ﻣﺭﺣﺑﺎ ﺑﺎﻟﻌﺎﻟﻡ';
+ assert.equal(pdfSearchKey(shaped),'مرحبا بالعالم');
+ assert.deepEqual(pdfSearchRange(shaped,'مرحبا'),[0,5]);
+ const elements=new Map(['pdf-query','pdf-matches','pdf-find-next','pdf-find-prev'].map(id=>[id,{...element(),value:'مرحبا'}]));
+ const view={pageCount:1,pages:[{shell:element()}],pdf:{getPage:async()=>({getTextContent:async()=>({items:[{str:shaped}]})})}};
+ const search=new PDFSearch({document:{getElementById:id=>elements.get(id),querySelectorAll:()=>[]},getView:()=>view,notify:error=>{throw Error(error)}});
+ await search.find();assert.equal(search.matches.length,1);assert.equal(elements.get('pdf-matches').textContent,'1 / 1');
+});
+
+test('Ctrl+F uses the PDF keyboard scope and Escape returns focus',()=>{
+ const elements=new Map(['pdf-preview','preview-scroll','pdf-query','pdf-matches','pdf-find-next','pdf-find-prev'].map(id=>[id,{...element(),value:'needle'}]));
+ let handler,focused,selections=0;
+ elements.get('pdf-preview').addEventListener=(key,fn)=>{assert.equal(key,'keydown');handler=fn};
+ elements.get('preview-scroll').focus=()=>{focused='viewport'};
+ const input=elements.get('pdf-query');
+ input.focus=()=>{focused='input'};input.select=()=>{selections++};
+ const origin={isConnected:true,closest:()=>null,focus:()=>{focused='original'}};
+ let view={};
+ new PDFSearch({document:{getElementById:id=>elements.get(id),querySelectorAll:()=>[]},getView:()=>view,notify:()=>{}});
+ const event={key:'f',ctrlKey:true,target:origin,preventDefault(){this.prevented=true},stopPropagation(){this.stopped=true}};
+ handler({...event,isComposing:true});
+ assert.equal(selections,0);
+ handler(event);
+ assert.equal(event.prevented,true);
+ assert.equal(event.stopped,true);
+ assert.equal(focused,'input');
+ assert.equal(selections,1);
+ input.onkeydown({key:'Escape',preventDefault(){},stopPropagation(){}});
+ assert.equal(focused,'original');
+ assert.equal(input.value,'');
+ handler({...event,prevented:false});
+ view={};
+ input.onkeydown({key:'Escape',preventDefault(){},stopPropagation(){}});
+ assert.equal(focused,'viewport');
 });

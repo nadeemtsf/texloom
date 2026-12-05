@@ -62,6 +62,13 @@ button:disabled{cursor:default}#selection-hint{overflow:hidden;text-overflow:ell
 .pdf-page.pending-page{background:#fff;position:relative}.pending-page:after{content:'Page ' attr(data-page);position:absolute;top:24px;left:24px;color:#7c8d75}
 .pdf-page.pdf-search-match{outline:2px solid #9b8c2f}.textLayer ::highlight(texloom-search){background:#e8cb46a8;color:transparent}
 header{gap:7px;padding:0 12px}header #project-name{max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.toolbar #page-count{background:#eff2e8;color:#486445}
+.toolbar #page-count:enabled:hover{background:#e2ecd9}
+.toolbar #page-count:disabled{cursor:default;opacity:.7}
+#pdf-page-dialog{width:280px;max-height:calc(100dvh - 32px);overflow:auto}
+#pdf-page-dialog h2{margin:0 0 16px;font:22px Georgia,serif}
+#pdf-page-number{display:block;width:100%;margin-top:5px}
+#pdf-page-limit{color:inherit;margin:6px 0 14px}
 #setup-dialog{width:min(660px,90vw);max-height:85vh;overflow:auto}
 #setup-dialog li{font-size:12px;line-height:1.7;margin:10px 0}#setup-dialog label{display:block;margin:12px 0;font-size:11px}
 #setup-dialog input{display:block;width:100%;margin-top:5px;font-size:12px}

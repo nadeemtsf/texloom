@@ -27,3 +27,12 @@ export async function loadPDFDocument(pdfjs,options,ownedWorker) {
     return {numPages:document.numPages,getPage:number=>document.getPage(number),destroy};
   }catch(error){await destroy().catch(()=>{});throw error}
 }
+
+
+/** Preserve PDF.js text chunks and their explicit line boundaries. */
+export async function readPDFPageText(pdf,number){
+  const page=await pdf.getPage(number);
+  const {items}=await page.getTextContent();
+  return items.filter(item=>typeof item.str==='string')
+    .map(item=>item.str+(item.hasEOL?'\n':'')).join('').trimEnd();
+}
