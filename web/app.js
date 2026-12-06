@@ -1203,8 +1203,31 @@ async function textOperation(selection,{dx,dy,content,literalEdits,spacingEdits,
         policy.unchangedRuns=state.view.pages.flatMap(page=>page.runs).filter(run=>!selectedRuns.has(run));
       }
     }
+    let operation={kind:'text',request};
+    if(action==='move'){
+      operation={kind:'move_positioned_object',file:request.file,id,dx:request.dx,dy:request.dy};
+    }else if(inlineFormat){
+      operation={
+        kind:'format_inline',file:request.file,selection:request.selection,expected:request.expected,
+        format:inlineFormat,page:request.inline_origin.page,x:request.inline_origin.x,y:request.inline_origin.y,
+        literal_punctuation:request.inline_origin.literal_punctuation===true,
+      };
+    }else if(action==='edit_plain_flow'){
+      const {page,x,y,literal_punctuation}=request.inline_origin;
+      operation={
+        kind:'edit_inline_flow',file:request.file,selection:request.selection,expected:request.expected,
+        content:request.content,page,x,y,literal_punctuation:literal_punctuation===true,
+      };
+    }else if(action==='delete_plain_range'||action==='replace_plain_range'||action==='split_plain_paragraph'){
+      const {page,x,y,literal_punctuation,delete_end_page}=request.inline_origin;
+      operation={
+        kind:'edit_plain_range',action,file:request.file,selection:request.selection,expected:request.expected,
+        content:request.content,page,x,y,literal_punctuation:literal_punctuation===true,
+        ...(delete_end_page===undefined?{}:{delete_end_page}),
+      };
+    }
     const ok=await commitSources(plan.sources,{file:plan.file,expectedIdentity:identity,
-      operation:{kind:'text',request},trace,policy,historySelection,historyDestination});
+      operation,trace,policy,historySelection,historyDestination});
     accepted=!!ok;
     if(ok&&!detach&&!direct)canvas.selectObject(id,{record:false});
     const view=state.view;trace?.finish(ok?'published':'refused',{paint:!!ok&&!view.lazy,isCurrent:()=>state.view===view&&fresh()});

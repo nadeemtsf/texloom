@@ -176,21 +176,32 @@ fn has_package(s: &str, package: &str) -> bool {
 
 /// Append a paragraph to the main document and return its exact source range.
 pub fn append_plain_paragraph(source: &str, text: &str) -> Result<(String, Range<usize>)> {
+    let (edit, range) = append_paragraph_replacement(source, text)
+        .map_err(document::intent::append_paragraph_error)?;
+    let mut updated = source.to_string();
+    updated.insert_str(edit.range.start, &edit.text);
+    Ok((updated, range))
+}
+
+fn append_paragraph_replacement(
+    source: &str,
+    text: &str,
+) -> std::result::Result<(document::Replacement, Range<usize>), document::intent::PlanError> {
     let text = text.trim();
-    if text.is_empty() || text.len() > 256_000 ||
-        text.chars().any(|ch| ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))
-    {
-        return Err("Enter one nonempty paragraph on a single line".into());
-    }
-    let (_, _, end) = document_bounds(source)?;
+    document::intent::validate_literal(text)?;
+    let (_, _, end) = document_bounds(source)
+        .map_err(|_| document::intent::PlanError::MissingDocumentEnvironment)?;
     let newline = if source.find('\n')
         .is_some_and(|offset| source[..offset].ends_with('\r')) { "\r\n" } else { "\n" };
     let content = escape_text(text);
     let start = end + 2 * newline.len();
     let range = start..start + content.len();
-    let mut updated = source.to_string();
-    updated.insert_str(end, &format!("{newline}{newline}{content}{newline}{newline}"));
-    Ok((updated, range))
+    let replacement = document::Replacement {
+        range: end..end,
+        expected: String::new(),
+        text: format!("{newline}{newline}{content}{newline}{newline}"),
+    };
+    Ok((replacement, range))
 }
 
 pub fn utf16_to_byte(s: &str, offset: usize) -> Result<usize> {

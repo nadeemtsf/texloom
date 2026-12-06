@@ -129,6 +129,15 @@ fn compile_request(sources: Sources) -> CompileRequest {
     }
 }
 
+fn positioned_move(request: &ObjectEditRequest) -> VisualOperation {
+    VisualOperation::MovePositionedObject {
+        file: request.file.clone(),
+        id: request.id.clone(),
+        dx: request.dx.unwrap(),
+        dy: request.dy.unwrap(),
+    }
+}
+
 #[test]
 fn native_plan_rejects_forged_candidates_sources_profiles_and_baselines() {
     let f = Fixture::new(document());
@@ -143,9 +152,7 @@ fn native_plan_rejects_forged_candidates_sources_profiles_and_baselines() {
             0,
             proposed.clone(),
             &baseline,
-            Some(VisualOperation::Text {
-                request: request.clone()
-            })
+            Some(positioned_move(&request))
         )
         .is_ok());
     let mut forged = proposed.clone();
@@ -157,9 +164,7 @@ fn native_plan_rejects_forged_candidates_sources_profiles_and_baselines() {
             0,
             forged,
             &baseline,
-            Some(VisualOperation::Text {
-                request: request.clone()
-            })
+            Some(positioned_move(&request))
         )
         .is_err());
     let mut stale = request.clone();
@@ -178,6 +183,9 @@ fn native_plan_rejects_forged_candidates_sources_profiles_and_baselines() {
             Some(VisualOperation::Text { request: stale })
         )
         .is_err());
+    assert!(f.backend.document_prepare_visual(
+        "project", 0, proposed.clone(), &baseline, Some(VisualOperation::Text { request: request.clone() }),
+    ).err().unwrap().contains("positioned object movement operation"));
     let mut wrong_main = request;
     wrong_main.main = "other.tex".into();
     assert!(f
@@ -204,9 +212,7 @@ fn native_plan_rejects_forged_candidates_sources_profiles_and_baselines() {
             0,
             proposed,
             &unrelated,
-            Some(VisualOperation::Text {
-                request: f.request("move")
-            })
+            Some(positioned_move(&f.request("move")))
         )
         .is_err());
     assert_eq!(
@@ -214,6 +220,41 @@ fn native_plan_rejects_forged_candidates_sources_profiles_and_baselines() {
         current.sources
     );
     assert!(!f.backend.document_snapshot("project").unwrap().can_undo);
+}
+
+#[test]
+fn typed_positioned_movement_rejects_mixed_payloads_and_uses_rounded_source_offsets() {
+    let request = json!({
+        "kind":"move_positioned_object", "file":"main.tex", "id":"sig", "dx":3.126, "dy":-8.495,
+    });
+    for (field, value) in [
+        ("content", json!("Unrelated text")),
+        ("selection", json!([0, 10])),
+        ("dx", json!(null)),
+    ] {
+        let mut malformed = request.clone();
+        malformed[field] = value;
+        assert!(serde_json::from_value::<VisualOperation>(malformed).is_err(), "{field}");
+    }
+    let f = Fixture::new(document());
+    let before = f.backend.document_snapshot("project").unwrap().sources;
+    let (_, baseline) = f.build(&before, 0, b"PDF", None);
+    let mut preview = f.request("move");
+    preview.dx = Some(3.126);
+    preview.dy = Some(-8.495);
+    let proposed = visual::plan_object_edit(preview).unwrap().sources;
+    assert!(!before.contains_key("texloom-objects.sty"));
+    assert_eq!(proposed["texloom-objects.sty"], OBJECT_STYLE);
+    let moved = object(&proposed, "main.tex", "sig").unwrap();
+    let session = Session::new(before, texloom_core::document::Profile {
+        main: "main.tex".into(),
+        engine: "auto".into(),
+    }).unwrap();
+    let (plan, _) = Plan::prepare(
+        baseline, &session, &proposed, serde_json::from_value(request).unwrap(),
+    ).unwrap();
+    assert_eq!(moved.dx, 3.13);
+    assert!(matches!(plan.policy, Policy::Move { dx, dy, .. } if dx == moved.dx && dy == moved.dy));
 }
 
 #[test]
@@ -253,9 +294,260 @@ fn a_private_selection_wrapper_cannot_be_planned_as_a_saved_visual_move() {
     request.dy = Some(0.0);
     let probe = visual::plan_object_edit(request.clone()).unwrap().sources;
     assert!(probe.contains_key("texloom-objects.sty"));
+    let session = Session::new(current.sources, texloom_core::document::Profile {
+        main: "main.tex".into(),
+        engine: "auto".into(),
+    }).unwrap();
     assert!(Plan::prepare(
-        baseline, &current.sources, "main.tex", &probe, VisualOperation::Text { request },
+        baseline, &session, &probe, VisualOperation::Text { request },
     ).is_err());
+}
+
+#[test]
+fn native_append_rederives_the_exact_patch_and_refuses_forged_or_mixed_payloads() {
+    use texloom_core::document::{FileChange, Profile, Replacement, Revision};
+    let source = "\u{feff}\\documentclass{article}\r\n\\begin{document}\r\nExisting paragraph.\r\n\\end{document}\r\n";
+    let f = Fixture::new(source);
+    let current = f.backend.document_snapshot("project").unwrap();
+    let (baseline_id, baseline) = f.build(&current.sources, 0, b"PDF", None);
+    let session = Session::new(current.sources.clone(), Profile {
+        main: "main.tex".into(),
+        engine: "auto".into(),
+    }).unwrap();
+    let wire = json!({
+        "sources": current.sources, "main":"main.tex", "file":"main.tex",
+        "action":"append_paragraph", "id":"direct-append", "content":"New & text.", "plain":true,
+    });
+    let request: ObjectEditRequest = serde_json::from_value(wire.clone()).unwrap();
+    let planned = visual::plan_object_edit(request.clone()).unwrap().sources;
+    let (_, patch) = Plan::prepare(
+        baseline, &session, &planned, VisualOperation::Text { request: request.clone() },
+    ).unwrap();
+    let at = source.find("\\end{document}").unwrap();
+    assert_eq!(patch, Some(Patch {
+        base: Revision(0),
+        files: vec![FileChange::Edit {
+            file: "main.tex".into(),
+            edits: vec![Replacement {
+                range: at..at, expected: String::new(), text: "\r\n\r\nNew \\& text.\r\n\r\n".into(),
+            }],
+        }],
+        profile: None,
+    }));
+    let mut forged = planned.clone();
+    forged.get_mut("main.tex").unwrap().push_str("% collateral edit");
+    assert!(f.backend.document_prepare_visual(
+        "project", 0, forged, &baseline_id, Some(VisualOperation::Text { request }),
+    ).err().unwrap().contains("differs from the native operation plan"));
+    for (field, value) in [
+        ("neighbor", json!([0, 1])),
+        ("before_neighbor", json!(true)),
+        ("inline_origin", json!({"page":1, "x":1, "y":1})),
+        ("content", json!("one\ntwo")),
+    ] {
+        let mut malformed = wire.clone();
+        malformed[field] = value;
+        let request: ObjectEditRequest = serde_json::from_value(malformed).unwrap();
+        assert!(visual::plan_object_edit(request.clone()).is_err(), "{field}");
+        assert!(f.backend.document_prepare_visual(
+            "project", 0, planned.clone(), &baseline_id, Some(VisualOperation::Text { request }),
+        ).is_err(), "{field}");
+    }
+    let snapshot = f.backend.document_snapshot("project").unwrap();
+    assert_eq!(snapshot.sources, sources(source));
+    assert!(!snapshot.can_undo);
+    assert!(f.backend.documents.lock().unwrap()["project"].pending.is_empty());
+}
+
+fn text_or_format_operation(request: ObjectEditRequest) -> VisualOperation {
+    let Some(format) = request.inline_format else {
+        return VisualOperation::Text { request };
+    };
+    let origin = request.inline_origin.unwrap();
+    VisualOperation::FormatInline {
+        file: request.file,
+        selection: request.selection.unwrap(),
+        expected: request.expected.unwrap(),
+        format,
+        page: origin.page,
+        x: origin.x,
+        y: origin.y,
+        literal_punctuation: origin.literal_punctuation == Some(true),
+    }
+}
+
+#[test]
+fn typed_inline_format_binds_canonical_passage_and_rejects_mixed_fields() {
+    let source = "\\documentclass{article}\n\\begin{document}\nA quiet passage.\n\\end{document}\n";
+    let fixture = Fixture::new(source);
+    let (baseline, _) = fixture.build(&sources(source), 0, b"PDF", None);
+    let flow = visual::inline_flows(source).unwrap().remove(0);
+    let request: ObjectEditRequest = serde_json::from_value(json!({
+        "sources":sources(source), "main":"main.tex", "file":"main.tex",
+        "action":"edit_plain_flow", "id":"format", "selection":flow.range,
+        "expected":flow.expected, "plain":true,
+        "inline_origin":{"page":1,"x":10.0,"y":10.0},
+        "inline_format":{"style":"bold","start":2,"end":7},
+    })).unwrap();
+    let proposed = visual::plan_direct_text(&request).unwrap().sources;
+    let wire = serde_json::to_value(text_or_format_operation(request.clone())).unwrap();
+    let decode = |value| serde_json::from_value::<VisualOperation>(value);
+    for (field, value) in [
+        ("content", json!("Replacement")),
+        ("sources", json!({"main.tex":"Wrong source"})),
+        ("delete_end_page", json!(2)),
+        ("selection", json!([1])),
+        ("format", json!({"style":"strike","start":2,"end":7})),
+    ] {
+        let mut invalid = wire.clone();
+        invalid[field] = value;
+        assert!(decode(invalid).is_err(), "{field}");
+    }
+    for (field, value) in [("expected", json!("Different passage.")), ("page", json!(0)), ("selection", json!([0, 1]))] {
+        let mut invalid = wire.clone();
+        invalid[field] = value;
+        assert!(fixture.backend.document_prepare_visual(
+            "project", 0, proposed.clone(), &baseline, Some(decode(invalid).unwrap()),
+        ).is_err(), "{field}");
+    }
+    assert!(fixture.backend.document_prepare_visual(
+        "project", 0, proposed.clone(), &baseline, Some(VisualOperation::Text { request }),
+    ).is_err());
+    assert!(fixture.backend.document_prepare_visual(
+        "project", 0, proposed, &baseline, Some(decode(wire).unwrap()),
+    ).is_ok());
+    assert_eq!(fixture.backend.document_snapshot("project").unwrap().sources, sources(source));
+}
+
+#[test]
+fn typed_plain_range_operations_rederive_source_and_reject_mixed_or_stale_inputs() {
+    let source = "\\documentclass{article}\n\\begin{document}\nFirst target remains.\n\\end{document}\n";
+    let fixture = Fixture::new(source);
+    let (baseline, _) = fixture.build(&sources(source), 0, b"PDF", None);
+    let point = source.find(" target").unwrap();
+    let decode = |value| serde_json::from_value::<VisualOperation>(value);
+    for (action, start, expected, content, after) in [
+        ("replace_plain_range", point + 1, "target", "First marker remains.", "First marker remains."),
+        ("delete_plain_range", point, " target", "First remains.", "First remains."),
+        ("split_plain_paragraph", point, " ", "First\ntarget remains.", "First\n\ntarget remains."),
+    ] {
+        let mut proposed = sources(source);
+        proposed.insert("main.tex".into(), source.replace("First target remains.", after));
+        let wire = json!({
+            "kind":"edit_plain_range", "action":action, "file":"main.tex",
+            "selection":[start,start+expected.len()], "expected":expected, "content":content,
+            "page":1, "x":20.0, "y":40.0, "literal_punctuation":false,
+        });
+        for (field, value) in [
+            ("action", json!("edit")),
+            ("sources", json!(sources(source))),
+            ("inline_format", json!({"style":"bold"})),
+            ("selection", json!([1])),
+        ] {
+            let mut wrong = wire.clone();
+            wrong[field] = value;
+            assert!(decode(wrong).is_err(), "{action} {field}");
+        }
+        for (field, value) in [
+            ("page", json!(0)),
+            ("expected", json!("stale")),
+            ("content", json!("unproved markup")),
+            ("selection", json!([start + 1, start])),
+            ("delete_end_page", json!(if action == "delete_plain_range" { 3 } else { 2 })),
+        ] {
+            let mut wrong = wire.clone();
+            wrong[field] = value;
+            assert!(fixture.backend.document_prepare_visual(
+                "project", 0, proposed.clone(), &baseline, Some(decode(wrong).unwrap()),
+            ).is_err(), "{action} {field}");
+        }
+        assert!(fixture.backend.document_prepare_visual(
+            "project", 1, proposed.clone(), &baseline, Some(decode(wire.clone()).unwrap()),
+        ).is_err(), "{action} stale revision");
+        assert!(fixture.backend.document_prepare_visual(
+            "project", 0, proposed, &baseline, Some(decode(wire).unwrap()),
+        ).is_ok(), "{action}");
+    }
+    let snapshot = fixture.backend.document_snapshot("project").unwrap();
+    assert_eq!(snapshot.sources, sources(source));
+    assert_eq!(snapshot.revision, 0);
+    assert!(!snapshot.can_undo);
+}
+
+#[test]
+fn typed_inline_flow_rederives_current_source_and_rejects_mixed_or_stale_inputs() {
+    let passage = "First target remains.";
+    let source = format!("\\documentclass{{article}}\n\\begin{{document}}\n{passage}\n\\end{{document}}\n");
+    let fixture = Fixture::new(&source);
+    let (baseline, _) = fixture.build(&sources(&source), 0, b"PDF", None);
+    let start = source.find(passage).unwrap();
+    let content = "ZFirst target remains.";
+    let proposed = sources(&source.replace(passage, content));
+    let decode = serde_json::from_value::<VisualOperation>;
+    let wire = json!({
+        "kind":"edit_inline_flow", "file":"main.tex", "selection":[start,start+passage.len()],
+        "expected":passage, "content":content, "page":1, "x":20.0, "y":40.0,
+        "literal_punctuation":false,
+    });
+    for (field, value) in [
+        ("action", json!("move")), ("sources", json!(sources(&source))), ("dx", json!(5)),
+        ("inline_format", json!({"start":0,"end":3,"style":"bold"})), ("delete_end_page", json!(2)),
+    ] {
+        let mut invalid = wire.clone();
+        invalid[field] = value;
+        assert!(decode(invalid).is_err(), "{field}");
+    }
+    for (field, value) in [
+        ("page", json!(0)), ("selection", json!([start,start])),
+        ("selection", json!([start+1,start])), ("expected", json!("Different target remains.")),
+        ("content", json!("Another edit.")), ("file", json!("missing.tex")),
+    ] {
+        let mut invalid = wire.clone();
+        invalid[field] = value;
+        assert!(fixture.backend.document_prepare_visual(
+            "project", 0, proposed.clone(), &baseline, Some(decode(invalid).unwrap()),
+        ).is_err(), "{field}");
+    }
+    assert!(fixture.backend.document_prepare_visual(
+        "project", 1, proposed.clone(), &baseline, Some(decode(wire.clone()).unwrap()),
+    ).is_err());
+    fixture.backend.document_prepare_visual(
+        "project", 0, proposed, &baseline, Some(decode(wire).unwrap()),
+    ).unwrap();
+    let snapshot = fixture.backend.document_snapshot("project").unwrap();
+    assert_eq!(snapshot.sources, sources(&source));
+    assert_eq!(snapshot.revision, 0);
+    assert!(!snapshot.can_undo);
+}
+
+fn typed_inline_flow(request: ObjectEditRequest) -> VisualOperation {
+    let origin = request.inline_origin.unwrap();
+    VisualOperation::EditInlineFlow {
+        file: request.file,
+        selection: request.selection.unwrap(),
+        expected: request.expected.unwrap(),
+        content: request.content.unwrap(),
+        page: origin.page,
+        x: origin.x,
+        y: origin.y,
+        literal_punctuation: origin.literal_punctuation == Some(true),
+    }
+}
+
+fn typed_plain_range(request: ObjectEditRequest, action: PlainRangeAction) -> VisualOperation {
+    let origin = request.inline_origin.unwrap();
+    VisualOperation::EditPlainRange {
+        action,
+        file: request.file,
+        selection: request.selection.unwrap(),
+        expected: request.expected.unwrap(),
+        content: request.content.unwrap(),
+        page: origin.page,
+        x: origin.x,
+        y: origin.y,
+        literal_punctuation: origin.literal_punctuation == Some(true),
+        delete_end_page: origin.delete_end_page,
+    }
 }
 
 fn prepare_test_verifier(f: &mut Fixture) {
@@ -292,7 +584,7 @@ fn native_approvals_are_one_shot_cancelled_and_rechecked_before_history() {
             0,
             proposed.clone(),
             &baseline,
-            Some(VisualOperation::Text { request }),
+            Some(positioned_move(&request)),
         )
         .unwrap();
     let lease = f
@@ -433,7 +725,7 @@ fn independent_native_movement_approval_refuses_neighbor_drift_and_preserves_his
             0,
             proposed.clone(),
             &baseline,
-            Some(VisualOperation::Text { request }),
+            Some(positioned_move(&request)),
         )
         .unwrap();
     let lease = f
@@ -679,7 +971,7 @@ fn inline_caret_real_engine_workflow() {
             mismatched.inline_origin = Some(wrong_row);
             let rejected = f.backend.document_prepare_visual(
                 id, 0, planned.sources.clone(), &baseline.build_id,
-                Some(VisualOperation::Text { request: mismatched }),
+                Some(typed_inline_flow(mismatched)),
             ).unwrap();
             let error = f.backend.compile_document(id, 0, Some(&rejected.token), None, 3)
                 .err().expect("A build of the after probe cannot approve the wrong clicked row");
@@ -694,7 +986,7 @@ fn inline_caret_real_engine_workflow() {
             3
         };
         let prepared = f.backend.document_prepare_visual(
-            id, 0, planned.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
+            id, 0, planned.sources, &baseline.build_id, Some(typed_inline_flow(request)),
         ).unwrap();
         let result = f.backend.compile_document(id, 0, Some(&prepared.token), None, sequence).unwrap();
         let committed = f.backend.document_commit(id, &prepared.token, &result.build_id).unwrap();
@@ -925,6 +1217,54 @@ fn reorder_rotates_a_plain_run_and_rejects_structural_and_noop_destinations() {
     later.neighbor = Some([last, last + "Two.".len()]);
     let plan = visual::plan_paragraph_reorder(&later).unwrap();
     assert_eq!(plan.new_order, vec![1, 2, 0]);
+}
+
+#[test]
+fn native_reorder_keeps_a_source_caret_in_an_unchanged_paragraph_separator() {
+    use texloom_core::document::{FileChange, Origin, Profile, Selection};
+    let source = "\\documentclass{article}\n\\begin{document}\nFirst paragraph is long.\n\nSecond.\n\\par\nThird paragraph.\n\\end{document}\n";
+    let f = Fixture::new(source);
+    let (_, baseline) = f.build(&sources(source), 0, b"PDF", None);
+    let mut session = Session::new(sources(source), Profile {
+        main: "main.tex".into(),
+        engine: "auto".into(),
+    }).unwrap();
+    let caret = source.find("\\par").unwrap() + 2;
+    session.set_selection(Selection {
+        file: "main.tex".into(),
+        anchor: caret,
+        head: caret,
+        secondary: vec![],
+    }).unwrap();
+    let request = reorder_request(source, "First paragraph is long.", "Third paragraph.", false);
+    let planned = visual::plan_object_edit(request.clone()).unwrap().sources;
+    let mut mixed = request.clone();
+    mixed.content = Some("Unrelated replacement.".into());
+    assert!(visual::plan_object_edit(mixed.clone()).is_err());
+    assert!(Plan::prepare(
+        baseline.clone(), &session, &planned, VisualOperation::Text { request: mixed },
+    ).is_err());
+    let (_, patch) = Plan::prepare(
+        baseline, &session, &planned, VisualOperation::Text { request },
+    ).unwrap();
+    let patch = patch.unwrap();
+    let [FileChange::Edit { edits, .. }] = patch.files.as_slice() else {
+        panic!("reorder should edit one source file");
+    };
+    assert_eq!(
+        edits.iter().map(|edit| edit.expected.as_str()).collect::<Vec<_>>(),
+        ["First paragraph is long.", "Second.", "Third paragraph."]
+    );
+    let prepared = session.prepare(patch).unwrap();
+    session.commit(prepared, Origin::Canvas, None).unwrap();
+    let expected = planned["main.tex"].find("\\par").unwrap() + 2;
+    assert_ne!(expected, caret);
+    assert_eq!(session.selection().unwrap().anchor, expected);
+    assert_eq!(session.selection().unwrap().head, expected);
+    assert!(session.undo().unwrap());
+    assert_eq!(session.selection().unwrap().anchor, caret);
+    assert!(session.redo().unwrap());
+    assert_eq!(session.selection().unwrap().anchor, expected);
 }
 
 #[test]
@@ -1340,7 +1680,7 @@ fn inline_format_real_engine_workflow() {
         let plan = visual::plan_object_edit(request.clone()).unwrap();
         assert_eq!(plan.sources, sources(&expected));
         let prepared = backend.document_prepare_visual(
-            id, 0, plan.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
+            id, 0, plan.sources, &baseline.build_id, Some(text_or_format_operation(request)),
         ).unwrap();
         let compiled = backend.compile_document(id, 0, Some(&prepared.token), None, 2);
         if !preamble.is_empty() {
@@ -1464,7 +1804,7 @@ fn inline_underline_real_engine_workflow() {
                 stale.expected = Some("Stale source.".into());
                 assert!(backend.document_prepare_visual(
                     id, base, planned.sources.clone(), &baseline.build_id,
-                    Some(VisualOperation::Text { request: stale }),
+                    Some(text_or_format_operation(stale)),
                 ).is_err());
                 let mut wrong = request.clone();
                 let wrong_bounds = glyph("N").bounds;
@@ -1473,7 +1813,7 @@ fn inline_underline_real_engine_workflow() {
                 origin.y = wrong_bounds.y + wrong_bounds.height / 2.0;
                 let rejected = backend.document_prepare_visual(
                     id, base, planned.sources.clone(), &baseline.build_id,
-                    Some(VisualOperation::Text { request: wrong }),
+                    Some(text_or_format_operation(wrong)),
                 ).unwrap();
                 let error = backend.compile_document(id, base, Some(&rejected.token), None, 2)
                     .err().expect("A click on the neighboring paragraph cannot underline this one");
@@ -1505,7 +1845,7 @@ fn inline_underline_real_engine_workflow() {
             }
             let approved = backend.document_prepare_visual(
                 id, base, planned.sources, &baseline.build_id,
-                Some(VisualOperation::Text { request }),
+                Some(text_or_format_operation(request)),
             ).unwrap();
             let result = backend.compile_document(id, base, Some(&approved.token), None, base + 3)
                 .unwrap_or_else(|error| panic!("{engine}: underline at revision {base}: {error}"));
@@ -1579,7 +1919,7 @@ fn inline_underline_no_op_override_real_engine_workflow() {
     let planned = visual::plan_direct_text(&request).unwrap();
     assert_eq!(planned.sources["main.tex"], source.replace("this word", r"this \underline{word}"));
     let prepared = backend.document_prepare_visual(
-        id, 0, planned.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
+        id, 0, planned.sources, &baseline.build_id, Some(text_or_format_operation(request)),
     ).unwrap();
     let error = backend.compile_document(id, 0, Some(&prepared.token), None, 2)
         .err().expect("An unrelated rule cannot stand in for an invisible underline");
@@ -1644,7 +1984,7 @@ fn inline_underline_retained_strokes_real_engine_workflow() {
         assert_eq!(plan.sources, sources(&expected));
         let prepared = backend.document_prepare_visual(
             id, base, plan.sources, &previous.build_id,
-            Some(VisualOperation::Text { request }),
+            Some(text_or_format_operation(request)),
         ).unwrap();
         let result = backend.compile_document(id, base, Some(&prepared.token), None, base + 2)
             .unwrap_or_else(|error| panic!("inline underline continuation at revision {base}: {error}"));
@@ -1718,7 +2058,7 @@ fn inline_list_underline_real_engine_workflow() {
             let plan = visual::plan_object_edit(request.clone()).unwrap();
             assert_eq!(plan.sources, sources(expected), "{engine}: unexpected source at {base}");
             let prepared = backend.document_prepare_visual(
-                id, base, plan.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
+                id, base, plan.sources, &baseline.build_id, Some(text_or_format_operation(request)),
             ).unwrap();
             baseline = backend.compile_document(id, base, Some(&prepared.token), None, base+2)
                 .unwrap_or_else(|error| panic!("{engine} {list} at {base}: {error}"));
@@ -1787,7 +2127,7 @@ fn inline_heading_format_real_engine_workflow() {
             let plan = visual::plan_object_edit(request.clone()).unwrap();
             assert_eq!(plan.sources, sources(expected));
             let prepared = backend.document_prepare_visual(
-                id, base, plan.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
+                id, base, plan.sources, &baseline.build_id, Some(text_or_format_operation(request)),
             ).unwrap();
             let result = backend.compile_document(id, base, Some(&prepared.token), None, base+2);
             if altered_bookmark {
@@ -2262,8 +2602,9 @@ fn verified_paragraph_delete_real_engine_workflow_across_two_physical_pages() {
     let mut wrong = request.clone();
     wrong.inline_origin.as_mut().unwrap().delete_end_page=Some(3);
     assert!(visual::plan_object_edit(wrong).is_err());
+    let operation = typed_plain_range(request, PlainRangeAction::Delete);
     let prepared = backend.document_prepare_visual(
-        id, 0, plan.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
+        id, 0, plan.sources, &baseline.build_id, Some(operation),
     ).unwrap();
     let result = backend.compile_document(id, 0, Some(&prepared.token), None, 2).unwrap();
     assert!(result.verification_eligible);
@@ -2374,8 +2715,9 @@ fn inline_paragraph_enter_real_engine_workflow() {
         })).unwrap();
         let plan = visual::plan_object_edit(request.clone()).unwrap();
         assert_eq!(plan.sources, sources(&changed));
+        let operation = typed_plain_range(request, PlainRangeAction::Split);
         let prepared = backend.document_prepare_visual(
-            id, 0, plan.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
+            id, 0, plan.sources, &baseline.build_id, Some(operation),
         ).unwrap();
         let result = backend.compile_document(id, 0, Some(&prepared.token), None, 2)
             .unwrap_or_else(|error| panic!("ordinary prose split (reflow {reflow}): {error}"));
@@ -2529,8 +2871,9 @@ fn inline_paragraph_paste_real_engine_workflow() {
         })).unwrap();
         let plan = visual::plan_object_edit(request.clone()).unwrap();
         assert_eq!(plan.sources, sources(&changed));
+        let operation = typed_plain_range(request, PlainRangeAction::Replace);
         let prepared = backend.document_prepare_visual(
-            id, 0, plan.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
+            id, 0, plan.sources, &baseline.build_id, Some(operation),
         ).unwrap();
         let result = backend.compile_document(id, 0, Some(&prepared.token), None, 2)
             .unwrap_or_else(|error| panic!("{engine}, {rendered:?}: {error}"));

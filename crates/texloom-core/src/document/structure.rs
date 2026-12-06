@@ -457,9 +457,27 @@ fn standalone_boundary(
     Some(line_start..boundary_end)
 }
 
-/// A standalone literal input is a boundary in the parent. Its fragment must
-/// also be ordinary text or explicit paragraph separators before it can
-/// contribute source regions in its own file.
+fn leading_comment_prefix(source: &str) -> usize {
+    let mut end = 0;
+    let mut offset = 0;
+    for line in source.split_inclusive('\n') {
+        let content = line.strip_suffix("\r\n").or_else(|| line.strip_suffix('\n')).unwrap_or(line);
+        if content.bytes().any(|byte| byte.is_ascii_control() && byte != b'\t') {
+            break;
+        }
+        offset += line.len();
+        let content = content.trim_start_matches(ascii_space);
+        if content.starts_with('%') {
+            end = offset;
+        } else if !content.is_empty() {
+            break;
+        }
+    }
+    end
+}
+
+/// A standalone literal input is a boundary in the parent. Its fragment can
+/// have a leading comment header followed by ordinary text and paragraph breaks.
 fn static_input(source: &str, command_start: usize, sources: &Sources) -> Option<(Range<usize>, StaticInput)> {
     let line_start = source[..command_start].rfind('\n')? + 1;
     let line_end = command_start + source[command_start..].find('\n')? + 1;
@@ -483,13 +501,25 @@ fn static_input(source: &str, command_start: usize, sources: &Sources) -> Option
     // Parse the fragment in a private lexical envelope. Return only regions
     // within its original bytes, using offsets relative to the included file.
     let prefix = "\\begin{document}\n";
-    let body = fragment.strip_prefix('\u{feff}').unwrap_or(fragment);
-    let bom = fragment.len() - body.len();
+    let after_bom = fragment.strip_prefix('\u{feff}').unwrap_or(fragment);
+    let bom = fragment.len() - after_bom.len();
+    let header_end = bom + leading_comment_prefix(after_bom);
+    let body = &fragment[header_end..];
+    if header_end > bom && body.trim_matches(ascii_space).is_empty() {
+        return None;
+    }
     let wrapped = format!("{prefix}{body}\n\\end{{document}}\n");
     let parsed = project_envelope(&wrapped, envelope(&wrapped, None).ok()?);
     let mut regions = Vec::new();
     if bom > 0 {
         regions.push(SourceRegion { range: 0..bom, kind: RegionKind::Trivia, included: true });
+    }
+    if header_end > bom {
+        regions.push(SourceRegion {
+            range: bom..header_end,
+            kind: RegionKind::Opaque(OpaqueReason::UnsupportedSyntax),
+            included: true,
+        });
     }
     let limit = prefix.len() + body.len();
     for region in parsed {
@@ -503,7 +533,7 @@ fn static_input(source: &str, command_start: usize, sources: &Sources) -> Option
             return None;
         }
         regions.push(SourceRegion {
-            range: bom + start - prefix.len()..bom + end - prefix.len(),
+            range: header_end + start - prefix.len()..header_end + end - prefix.len(),
             kind: region.kind,
             included: true,
         });

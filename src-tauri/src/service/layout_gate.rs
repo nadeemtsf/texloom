@@ -4,6 +4,7 @@
 use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+use texloom_core::document::{Patch, Session};
 use texloom_build::{
     inspection_worker::{CheckedInspection, Worker},
     scheduler::{Cancellation, Lease},
@@ -48,7 +49,67 @@ pub enum VisualOperation {
     Text {
         request: ObjectEditRequest,
     },
+    MovePositionedObject {
+        file: String,
+        id: String,
+        dx: f64,
+        dy: f64,
+    },
+    FormatInline {
+        file: String,
+        selection: [usize; 2],
+        expected: String,
+        format: visual::InlineFormat,
+        page: usize,
+        x: f64,
+        y: f64,
+        literal_punctuation: bool,
+    },
+    EditInlineFlow {
+        file: String,
+        selection: [usize; 2],
+        expected: String,
+        content: String,
+        page: usize,
+        x: f64,
+        y: f64,
+        literal_punctuation: bool,
+    },
+    EditPlainRange {
+        #[cfg_attr(feature = "typegen", ts(type = "'delete_plain_range' | 'replace_plain_range' | 'split_plain_paragraph'"))]
+        action: PlainRangeAction,
+        file: String,
+        selection: [usize; 2],
+        expected: String,
+        content: String,
+        page: usize,
+        x: f64,
+        y: f64,
+        literal_punctuation: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "typegen", ts(optional))]
+        delete_end_page: Option<usize>,
+    },
+}
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub enum PlainRangeAction {
+    #[serde(rename = "delete_plain_range")]
+    Delete,
+    #[serde(rename = "replace_plain_range")]
+    Replace,
+    #[serde(rename = "split_plain_paragraph")]
+    Split,
+}
+
+impl PlainRangeAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Delete => "delete_plain_range",
+            Self::Replace => "replace_plain_range",
+            Self::Split => "split_plain_paragraph",
+        }
+    }
 }
 
 pub(super) struct Plan {
@@ -194,13 +255,33 @@ fn matching_probe_artifact(baseline: &Build, probe: &Build, sources: &Sources, m
 impl Plan {
     pub(super) fn prepare(
         baseline: Arc<Build>,
-        before: &Sources,
-        main: &str,
+        session: &Session,
         proposed: &Sources,
         operation: VisualOperation,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Option<Patch>)> {
+        let before = session.sources();
+        let main = session.profile().main.as_str();
         source_receipt(&baseline, before, main)?;
+        let mut source_patch = None;
         let (expected, policy) = match operation {
+            VisualOperation::MovePositionedObject { file, id, dx, dy } => {
+                relative(&file)?;
+                let old = object(before, &file, &id)?;
+                let sources = visual::plan_object_edit(ObjectEditRequest {
+                    sources: before.clone(), main: main.into(), file: file.clone(),
+                    action: "move".into(), id: id.clone(), selection: None, expected: None,
+                    dx: Some(dx), dy: Some(dy), content: None, plain: false,
+                    literal_edits: None, spacing_edits: None, neighbor: None, before_neighbor: false,
+                    inline_origin: None, inline_format: None,
+                })?.sources;
+                let next = object(&sources, &file, &id)?;
+                let policy = Policy::Move {
+                    marker: format!("Texloom_{id}"),
+                    dx: next.dx - old.dx,
+                    dy: next.dy - old.dy,
+                };
+                (sources, policy)
+            }
             VisualOperation::Adapter { request } => {
                 if request.sources != *before || request.main != main { return Err("The adapter request does not match the current document".into()); }
                 let removes_image = request.key == "remove_image_reference";
@@ -214,10 +295,76 @@ impl Plan {
                 };
                 (plan.sources, policy)
             }
-            VisualOperation::Text { mut request } => {
-                if request.sources != *before || request.main != main {
-                    return Err("The visual request does not match the current document".into());
-                }
+            operation => {
+                let mut request = match operation {
+                    VisualOperation::Text { request } => {
+                        if request.sources != *before || request.main != main {
+                            return Err("The visual request does not match the current document".into());
+                        }
+                        if request.action == "move" {
+                            return Err("Use the positioned object movement operation".into());
+                        }
+                        if request.inline_format.is_some() {
+                            return Err("Use the dedicated inline format operation".into());
+                        }
+                        request
+                    }
+                    VisualOperation::FormatInline { file, selection, expected, format, page, x, y, literal_punctuation } => {
+                        if page == 0 || !x.is_finite() || !y.is_finite() || selection[0] >= selection[1] {
+                            return Err("Select a current passage in the displayed PDF before formatting.".into());
+                        }
+                        ObjectEditRequest {
+                            sources: before.clone(), main: main.into(), file, action: "edit_plain_flow".into(),
+                            id: String::new(), selection: Some(selection), expected: Some(expected),
+                            dx: None, dy: None, content: None, plain: true, literal_edits: None,
+                            spacing_edits: None, neighbor: None, before_neighbor: false,
+                            inline_origin: Some(visual::InlineOrigin {
+                                page, x, y, literal_punctuation: literal_punctuation.then_some(true), delete_end_page: None,
+                            }),
+                            inline_format: Some(format),
+                        }
+                    }
+                    VisualOperation::EditInlineFlow { file, selection, expected, content, page, x, y, literal_punctuation } => {
+                        if page == 0 || !x.is_finite() || !y.is_finite() || selection[0] >= selection[1] {
+                            return Err("Select a current passage in the displayed PDF before typing.".into());
+                        }
+                        ObjectEditRequest {
+                            sources: before.clone(), main: main.into(), file, action: "edit_plain_flow".into(),
+                            id: String::new(), selection: Some(selection), expected: Some(expected),
+                            dx: None, dy: None, content: Some(content), plain: true, literal_edits: None,
+                            spacing_edits: None, neighbor: None, before_neighbor: false,
+                            inline_origin: Some(visual::InlineOrigin {
+                                page, x, y, literal_punctuation: literal_punctuation.then_some(true), delete_end_page: None,
+                            }),
+                            inline_format: None,
+                        }
+                    }
+                    VisualOperation::EditPlainRange {
+                        action, file, selection, expected, content, page, x, y,
+                        literal_punctuation, delete_end_page,
+                    } => {
+                        let deletion = matches!(action, PlainRangeAction::Delete);
+                        if page == 0 || !x.is_finite() || !y.is_finite() || selection[0] > selection[1]
+                            || deletion && selection[0] == selection[1]
+                        {
+                            return Err("Select a current range in the displayed PDF.".into());
+                        }
+                        if delete_end_page.is_some_and(|end| !deletion || page.checked_add(1) != Some(end)) {
+                            return Err("A page-boundary deletion needs consecutive PDF pages.".into());
+                        }
+                        ObjectEditRequest {
+                            sources: before.clone(), main: main.into(), file, action: action.as_str().into(),
+                            id: String::new(), selection: Some(selection), expected: Some(expected),
+                            dx: None, dy: None, content: Some(content), plain: true, literal_edits: None,
+                            spacing_edits: None, neighbor: None, before_neighbor: false,
+                            inline_origin: Some(visual::InlineOrigin {
+                                page, x, y, literal_punctuation: literal_punctuation.then_some(true), delete_end_page,
+                            }),
+                            inline_format: None,
+                        }
+                    }
+                    _ => return Err("Unsupported text operation".into()),
+                };
                 if matches!(request.action.as_str(), "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break" | "delete_plain_range" | "replace_plain_range" | "split_plain_paragraph" | "insert_inline_continuation") {
                     // The marker is private to this project session. Reusing its
                     // spelling lets the next edit request the exact same bytes.
@@ -225,7 +372,8 @@ impl Plan {
                 }
                 let marker = format!("Texloom_{}", request.id);
                 if request.action == "reorder_paragraph" {
-                    let plan = visual::plan_paragraph_reorder(&request)?;
+                    let plan = visual::plan_paragraph_reorder_with_session(&request, session)?;
+                    source_patch = Some(plan.source_patch);
                     (plan.sources, Policy::Reorder {
                         original_order: plan.original_order, new_order: plan.new_order,
                         before_probe: plan.before_probe, after_probe: plan.after_probe,
@@ -234,7 +382,8 @@ impl Plan {
                     let origin = (matches!(request.action.as_str(), "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break" | "delete_plain_range" | "replace_plain_range" | "split_plain_paragraph" | "insert_inline_continuation")).then(|| {
                         request.inline_origin.clone().ok_or("The edit needs a location in the displayed PDF")
                     }).transpose()?;
-                    let plan = visual::plan_direct_text(&request)?;
+                    let plan = visual::plan_direct_text_with_session(&request, Some(session))?;
+                    source_patch = plan.source_patch;
                     let retained_markers = (0..plan.retained_rules)
                         .map(|index| format!("TexloomUnderline_{}-existing-{index}", request.id))
                         .collect();
@@ -271,15 +420,6 @@ impl Plan {
                 } else {
                     let planned = visual::plan_object_edit(request.clone())?;
                     let policy = match request.action.as_str() {
-                        "move" => {
-                            let old = object(before, &request.file, &request.id)?;
-                            let next = object(&planned.sources, &request.file, &request.id)?;
-                            Policy::Move {
-                                marker,
-                                dx: next.dx - old.dx,
-                                dy: next.dy - old.dy,
-                            }
-                        }
                         "edit" => Policy::Reflow { marker },
                         "detach" => {
                             let old = object(before, &request.file, &request.id)?;
@@ -307,7 +447,7 @@ impl Plan {
         if expected == *before {
             return Err("This visual operation does not change the source".into());
         }
-        Ok(Self { baseline, policy })
+        Ok((Self { baseline, policy }, source_patch))
     }
 }
 
@@ -826,17 +966,16 @@ impl Backend {
         project: &str,
         revision: u64,
         baseline: &str,
-        before: &Sources,
-        main: &str,
+        session: &Session,
         proposed: &Sources,
         operation: VisualOperation,
-    ) -> Result<Plan> {
+    ) -> Result<(Plan, Option<Patch>)> {
         let build = self.layout_build(baseline)?;
         if build.project_id != project || build.revision != revision || !build.eligible {
             return Err("Compile the current document before visual editing".into());
         }
         build.receipt.verify()?;
-        Plan::prepare(build, before, main, proposed, operation)
+        Plan::prepare(build, session, proposed, operation)
     }
     fn layout_content_evidence(&self, build: &Build, cancel: &Cancellation) -> Result<LayoutContentEvidence> {
         use sha2::{Digest, Sha256};
