@@ -137,7 +137,7 @@ impl From<PlanError> for SourceDraftRefusalReason {
             PlanError::LiteralTooLarge => Self::LiteralTooLarge,
             PlanError::ExpectedAdjacentParagraphs | PlanError::ExpectedContinuousParagraphs => Self::ParagraphsNotAdjacent,
             PlanError::Source(core::EditError::StaleRevision | core::EditError::ForeignSession) => Self::TargetUnavailable,
-            PlanError::Source(_) => Self::SourceGuardRejected,
+            PlanError::Source(_) | PlanError::MissingDocumentEnvironment => Self::SourceGuardRejected,
         }
     }
 }

@@ -688,6 +688,75 @@ fn an_included_file_roundtrips_bom_crlf_and_stays_opaque_when_the_input_is_repea
 }
 
 #[test]
+fn a_comment_header_keeps_exact_included_offsets_and_main_reorder_authority() {
+    use intent::{ParagraphPosition, SourceIntent};
+
+    let directive = "\\input{sections/part.tex}";
+    let main = document(&format!("Before.\r\n\r\n{directive}\r\n\r\n\\clearpage\r\nAlpha.\r\n\r\nBravo."));
+    let header = "\u{feff} \t% Preserve α.\r\n\r\n% Preserve the second line.\r\n";
+    let paragraph = "A unique café.";
+    let fragment = format!("{header}  {paragraph}\r\n\r\nSibling.\r\n");
+    let s = Session::new(
+        BTreeMap::from([("main.tex".into(), main.clone()), ("sections/part.tex".into(), fragment.clone())]),
+        Profile { main: "main.tex".into(), engine: "auto".into() },
+    ).unwrap();
+    let included = s.source_projection("sections/part.tex").unwrap();
+    exact_partition(&included, &fragment);
+    assert!(matches!(included.scope(), SourceScope::Included { .. }));
+    assert_eq!(included.regions()[0].range(), 0.."\u{feff}".len());
+    assert_eq!(included.regions()[1].range(), "\u{feff}".len()..header.len());
+    assert_eq!(included.regions()[1].kind(), RegionKind::Opaque(OpaqueReason::UnsupportedSyntax));
+    assert!(included.entity_reference(1).is_none());
+    let target = included.entity_reference(candidates(&included)[0]).unwrap();
+    let resolved = s.resolve_entity_reference(&target).unwrap();
+    let start = header.len() + 2;
+    assert_eq!(resolved.range(), start..start+paragraph.len());
+    assert_eq!(resolved.text(), paragraph);
+    let replacement = s.plan_source_intent(SourceIntent::ReplaceLiteralParagraph {
+        target, text: "Replacement & café.".into(),
+    }).unwrap().candidate_sources(&s).unwrap();
+    assert_eq!(replacement["main.tex"], main);
+    assert_eq!(replacement["sections/part.tex"], fragment.replace(paragraph, "Replacement \\& café."));
+
+    let projection = s.source_projection("main.tex").unwrap();
+    exact_partition(&projection, &main);
+    let targets = candidates(&projection);
+    assert_eq!(targets.iter().filter_map(|&index| projection.text(index)).collect::<Vec<_>>(),
+        ["Before.", "Alpha.", "Bravo."]);
+    let reorder = s.plan_visual_paragraph_order(
+        &projection.entity_reference(targets[1]).unwrap(),
+        &projection.entity_reference(targets[2]).unwrap(),
+        ParagraphPosition::After,
+    ).unwrap().intent.candidate_sources(&s).unwrap();
+    assert_eq!(reorder["main.tex"], main.replace("Alpha.\r\n\r\nBravo.", "Bravo.\r\n\r\nAlpha."));
+    assert_eq!(reorder["sections/part.tex"], fragment);
+}
+
+#[test]
+fn an_include_header_does_not_admit_comment_ambiguity_or_repeated_occurrences() {
+    let directive = "\\input{sections/part.tex}";
+    let once = document(&format!("Before.\n\n{directive}\n\nAfter."));
+    let twice = document(&format!("Before.\n\n{directive}\n\n{directive}\n\nAfter."));
+    for (root, fragment) in [
+        (&once, "% Header\n"),
+        (&once, "% Header\rNext.\n"),
+        (&once, "% Header\nText. % inline comment\n"),
+        (&once, "% Header\nOne.\n\n% Interior comment\nTwo.\n"),
+        (&once, "% Header\n\\input{nested.tex}\n"),
+        (&twice, "% Header\nA unique paragraph.\n"),
+    ] {
+        let s = Session::new(
+            BTreeMap::from([("main.tex".into(), root.clone()), ("sections/part.tex".into(), fragment.into())]),
+            Profile { main: "main.tex".into(), engine: "auto".into() },
+        ).unwrap();
+        let projection = s.source_projection("sections/part.tex").unwrap();
+        exact_partition(&projection, fragment);
+        assert_eq!(projection.scope(), &SourceScope::Unresolved, "{fragment:?}");
+        assert!(candidates(&projection).is_empty(), "{fragment:?}");
+    }
+}
+
+#[test]
 fn file_generation_cannot_grant_included_source_authority() {
     let part = "Authored part.\r\n\r\nStill authored.";
     let input = "\\input{sections/part.tex}";

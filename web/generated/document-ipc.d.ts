@@ -154,9 +154,9 @@ export type SpacingView = { id: number, value: number | null, unit: string, sour
 
 export type TextEditModel = { runs: Array<LiteralRunView>, protected: Array<string>, spacing: Array<SpacingView>, };
 
-export type VisualOperation = { "kind": "adapter", request: AdapterRequest, } | { "kind": "text", request: ObjectEditRequest, };
+export type VisualOperation = { "kind": "adapter", request: AdapterRequest, } | { "kind": "text", request: ObjectEditRequest, } | { "kind": "move_positioned_object", file: string, id: string, dx: number, dy: number, } | { "kind": "format_inline", file: string, selection: [number, number], expected: string, format: InlineFormat, page: number, x: number, y: number, literal_punctuation: boolean, } | { "kind": "edit_inline_flow", file: string, selection: [number, number], expected: string, content: string, page: number, x: number, y: number, literal_punctuation: boolean, } | { "kind": "edit_plain_range", action: 'delete_plain_range' | 'replace_plain_range' | 'split_plain_paragraph', file: string, selection: [number, number], expected: string, content: string, page: number, x: number, y: number, literal_punctuation: boolean, delete_end_page?: number, };
 
-export type InlineFormat = { start: number, end: number, style: string, };
+export type InlineFormat = { start: number, end: number, style: 'bold' | 'italic' | 'underline', };
 
 export type InlineOrigin = { page: number, x: number, y: number, literal_punctuation?: boolean, delete_end_page?: number, };
 

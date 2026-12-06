@@ -31,6 +31,77 @@ fn target(s: &Session, occurrence: usize) -> EntityReference {
 }
 
 #[test]
+fn append_intent_preserves_exact_main_boundary_and_uses_shared_history() {
+    let mut s = state("Existing paragraph.\r\n% keep this comment");
+    let original = s.sources().clone();
+    let source = &original["main.tex"];
+    let end = source.find("\\end{document}").unwrap();
+    let text = "שלום \\input{other} & 50%";
+    let escaped = "שלום \\textbackslash{}input\\{other\\} \\& 50\\%";
+    let inserted = format!("\r\n\r\n{escaped}\r\n\r\n");
+    let intent = || SourceIntent::AppendLiteralParagraph { text: format!("  {text}  ") };
+    let plan = s.plan_source_intent(intent()).unwrap();
+    let stale = s.plan_source_intent(intent()).unwrap();
+    assert_eq!(plan.kind(), OperationKind::InsertText);
+    assert_eq!(
+        plan.source_patch(),
+        Patch {
+            base: Revision(0),
+            files: vec![FileChange::Edit {
+                file: "main.tex".into(),
+                edits: vec![Replacement {
+                    range: end..end,
+                    expected: String::new(),
+                    text: inserted.clone(),
+                }],
+            }],
+            profile: None,
+        }
+    );
+    let candidate = plan.candidate_sources(&s).unwrap();
+    assert_eq!(candidate["main.tex"], format!("{}{inserted}{}", &source[..end], &source[end..]));
+    assert_eq!(candidate["keep.sty"], original["keep.sty"]);
+    assert_eq!(
+        plan.required_proof(),
+        &RequiredProof::LiteralParagraphInsertion { range: end + 4..end + 4 + escaped.len() }
+    );
+    assert_eq!(plan.candidate_source(&state("Different.")), Err(EditError::ForeignSession));
+    let receipt = s.apply_source_intent_draft(plan).unwrap();
+    assert_eq!(receipt.revision(), Revision(1));
+    assert_eq!(s.sources(), &candidate);
+    assert!(s.undo().unwrap());
+    assert_eq!(s.sources(), &original);
+    assert_eq!(stale.candidate_source(&s), Err(EditError::StaleRevision));
+    assert!(s.redo().unwrap());
+    assert_eq!(s.sources(), &candidate);
+}
+
+#[test]
+fn append_intent_refuses_invalid_payloads_and_incomplete_main_document() {
+    let s = state("Existing paragraph.");
+    for (text, error) in [
+        (" \t ".into(), PlanError::EmptyLiteral),
+        ("one\ntwo".into(), PlanError::ParagraphBreakRequiresStructuralIntent),
+        ("one\u{2028}two".into(), PlanError::ParagraphBreakRequiresStructuralIntent),
+        ("one\ttwo".into(), PlanError::ControlCharacter),
+        ("é".repeat(128_001), PlanError::LiteralTooLarge),
+    ] {
+        assert_eq!(s.plan_source_intent(SourceIntent::AppendLiteralParagraph { text }).err(), Some(error));
+    }
+    let incomplete = Session::new(
+        Sources::from([
+            ("main.tex".into(), "\\begin{document}\nExisting paragraph.".into()),
+            ("other.tex".into(), document("Another complete document.")),
+        ]),
+        s.profile().clone(),
+    ).unwrap();
+    assert_eq!(
+        incomplete.plan_source_intent(SourceIntent::AppendLiteralParagraph { text: "New paragraph.".into() }).err(),
+        Some(PlanError::MissingDocumentEnvironment)
+    );
+}
+
+#[test]
 fn paragraph_reordering_cannot_cross_a_structural_boundary() {
     for boundary in [
         r"\section{Title}",

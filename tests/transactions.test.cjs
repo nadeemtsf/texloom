@@ -640,6 +640,58 @@ test('inline style shortcuts send complete selected ranges through the shared dr
  assert.equal(requests.length,4);
 });
 
+test('inline formatting sends canonical target details through the dedicated preparation operation',async()=>{
+ const t=await setup(),preparations=[];
+ t.control.plan=async request=>{
+  assert.equal(request.action,'edit_plain_flow');
+  assert.deepEqual(structuredClone(request.inline_format),{start:0,end:8,style:'bold'});
+  return {sources:{...request.sources,'main.tex':'Changed source'},file:'main.tex'};
+ };
+ const format=t.run(`prepare=>{
+   commitSources=async(_sources,options)=>{prepare(options.operation);return true};
+   const selection={kind:'source',file:'main.tex',start:0,end:15,
+     content:'Original source',expected_source:'Original source',literalPunctuation:true};
+   const inlinePolicy={kind:'inline',page:2,line:{x:20,baseline:42,height:10}};
+   return textOperation(selection,{plain:true,inlinePolicy,inlineFormat:{start:0,end:8,style:'bold'}});
+ }`);
+ assert.equal(await format(value=>preparations.push(structuredClone(value))),true);
+ assert.deepEqual(preparations,[{
+   kind:'format_inline',file:'main.tex',selection:[0,15],expected:'Original source',
+   format:{start:0,end:8,style:'bold'},page:2,x:20,y:38.5,literal_punctuation:true,
+ }]);
+});
+
+test('exact PDF replacements, deletions and splits prepare a typed operation with the same source range',async()=>{
+ const t=await setup(),plans=[],operations=[];
+ t.control.plan=async request=>{
+   plans.push(structuredClone(request));
+   return {sources:{...request.sources,'main.tex':request.content},file:'main.tex'};
+ };
+ const edit=t.run(`capture=>{
+   commitSources=async(_sources,options)=>{capture(options.operation);return true};
+   return (details,content)=>{
+     const selection={kind:'source',file:'main.tex',start:8,end:15,
+       content:' source',expected_source:'Original source',literalPunctuation:true};
+     const inlinePolicy={kind:'inline-text',page:2,line:{x:20,baseline:42,height:10},...details};
+     return textOperation(selection,{plain:true,inlinePolicy,content});
+   };
+ }`)(operation=>operations.push(structuredClone(operation)));
+ for(const [details,action,content] of [
+   [{exactReplacement:true},'replace_plain_range','Original draft'],
+   [{exactDelete:true},'delete_plain_range','Original'],
+   [{exactDelete:true,deleteEndPage:3},'delete_plain_range','Original'],
+   [{kind:'inline-paragraph-split'},'split_plain_paragraph','Original\nsource'],
+ ]){
+   assert.equal(await edit(details,content),true);
+   assert.equal(plans.at(-1).action,action);
+   assert.deepEqual(plans.at(-1).selection,[8,15]);
+   assert.deepEqual(plans.at(-1).sources,{'main.tex':'Original source','custom.sty':'Style source'});
+   assert.deepEqual(operations.at(-1),{kind:'edit_plain_range',action,file:'main.tex',selection:[8,15],
+     expected:' source',content,page:2,x:20,y:38.5,literal_punctuation:true,
+     ...(details.deleteEndPage?{delete_end_page:3}:{})});
+ }
+});
+
 test('published rows share logical offsets through paragraphs, wrapping and a font change',async()=>{
  const {inlineRows,buildInlineIndex}=await import('../web/core/inline-text.js');
  const text='A red word wraps here.\nBlue text follows.';
@@ -918,6 +970,27 @@ test('free dragging a PDF text group routes through the verified direct source c
   assert.equal(await t.run("moveText("+selection+",88,70)"),true);
   assert.equal(t.native.history.length,1);
   assert.deepEqual(t.native.sources,{'main.tex':'Positioned ordinary LaTeX source','custom.sty':'Style source'});
+});
+
+test('positioned-object movement submits a typed file, object and absolute offsets',async()=>{
+ const t=await setup();
+ t.run("state.view.objects=new Map();state.view.pageSizes=new Map([[1,{width:600,height:800}]]);");
+ t.control.plan=async request=>{
+  assert.equal(request.action,'move');
+  assert.equal(request.id,'sig');
+  return {sources:{...request.sources,'main.tex':'Positioned source'},file:'main.tex'};
+ };
+ const operations=[];
+ t.run('capture=>{commitSources=async (_sources,options)=>{capture(options.operation);return true}}')(
+  operation=>operations.push(structuredClone(operation))
+ );
+ const selection="{kind:'object',id:'sig',file:'main.tex',page:1,x:40,y:50,width:80,height:20,dx:2,dy:-4}";
+ await t.run('moveText('+selection+',1,0)');
+ await t.run('moveText('+selection+',15,8)');
+ assert.deepEqual(operations,[
+  {kind:'move_positioned_object',file:'main.tex',id:'sig',dx:3,dy:-4},
+  {kind:'move_positioned_object',file:'main.tex',id:'sig',dx:17,dy:4}
+ ]);
 });
 
 test('reorder resolves the second paragraph independently and publishes the verified source',async()=>{
@@ -2664,4 +2737,50 @@ test('source IME updates keep one typing group even after a long pause',async()=
  assert.equal(groups.length,3);
  assert.equal(groups[0],groups[1]);
  assert.notEqual(groups[1],groups[2]);
+});
+
+for(const submit of ['compile','save'])test(`ordinary PDF typing prepares a typed inline flow through ${submit}`,async()=>{
+ const f=await pausedPDFDraft();
+ const {t}=f;
+ f.auto.checked=false;
+ const plans=[],preparations=[],saves=[];
+ const nativeInvoke=t.native.invoke.bind(t.native);
+ t.native.invoke=async(name,args)=>{
+  if(name==='plan_text_object')plans.push(structuredClone(args.request));
+  if(name==='document_prepare')preparations.push(structuredClone(args));
+  if(name==='save_document'){
+   const snapshot=t.native.snapshot();
+   assert.equal(args.revision,snapshot.revision);
+   saves.push(snapshot.sources);
+   return {revision:snapshot.revision,recovery:snapshot.recovery};
+  }
+  return nativeInvoke(name,args);
+ };
+ const content=f.original+' extended.';
+ f.edit(content);
+ assert.equal(t.native.history.length,0);
+ assert.equal(plans.length,0);
+ await t.elements.get(submit).onclick();
+ assert.equal(t.run('state.client.error'),null);
+ assert.equal(plans.length,1);
+ assert.equal(preparations.length,1);
+ const [plan]=plans;
+ const [prepare]=preparations;
+ const {x,y,page}=plan.inline_origin;
+ assert.equal(plan.action,'edit_plain_flow');
+ assert.equal(plan.file,'main.tex');
+ assert.equal(plan.content,content);
+ assert.equal(plan.sources['main.tex'],f.original);
+ assert.deepEqual(plan.selection,[0,f.original.length]);
+ assert.equal(page,1);
+ assert.equal(prepare.revision,0);
+ assert.deepEqual(prepare.operation,{kind:'edit_inline_flow',file:'main.tex',selection:[0,f.original.length],
+  expected:f.original,content,x,y,page,literal_punctuation:plan.inline_origin.literal_punctuation===true});
+ assert.deepEqual(prepare.sources,{'main.tex':content,'custom.sty':'Style source'});
+ assert.equal(f.builds(),1);
+ assert.equal(t.native.history.length,1);
+ assert.deepEqual(t.native.sources,prepare.sources);
+ assert.deepEqual(saves,submit==='save'?[prepare.sources]:[]);
+ await t.elements.get('undo').onclick();
+ assert.equal(t.native.sources['main.tex'],f.original);
 });

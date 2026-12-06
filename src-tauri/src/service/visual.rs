@@ -1,6 +1,10 @@
 //! Visual operations prepare source candidates; they never save a project.
 use super::*;
 use std::time::Instant;
+use texloom_core::document::{
+    intent::{append_paragraph_error, RequiredProof, SourceIntent},
+    Patch, Profile, Session,
+};
 
 #[derive(Serialize, Deserialize)]
 #[cfg_attr(feature = "typegen", derive(ts_rs::TS))]
@@ -225,11 +229,31 @@ pub struct ObjectEditRequest {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[cfg_attr(feature="typegen",derive(ts_rs::TS))]
 pub struct InlineFormat {
     start: usize,
     end: usize,
-    style: String,
+    #[cfg_attr(feature = "typegen", ts(type = "'bold' | 'italic' | 'underline'"))]
+    style: InlineFormatStyle,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum InlineFormatStyle {
+    Bold,
+    Italic,
+    Underline,
+}
+
+impl InlineFormatStyle {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Bold => "bold",
+            Self::Italic => "italic",
+            Self::Underline => "underline",
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -356,6 +380,7 @@ pub struct ObjectPlan {
 
 pub(super) struct DirectTextPlan {
     pub(super) sources: BTreeMap<String, String>,
+    pub(super) source_patch: Option<Patch>,
     pub(super) before_probe: Option<BTreeMap<String, String>>,
     pub(super) after_probe: Option<BTreeMap<String, String>>,
     pub(super) underline: Option<UnderlineProofSources>,
@@ -537,6 +562,20 @@ fn mark_underline_flow(
 }
 
 pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectTextPlan> {
+    plan_direct_text_with_session(request, None)
+}
+
+fn request_source_session(request: &ObjectEditRequest) -> Result<Session> {
+    Session::new(
+        request.sources.clone(),
+        Profile { main: request.main.clone(), engine: "auto".into() },
+    ).map_err(fail)
+}
+
+pub(super) fn plan_direct_text_with_session(
+    request: &ObjectEditRequest,
+    session: Option<&Session>,
+) -> Result<DirectTextPlan> {
     relative(&request.main)?;
     relative(&request.file)?;
     let document = request.sources.get(&request.main).ok_or("Main document is missing")?;
@@ -562,17 +601,35 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
     let mut split_ranges = None;
     let mut continuation = None;
     let mut numbered_continuation = false;
+    let mut source_patch = None;
     if request.action != "delete_plain_range" && request.inline_origin.as_ref().is_some_and(|origin| origin.delete_end_page.is_some()) {
         return Err("A second page coordinate applies only to an exact deletion.".into());
     }
     let (updated, range, before_probe) = match request.action.as_str() {
-        "append_paragraph" if request.file == request.main && request.plain
-            && request.selection.is_none() && request.expected.is_none()
-            && request.literal_edits.is_none() && request.spacing_edits.is_none() =>
-        {
+        "append_paragraph" => {
+            if request.file != request.main || !request.plain || request.selection.is_some()
+                || request.expected.is_some() || request.literal_edits.is_some()
+                || request.spacing_edits.is_some() || request.neighbor.is_some()
+                || request.before_neighbor || request.inline_origin.is_some()
+            {
+                return Err("Add Paragraph needs plain text and the current main document".into());
+            }
             let text = request.content.as_deref().ok_or("Enter the paragraph text")?;
-            let (updated, range) = texloom_core::append_plain_paragraph(source, text)?;
-            (updated, range, None)
+            let preview_session;
+            let session = match session {
+                Some(session) => session,
+                None => {
+                    preview_session = request_source_session(request)?;
+                    &preview_session
+                }
+            };
+            let plan = session.plan_source_intent(SourceIntent::AppendLiteralParagraph { text: text.into() })
+                .map_err(append_paragraph_error)?;
+            let RequiredProof::LiteralParagraphInsertion { range } = plan.required_proof() else {
+                return Err("Missing paragraph insertion proof range".into());
+            };
+            source_patch = Some(plan.source_patch());
+            (plan.candidate_source(session).map_err(fail)?.into(), range.clone(), None)
         }
         "join_bullet_items" if request.plain && request.literal_edits.is_none() && request.spacing_edits.is_none() => {
             let [start, end] = request.selection.ok_or("Select two adjacent bullet items")?;
@@ -717,7 +774,7 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
                     let selection = visible.source_offset(format.start).map_err(fail)?
                         ..visible.source_offset(format.end).map_err(fail)?;
                     let (updated, updated_range, rule) =
-                        texloom_core::inline_flow::plan_inline_format(source, &flow, selection, &format.style)?;
+                        texloom_core::inline_flow::plan_inline_format(source, &flow, selection, format.style.as_str())?;
                     underline = rule.map(|rule| (rule, range.clone()));
                     (updated, updated_range)
                 }
@@ -847,11 +904,12 @@ pub(super) fn plan_direct_text(request: &ObjectEditRequest) -> Result<DirectText
         "join_bullet_items" => Some((2, 1)),
         _ => None,
     };
-    Ok(DirectTextPlan { sources, before_probe, after_probe, displacement, list_item, underline, retained_rules, heading_format, bullet_labels, exact_range_crosses_line_boundary, delete_markers, paired_after_markers, preserve_first_target: continuation.is_some(), numbered_continuation })
+    Ok(DirectTextPlan { sources, source_patch, before_probe, after_probe, displacement, list_item, underline, retained_rules, heading_format, bullet_labels, exact_range_crosses_line_boundary, delete_markers, paired_after_markers, preserve_first_target: continuation.is_some(), numbered_continuation })
 }
 
 pub(super) struct ReorderPlan {
     pub(super) sources: BTreeMap<String, String>,
+    pub(super) source_patch: Patch,
     pub(super) before_probe: BTreeMap<String, String>,
     pub(super) after_probe: BTreeMap<String, String>,
     pub(super) original_order: Vec<String>,
@@ -859,15 +917,26 @@ pub(super) struct ReorderPlan {
 }
 
 pub(super) fn plan_paragraph_reorder(request: &ObjectEditRequest) -> Result<ReorderPlan> {
-    use texloom_core::document::{Profile, Session, intent::ParagraphPosition};
+    let session = request_source_session(request)?;
+    plan_paragraph_reorder_with_session(request, &session)
+}
+
+pub(super) fn plan_paragraph_reorder_with_session(
+    request: &ObjectEditRequest,
+    session: &Session,
+) -> Result<ReorderPlan> {
+    use texloom_core::document::intent::ParagraphPosition;
     relative(&request.main)?;
     relative(&request.file)?;
     if request.file != request.main {
         return Err("Reorder currently supports neighboring paragraphs in the main LaTeX file".into());
     }
-    let session = Session::new(
-        request.sources.clone(), Profile { main: request.main.clone(), engine: "auto".into() },
-    ).map_err(fail)?;
+    if request.content.is_some() || request.literal_edits.is_some() || request.spacing_edits.is_some()
+        || request.inline_origin.is_some() || request.inline_format.is_some()
+        || request.dx.unwrap_or(0.0) != 0.0 || request.dy.unwrap_or(0.0) != 0.0
+    {
+        return Err("Reorder paragraphs separately from text, formatting, and position changes".into());
+    }
     let source = &session.sources()[&request.file];
     let editor = EditorProjection::new(source);
     let source_range = |range: Option<[usize; 2]>| -> Result<std::ops::Range<usize>> {
@@ -891,7 +960,8 @@ pub(super) fn plan_paragraph_reorder(request: &ObjectEditRequest) -> Result<Reor
     if !plan.intent.changed() {
         return Err("The paragraphs already have the requested source order or identical text".into());
     }
-    let sources = plan.intent.candidate_sources(&session).map_err(fail)?;
+    let sources = plan.intent.candidate_sources(session).map_err(fail)?;
+    let source_patch = plan.intent.source_patch();
     let names: Vec<_> = (0..plan.original.len()).map(|index| format!("{}-{index}", request.id)).collect();
     let before_ranges: Vec<_> = plan.original.iter().zip(&names).rev()
         .map(|(range, name)| (range.clone(), name.as_str())).collect();
@@ -900,7 +970,7 @@ pub(super) fn plan_paragraph_reorder(request: &ObjectEditRequest) -> Result<Reor
     let before_probe = mark_text_ranges(request, source, &before_ranges, true)?;
     let after_probe = mark_text_ranges(request, &sources[&request.file], &after_ranges, true)?;
     Ok(ReorderPlan {
-        sources, before_probe, after_probe,
+        sources, source_patch, before_probe, after_probe,
         original_order: names.into_iter().map(|name| format!("Texloom_{name}")).collect(),
         new_order: plan.reordered.into_iter().map(|(index, _)| index).collect(),
     })

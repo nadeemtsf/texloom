@@ -472,28 +472,30 @@ impl Backend {
         if slot.session.revision() != Revision(base) {
             return Err("The source revision changed".into());
         }
-        let plan = operation
-            .map(|(baseline, op)| {
-                self.plan_visual(
+        let (plan, source_patch) = match operation {
+            Some((baseline, op)) => {
+                let (plan, patch) = self.plan_visual(
                     id,
                     base,
                     baseline,
-                    slot.session.sources(),
-                    &slot.session.profile().main,
+                    &slot.session,
                     &sources,
                     op,
-                )
-                .map(Arc::new)
-            })
-            .transpose()?;
-        let files = diff_sources(slot.session.sources(), &sources);
+                )?;
+                (Some(Arc::new(plan)), patch)
+            }
+            None => (None, None),
+        };
+        // Keep the planner's insertion boundary even when adjacent bytes match
+        // and a source diff could place an equivalent edit elsewhere.
+        let patch = source_patch.unwrap_or_else(|| Patch {
+            base: Revision(base),
+            files: diff_sources(slot.session.sources(), &sources),
+            profile: None,
+        });
         let candidate = slot
             .session
-            .prepare(Patch {
-                base: Revision(base),
-                files,
-                profile: None,
-            })
+            .prepare(patch)
             .map_err(fail)?;
         let revision = base
             .checked_add(u64::from(candidate.changed()))

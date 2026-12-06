@@ -20,6 +20,9 @@ pub enum SourceIntent {
         neighbor: EntityReference,
         position: ParagraphPosition,
     },
+    AppendLiteralParagraph {
+        text: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +41,7 @@ pub enum PlanError {
     LiteralTooLarge,
     ExpectedAdjacentParagraphs,
     ExpectedContinuousParagraphs,
+    MissingDocumentEnvironment,
 }
 impl From<EditError> for PlanError {
     fn from(value: EditError) -> Self {
@@ -50,6 +54,7 @@ impl From<EditError> for PlanError {
 pub enum RequiredProof {
     LiteralParagraphReplacement { requested_text: String },
     ParagraphContentDeletion,
+    LiteralParagraphInsertion { range: Range<usize> },
     ParagraphReorder {
         original_target: Range<usize>,
         original_neighbor: Range<usize>,
@@ -118,11 +123,15 @@ impl IntentPlan {
     pub fn changed(&self) -> bool {
         self.prepared.changed()
     }
+    pub fn candidate_source(&self, session: &Session) -> EditResult<&str> {
+        self.prepared.validate_for(session)?;
+        Ok(self.prepared.text())
+    }
     /// Materialize a complete candidate only when a caller needs all files.
     pub fn candidate_sources(&self, session: &Session) -> EditResult<Sources> {
-        self.prepared.validate_for(session)?;
+        let text = self.candidate_source(session)?;
         let mut sources = session.sources().clone();
-        sources.insert(self.prepared.file().into(), self.prepared.text().into());
+        sources.insert(self.prepared.file().into(), text.into());
         Ok(sources)
     }
     pub fn source_patch(&self) -> Patch {
@@ -186,6 +195,37 @@ impl IntentPlan {
     }
 }
 
+pub(crate) fn validate_literal(text: &str) -> Result<(), PlanError> {
+    if text.len() > MAX_LITERAL_BYTES {
+        return Err(PlanError::LiteralTooLarge);
+    }
+    if text
+        .chars()
+        .any(|c| matches!(c, '\r' | '\n' | '\u{2028}' | '\u{2029}'))
+    {
+        return Err(PlanError::ParagraphBreakRequiresStructuralIntent);
+    }
+    if text.chars().any(char::is_control) {
+        return Err(PlanError::ControlCharacter);
+    }
+    if text.trim().is_empty() {
+        return Err(PlanError::EmptyLiteral);
+    }
+    Ok(())
+}
+
+/// User-facing errors for Add Paragraph, shared with the older string API.
+pub fn append_paragraph_error(error: PlanError) -> String {
+    match error {
+        PlanError::EmptyLiteral | PlanError::LiteralTooLarge | PlanError::ControlCharacter
+        | PlanError::ParagraphBreakRequiresStructuralIntent =>
+            "Enter one nonempty paragraph on a single line".into(),
+        PlanError::MissingDocumentEnvironment =>
+            "The main source must contain a complete document environment".into(),
+        other => format!("Could not plan the paragraph insertion: {other:?}"),
+    }
+}
+
 impl Session {
     /// Explicit source-draft lane, analogous to typing in the source editor.
     /// Callers must invalidate rendered editing capabilities, retain the last
@@ -235,6 +275,17 @@ impl Session {
             } => {
                 return self.plan_adjacent_paragraph_move(target, neighbor, *position);
             }
+            SourceIntent::AppendLiteralParagraph { text } => {
+                let file = &self.profile().main;
+                let (replacement, range) =
+                    crate::append_paragraph_replacement(&self.sources()[file], text)?;
+                return Ok(IntentPlan {
+                    kind: OperationKind::InsertText,
+                    prepared: self.prepare_source_edit(self.revision(), file, vec![replacement])?,
+                    required_proof: RequiredProof::LiteralParagraphInsertion { range },
+                    moved_ranges: Vec::new(),
+                });
+            }
         };
         // Resolve ownership/revision first. No nearest equal-text lookup or
         // frontend-supplied raw range can authorize another occurrence.
@@ -248,21 +299,7 @@ impl Session {
             return Err(PlanError::UnsupportedTarget);
         }
         let (kind, replacement, required_proof) = if let Some(text) = text {
-            if text.len() > MAX_LITERAL_BYTES {
-                return Err(PlanError::LiteralTooLarge);
-            }
-            if text
-                .chars()
-                .any(|c| matches!(c, '\r' | '\n' | '\u{2028}' | '\u{2029}'))
-            {
-                return Err(PlanError::ParagraphBreakRequiresStructuralIntent);
-            }
-            if text.chars().any(char::is_control) {
-                return Err(PlanError::ControlCharacter);
-            }
-            if text.trim().is_empty() {
-                return Err(PlanError::EmptyLiteral);
-            }
+            validate_literal(text)?;
             (
                 OperationKind::ReplaceText,
                 crate::escape_text(text),
