@@ -4,7 +4,7 @@ const fs=require('node:fs');
 const vm=require('node:vm');
 const inlineGroup=(primary,file='main.tex',paragraphs=[])=>({file,primary,paragraphs});
 
-async function setup({tracing=false,presentation=false}={}){
+async function setup({tracing=false,presentation=false,includedSources={}}={}){
  const transactions=await import('../web/core/transactions.js');
  const {bindPDFScrolling}=await import('../web/core/pdf-scroll.js');
  const selectionProof=await import('../web/core/selection-proof.js');
@@ -43,6 +43,7 @@ async function setup({tracing=false,presentation=false}={}){
   addAction(action){(control.actions??=[]).push(action)},hasTextFocus:()=>false,updateOptions(){},onDidCompositionStart(fn){composition.compositionstart=fn},onDidCompositionEnd(fn){composition.compositionend=fn}};
  const control={frames:new Map(),frameId:0,compile:async()=>({ok:true,log:'',seconds:0,engine:'pdflatex',build_id:'new-pdf',objects:[]}),prepare:async result=>({result,pdf:{destroy:async()=>{}},pageCount:1,objects:new Map(),unclosed:new Set(),pageSizes:new Map()})};
  const {NativeDocumentDouble}=require('./native-document-double.cjs');const native=new NativeDocumentDouble(control);
+ Object.assign(native.sources,includedSources);
  const context=vm.createContext({
   createCompileInvoke,startPDFWorker,PreliminaryPreview,PreliminaryPDFSurface,renderPreliminaryPDF,acceptUnverifiedPreview,
   capturePDFScrollAnchor:()=>null,Channel:class{constructor(callback){this.onmessage=callback}},
@@ -64,7 +65,7 @@ async function setup({tracing=false,presentation=false}={}){
  const run=s=>vm.runInContext(s,context);
  context.performance=performance;context.document.defaultView=context.window;
  run('self.realPublishPrepared=publishPrepared');
- run("state.project={id:'test',main:'main.tex'};state.compileApproved=true;state.sources={'main.tex':'Original source','custom.sty':'Style source'};state.saved=structuredClone(state.sources);state.file='main.tex';state.revision=0;state.compiled=0;state.result={build_id:'last-good'};state.view={pageCount:1,pages:[],scale:1,prepareSelectionProof:async()=>{}};syncEditor=()=>{};publishPrepared=(prepared,result)=>{state.pdf=prepared.pdf;state.result=result;state.compiled=state.revision};");
+ run("state.project={id:'test',main:'main.tex'};state.compileApproved=true;state.sources=structuredClone(initialSnapshot.sources);state.saved=structuredClone(state.sources);state.file='main.tex';state.revision=0;state.compiled=0;state.result={build_id:'last-good'};state.view={pageCount:1,pages:[],scale:1,prepareSelectionProof:async()=>{}};syncEditor=()=>{};publishPrepared=(prepared,result)=>{state.pdf=prepared.pdf;state.result=result;state.compiled=state.revision};");
  run("state.client=new DocumentClient(invoke,'test',initialSnapshot,{changed:acceptDocument,failed:syncFailed});projectSessions.remember(state.project,state.client);");
  return {run,control,native,model,composition,elements};
 }
@@ -162,9 +163,16 @@ for(const failure of ['prepare','compile'])test(`paragraph insertion keeps the a
   assert.equal(request.content,'New text');
   return {sources:{...request.sources,'main.tex':'New source'},file:'main.tex',object_id:request.id,operation:request.action};
  };
+ const submitted=[];
+ const invoke=t.native.invoke.bind(t.native);
+ t.native.invoke=(name,args)=>{
+  if(name==='document_prepare')submitted.push(structuredClone(args.operation));
+  return invoke(name,args);
+ };
  if(failure==='prepare')t.control.prepareFailure='Native preparation refused';
  else t.control.compile=async()=>({ok:false,log:'Compilation failed'});
  await t.run("appendParagraph({identity:sessionIdentity(state)},'New text')");
+ assert.deepEqual(submitted,[{kind:'append_paragraph',content:'New text'}]);
  assert.equal(t.run("state.sources['main.tex']"),'Original source');assert.equal(t.run('state.result.build_id'),'last-good');
  assert.equal(t.native.history.length,0);assert.equal(t.native.pending.size,0);
 });
@@ -172,6 +180,12 @@ for(const failure of ['prepare','compile'])test(`paragraph insertion keeps the a
 test('editing ordinary PDF text commits only the source file and keeps shared undo and redo',async()=>{
  const t=await setup();
  let plans=0;
+ const submitted=[];
+ const invoke=t.native.invoke.bind(t.native);
+ t.native.invoke=(name,args)=>{
+  if(name==='document_prepare')submitted.push(structuredClone(args.operation));
+  return invoke(name,args);
+ };
  t.control.plan=async request=>{
   plans++;
   assert.equal(request.action,'replace_source');
@@ -181,6 +195,8 @@ test('editing ordinary PDF text commits only the source file and keeps shared un
  };
  const selection="{kind:'source',file:'main.tex',start:0,end:15,content:'Original source',expected_source:'Original source'}";
  assert.equal(await t.run("textOperation("+selection+",{content:'Edited & saved',plain:true})"),true);
+ assert.deepEqual(submitted,[{kind:'edit_text',file:'main.tex',expected:'Original source',
+  target:{kind:'source',selection:[0,15]},change:{kind:'replacement',content:'Edited & saved',plain:true}}]);
  assert.equal(plans,1);assert.equal(t.native.history.length,1);
  assert.deepEqual(t.native.sources,{'main.tex':'Edited & saved','custom.sty':'Style source'});
  await t.run('undo()');assert.equal(t.native.sources['main.tex'],'Original source');
@@ -1296,8 +1312,14 @@ test('reorder resolves the second paragraph independently and publishes the veri
  const source='Original source';
  const selection="{kind:'source',unitKind:'paragraph',file:'main.tex',page:1,start:0,end:8,content:'Original',expected_source:'Original source'}";
  t.run("const reorderLine={x:30,width:100,y:100,baseline:108,height:10};");
- t.run("resolveSourceSelection=async()=>({kind:'paragraph',file:'main.tex',start:9,end:15,proof:{lines:[reorderLine]}});");
+ t.run("resolveSourceSelection=async()=>({kind:'paragraph',file:'main.tex',start:9,end:15,content:'source',proof:{lines:[reorderLine]}});");
  let plans=0;
+ const submitted=[];
+ const invoke=t.native.invoke.bind(t.native);
+ t.native.invoke=(name,args)=>{
+  if(name==='document_prepare')submitted.push(structuredClone(args.operation));
+  return invoke(name,args);
+ };
  t.control.plan=async request=>{
   plans++;
   assert.equal(request.action,'reorder_paragraph');
@@ -1307,6 +1329,8 @@ test('reorder resolves the second paragraph independently and publishes the veri
   return {sources:{...request.sources,'main.tex':'source Original'},file:'main.tex'};
  };
  await t.run("reorderText("+selection+",{line:reorderLine,before:false})");
+ assert.deepEqual(submitted,[{kind:'reorder_paragraph',file:'main.tex',selection:[0,8],expected:'Original',
+  neighbor:[9,15],expected_neighbor:'source',before_neighbor:false}]);
  assert.equal(plans,1);
  assert.equal(t.native.sources['main.tex'],'source Original');
  assert.equal(t.native.history[0].sources['main.tex'],source);
@@ -3505,6 +3529,48 @@ test('closing Layout controls during planning prevents a pending submission',asy
  await first;
  assert.equal(t.run('self.commitCount'),0);
  assert.equal(dialog.open,false);
+});
+
+const adapterCases=[
+ {file:'main.tex',control:2,key:'width',value:'35mm',selection:null},
+ {file:'main.tex',control:0,key:'parskip',value:'4pt',selection:null},
+ {file:'chapter.tex',control:3,key:'remove_image_reference',value:'',selection:null},
+ {file:'chapter.tex',control:null,key:'style',value:'bold',selection:[0,5]},
+ {file:'main.tex',control:null,key:'insert_image',value:'images/fixture.png',selection:[1,1]},
+ {file:'chapter.tex',control:null,key:'insert_image',value:'images/fixture.png',selection:[1,1]},
+];
+
+for(const {file,control,key,value,selection} of adapterCases)test(`a ${key} edit in ${file} sends the minimal typed native operation`,async()=>{
+ const t=await setup({includedSources:{'chapter.tex':'Included paragraph.'}});
+ const before=t.native.snapshot().sources;
+ const after={...before,[file]:before[file]+' changed'};
+ const submissions=[];
+ const invoke=t.native.invoke.bind(t.native);
+ t.native.invoke=(name,args)=>{
+  if(name==='plan_adapter'){
+   assert.deepEqual(structuredClone(args.request),{sources:before,main:'main.tex',file,expected_source:before[file],
+    control,selection,key,value});
+   return Promise.resolve({file,sources:after});
+  }
+  if(name==='document_prepare')submissions.push(structuredClone(args.operation));
+  return invoke(name,args);
+ };
+ let intent;
+ if(key==='insert_image'){
+  intent={kind:'insert_image',cursor:1,asset:value};
+  await t.run('(...args)=>projectControls.insertImage(...args)')({file,source:before[file],selection},value);
+ }else{
+  const context=t.run('file=>layoutContext={identity:sessionIdentity(state),file,main:state.project.main,source:state.sources[file],sources:state.sources}')(file);
+  t.elements.get('controls-dialog').open=true;
+  await t.run('applyLayoutControl')(context,{control,key,value,selection});
+  assert.equal(t.elements.get('controls-dialog').open,false);
+  if(key==='remove_image_reference')intent={kind:key,control};
+  else if(key==='style')intent={kind:key,selection,value};
+  else intent={kind:'parameter',control,key,value};
+ }
+ assert.deepEqual(submissions,[{kind:'edit_adapter',file,expected_source:before[file],intent}]);
+ assert.deepEqual(t.native.sources,after);
+ assert.equal(t.native.history.length,1);
 });
 
 test('Layout controls favor one source parameter at the caret but ask for a choice in a mixed selection',async()=>{
