@@ -1078,6 +1078,65 @@ test('a stale source-to-PDF failure stays silent after the cursor moves',async()
  assert.equal(t.run("$('toast').textContent"),'The current mapping failed');
 });
 
+test('later PDF navigation owns the viewport while earlier source mapping is pending',async()=>{
+ const t=await setup(),events=new EventTarget(),requests=[];
+ const jump=t.run(`(events,requests)=>{
+   document.addEventListener=events.addEventListener.bind(events);
+   editor.getPosition=()=>({lineNumber:3});
+   state.view.pages=[{shell:{getBoundingClientRect:()=>({top:500})}}];
+   const scroll=surfaceElements.scroller;
+   scroll.getBoundingClientRect=()=>({top:0});
+   scroll.clientHeight=120;
+   scroll.scrollTop=30;
+   state.client.forward=()=>new Promise((resolve,reject)=>requests.push({resolve,reject}));
+   return showCurrentSourceInPDF;
+ }`)(events,requests);
+ const top=()=>t.run('surfaceElements.scroller.scrollTop');
+ const mapping={page:1,y:20};
+ const beforeWheel=jump();
+ events.dispatchEvent(new Event('wheel'));
+ t.run('surfaceElements.scroller.scrollTop=140');
+ requests[0].resolve(mapping);
+ await beforeWheel;
+ assert.equal(top(),140);
+ const oldFailure=jump();
+ events.dispatchEvent(new Event('keydown'));
+ requests[1].reject(Error('Superseded source mapping'));
+ await oldFailure;
+ assert.equal(t.run("$('toast').textContent"),'');
+ const first=jump(),latest=jump();
+ requests[3].resolve(mapping);
+ await latest;
+ assert.equal(top(),600);
+ requests[2].resolve({page:1,y:50});
+ await first;
+ assert.equal(top(),600);
+});
+
+test('forward lookup invalidates a pending Ctrl-click source jump',async()=>{
+ const t=await setup();
+ t.run(`
+   state.mode='inline';
+   state.view.pages=[{shell:{getBoundingClientRect:()=>({top:500})}}];
+   surfaceElements.scroller.getBoundingClientRect=()=>({top:0});
+   surfaceElements.scroller.clientHeight=120;
+   surfaceElements.scroller.scrollTop=30;
+   document.activeElement={};
+   editor.getPosition=()=>({lineNumber:3});
+   editor.setPosition=()=>{self.refocused=true};
+   editor.revealLineInCenter=()=>{};
+   editor.focus=()=>{};
+   state.client.inverse=()=>new Promise(resolve=>{self.finishInverse=resolve});
+   state.client.forward=async()=>({page:1,y:20});
+ `);
+ const inverse=t.run('revealPDFSource({baseline:28,height:12},{number:1},30)');
+ await t.run('showCurrentSourceInPDF()');
+ assert.equal(t.run('surfaceElements.scroller.scrollTop'),490);
+ t.run("self.finishInverse({file:'main.tex',line:1})");
+ await inverse;
+ assert.equal(t.run('self.refocused'),undefined);
+});
+
 test('reopening the same workspace closes only the provisional native project and reuses its tab',async()=>{
  const t=await setup();
  const workspace='a'.repeat(64);
