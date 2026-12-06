@@ -28,6 +28,22 @@ impl Backend {
         }
         Ok(())
     }
+
+    pub(super) fn check_inverse_source(&self, build: &Build, file: &str, line: usize) -> Result<()> {
+        let documents = self.documents.lock().map_err(fail)?;
+        let slot = documents.get(&build.project_id).ok_or("This project has closed")?;
+        if slot.revision() != build.revision {
+            return Err("The source changed. Compile the current version before mapping.".into());
+        }
+        let source = slot.source(file).ok_or("The mapped file is not open project source")?;
+        if build.receipt.inputs.get(file) != Some(&Fingerprint::bytes(source.as_bytes())) {
+            return Err("The mapped source does not match the displayed build".into());
+        }
+        if line == 0 || line > source.split('\n').count() {
+            return Err("SyncTeX returned a line outside the mapped source".into());
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn run(command: Command, cancel: &Cancellation) -> Result<String> {
@@ -112,9 +128,35 @@ fn field<'a>(output: &'a str, name: &str) -> Result<&'a str> {
     }
     Ok(value)
 }
+
+fn inverse_result_block(output: &str) -> Result<&str> {
+    let invalid = "SyncTeX did not return one complete result block";
+    let mut start = None;
+    let mut result = None;
+    let mut offset = 0;
+    for line in output.split_inclusive('\n') {
+        let marker = line.trim_end_matches(['\r', '\n']);
+        if marker.eq_ignore_ascii_case("SyncTeX result begin") {
+            if start.is_some() || result.is_some() {
+                return Err(invalid.into());
+            }
+            start = Some(offset + line.len());
+        } else if marker.eq_ignore_ascii_case("SyncTeX result end") {
+            let from = start.take().ok_or(invalid)?;
+            result = Some(&output[from..offset]);
+        }
+        offset += line.len();
+    }
+    result.ok_or_else(|| invalid.into())
+}
+
 pub(super) fn inverse(output: &str) -> Result<(&str, usize)> {
-    let input = field(output, "Input")?;
-    let line = field(output, "Line")?
+    let result = inverse_result_block(output)?;
+    // The CLI emits one Output field per match, even if the PDF is the same.
+    // Require one match before associating the source file with its line.
+    field(result, "Output")?;
+    let input = field(result, "Input")?;
+    let line = field(result, "Line")?
         .parse::<usize>()
         .ok()
         .filter(|line| *line > 0)
@@ -210,8 +252,9 @@ mod tests {
     }
     #[test]
     fn inverse_refuses_missing_zero_or_ambiguous_records_instead_of_combining_them() {
+        let framed = |fields: &str| format!("SyncTeX result begin\nOutput:preview.pdf\n{fields}\nSyncTeX result end\n");
         assert_eq!(
-            inverse("Input:C:/project/main.tex\nLine:17\n").unwrap(),
+            inverse(&framed("Input:C:/project/main.tex\nLine:17")).unwrap(),
             ("C:/project/main.tex", 17)
         );
         for text in [
@@ -220,8 +263,23 @@ mod tests {
             "Input:main.tex\nInput:chapter.tex\nLine:8",
             "Input:main.tex\nLine:2\nLine:3",
             "Input:\nLine:2",
+            "Input:main.tex\nOutput:preview.pdf\nLine:2",
         ] {
-            assert!(inverse(text).is_err());
+            assert!(inverse(&framed(text)).is_err());
+        }
+
+        let complete = "Synctex result begin\r\nOutput:preview.pdf\r\nInput:chapter.tex\r\nLine:6\r\nSynctex result end";
+        let with_diagnostic = format!("Input:outside-result.tex\nLine:3\n{complete}");
+        assert_eq!(inverse(&with_diagnostic).unwrap(), ("chapter.tex", 6));
+        for invalid in [
+            "Output:preview.pdf\nInput:main.tex\nLine:2\n".into(),
+            "SyncTeX result begin\nOutput:preview.pdf\nInput:main.tex\nLine:2\n".into(),
+            "SyncTeX result begin\nOutput:preview.pdf\nInput:main.tex\nSyncTeX result end\nLine:2".into(),
+            "SyncTeX result begin\nInput:main.tex\nLine:2\nSyncTeX result end\n".into(),
+            format!("{complete}\n{complete}"),
+            format!("SyncTeX result begin\n{complete}"),
+        ] {
+            assert!(inverse(&invalid).is_err(), "{invalid}");
         }
     }
     #[test]
@@ -319,6 +377,14 @@ mod tests {
             backend.check_mapping_snapshot(&build).is_ok(),
             "The prior compiler lease is not the lifetime of an accepted artifact"
         );
+        assert!(backend.check_inverse_source(&build, "main.tex", 2).is_ok());
+        assert!(backend.check_inverse_source(&build, "main.tex", 3).is_err());
+        assert!(backend.check_inverse_source(&build, ".out/generated.tex", 1).is_err());
+        let original = build.receipt.inputs.insert(
+            "main.tex".into(), Fingerprint::bytes(b"\\documentclass{article}\nNext"),
+        ).unwrap();
+        assert!(backend.check_inverse_source(&build, "main.tex", 2).is_err());
+        build.receipt.inputs.insert("main.tex".into(), original);
         fs::write(&trace, b"TAMPERED").unwrap();
         assert!(backend.check_mapping_snapshot(&build).is_err());
         fs::write(&trace, b"Receipt-only trace fixture").unwrap();
@@ -339,6 +405,7 @@ mod tests {
             backend.check_mapping_snapshot(&build).is_err(),
             "A changed canonical revision must invalidate mapping"
         );
+        assert!(backend.check_inverse_source(&build, "main.tex", 2).is_err());
         drop(backend);
         fs::remove_dir_all(root).unwrap();
     }
