@@ -271,7 +271,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires installed pdfLaTeX, XeLaTeX, LuaLaTeX and SyncTeX"]
-    fn forward_included_source_is_bound_to_its_displayed_build_and_line_range() {
+    fn forward_included_source_real_engine_workflow_binds_displayed_build_and_line_range() {
         for engine in ["pdflatex", "xelatex", "lualatex"] {
             let root = std::env::temp_dir().join(format!("texloom-forward-{}", Uuid::new_v4()));
             let directory = root.join("project");
