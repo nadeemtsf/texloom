@@ -104,6 +104,17 @@ export function bidiCaretAtOffset(clusters,offset,affinity){
   return stops.find(stop=>stop.affinity===affinity)??stops[0]??null;
 }
 
+export function bidiRangeEdge(clusters,anchor,head,step){
+  const start=Math.min(anchor,head),end=Math.max(anchor,head);
+  const selected=cluster=>start<=cluster.start&&cluster.end<=end;
+  // The outside edge can belong to an interior logical cluster when the
+  // selection spans differently directed runs.
+  const cluster=step<0?clusters.find(selected):clusters.findLast(selected);
+  if(!cluster)return null;
+  const [left,right]=bidiCaretStops([cluster]);
+  return step<0?left:right;
+}
+
 export function moveBidiCaret(clusters,point,step){
   const current=bidiCaretAtOffset(clusters,point.offset,point.affinity);
   if(!current)return null;

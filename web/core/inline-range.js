@@ -124,11 +124,26 @@ export function currentRangeCaret(index,{entry,offset,row,affinity}){
   return null;
 }
 
-export function reprojectRangePoint(index,{entry:original,offset,row:originalRow,affinity}){
-  const entry=index.bySource.get(original.file)?.get(original.start);
-  if(!entry||entry.end!==original.end||entry.expected_source!==original.expected_source||entry.text!==original.text||
+export function reprojectRangePoint(index,point){
+  const {file,start}=point.entry;
+  return reprojectRangePointInEntry(index.bySource.get(file)?.get(start),point);
+}
+
+export function reprojectRangePointInEntry(entry,{entry:original,offset,row:originalRow,affinity}){
+  if(!entry||entry.file!==original.file||entry.start!==original.start||entry.end!==original.end||
+      entry.expected_source!==original.expected_source||entry.text!==original.text||
       !isMappedBoundary(entry,offset))return null;
-  const atStop=row=>row.clusters?rangeCaretStop(row,offset,affinity):affinity==null&&row.offsets.includes(offset);
+  // Affinity names an edge of an authored cluster. A match must keep that
+  // cluster and its direction, even when its physical position has moved.
+  const edge=cluster=>affinity==='leading'?cluster.start:cluster.end;
+  const originalCluster=affinity!=null&&original.rows.includes(originalRow)&&
+    originalRow.clusters?.find(cluster=>edge(cluster)===offset);
+  if(affinity!=null&&(!originalCluster||!rangeCaretStop(originalRow,offset,affinity)))return null;
+  const atStop=row=>{
+    if(affinity==null)return row.clusters?rangeCaretStop(row,offset):row.offsets.includes(offset);
+    return row.clusters?.some(cluster=>cluster.start===originalCluster.start&&cluster.end===originalCluster.end&&
+      cluster.direction===originalCluster.direction)&&rangeCaretStop(row,offset,affinity);
+  };
   const trailing=originalRow?.end===offset&&originalRow.start!==offset;
   const row=trailing?entry.rows.find(atStop):entry.rows.findLast(atStop);
   if(!row)return null;

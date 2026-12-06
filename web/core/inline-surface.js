@@ -1,5 +1,6 @@
 import {bidiCaretAtOffset,bidiCaretAtX,bidiSelectionSegments} from './bidi-geometry.js';
 import {paintInlineDraft} from './inline-draft.js';
+import {reprojectRangePointInEntry} from './inline-range.js';
 import {caretInterval,caretOffset,graphemeBoundaries,isRTLLine,wordRangeAt} from './inline-text.js';
 
 // Refresh already reads the browser's text. Check that this simple DOM
@@ -75,7 +76,11 @@ export class InlineSurface {
     this.draft.className='pdf-typing-line-draft';
     this.draft.setAttribute('aria-hidden','true');
     this.draft.hidden=true;
-    this.invalidateTextOffsets=()=>{this.textOffsets=null};
+    this.invalidateTextOffsets=()=>{
+      this.textOffsets=null;
+      this.affinity=null;
+      this.affinityOffset=null;
+    };
     element.addEventListener('input',this.invalidateTextOffsets,true);
     element.addEventListener('compositionstart',this.invalidateTextOffsets,true);
   }
@@ -110,6 +115,9 @@ export class InlineSurface {
     const anchor=selection.isCollapsed?head:offset(selection.anchorNode,selection.anchorOffset);
     return head>=0&&anchor>=0?{anchor,head}:null;
   }
+  affinityAt(offset) {
+    return this.affinityOffset===offset?this.affinity:null;
+  }
   textPosition(offset) {
     const node=this.element;
     for(const block of node.children){
@@ -125,6 +133,7 @@ export class InlineSurface {
   select(offset,row,anchor=offset,verticalX=null,affinity=null) {
     this.verticalX=verticalX;
     this.affinity=affinity;
+    this.affinityOffset=affinity==null?null:offset;
     const node=this.element,selection=node.ownerDocument.getSelection();
     this.preferredRow=row;
     node.focus({preventScroll:true});
@@ -302,7 +311,7 @@ export class InlineSurface {
     const {anchor,head}=selection, start=Math.min(anchor,head), end=Math.max(anchor,head);
     const fragment=node.ownerDocument.createDocumentFragment();
     const draw=(row,from,to,caret=false)=>{
-      fragment.append(inlineSelectionMark(node.ownerDocument,row,from,to,this.scale,caret,this.affinity));
+      fragment.append(inlineSelectionMark(node.ownerDocument,row,from,to,this.scale,caret,this.affinityAt(from)));
     };
     if(start===end){
       const row=this.rowAt(head,rows);
@@ -339,13 +348,16 @@ export class InlineSurface {
     const preferTrailing=selection&&this.preferredRow&&selection.head===this.preferredRow.end&&
       selection.head!==this.preferredRow.start;
     const reset=!composing&&this.value===entry.text;
+    const affinity=selection?this.affinityAt(selection.head):null;
+    const restored=reset&&affinity!=null?reprojectRangePointInEntry(entry,{entry:this.entry,
+      offset:selection.head,row:this.rowAt(selection.head),affinity}):null;
     this.preferredRow=entry.rows[Math.min(Math.max(0,oldIndex),entry.rows.length-1)];
     if(reset){
       this.initialize(entry,scale);
       if(selection){
         // When a stop belongs to both rows, keep its side of the wrap.
         const onRow=row=>row.start<=selection.head&&selection.head<=row.end;
-        this.preferredRow=(preferTrailing?entry.rows.find(onRow):entry.rows.findLast(onRow))||
+        this.preferredRow=restored?.row||(preferTrailing?entry.rows.find(onRow):entry.rows.findLast(onRow))||
           this.preferredRow;
       }
     }
@@ -353,7 +365,7 @@ export class InlineSurface {
     if(!selection)return null;
     const row=this.rowAt(selection.head);
     if(reset){
-      this.select(selection.head,row,selection.anchor,this.verticalX,this.affinity);
+      this.select(selection.head,row,selection.anchor,this.verticalX,restored?.affinity);
       this.drawSelection();
     }
     return row;
