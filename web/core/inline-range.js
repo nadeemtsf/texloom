@@ -14,6 +14,10 @@ function mappedBoundaries(mapped){
   return boundaries;
 }
 
+function isMappedBoundary(entry,offset,boundaries=mappedBoundaries(entry)){
+  return Number.isInteger(offset)&&offset>=0&&offset<=entry.text.length&&(!boundaries||boundaries.has(offset));
+}
+
 function neighboringBoundary(length,boundaries,offset,step){
   let next=offset+step;
   while(boundaries&&next>=0&&next<=length&&!boundaries.has(next))next+=step;
@@ -38,7 +42,7 @@ export function moveRangeHead(index, position, step) {
   const {entry,offset}=position;
   if(step!==-1&&step!==1)return null;
   const boundary=mappedBoundaries(entry);
-  if(!Number.isInteger(offset)||offset<0||offset>entry.text.length||boundary&&!boundary.has(offset))return null;
+  if(!isMappedBoundary(entry,offset,boundary))return null;
   const next=neighboringBoundary(entry.text.length,boundary,offset,step);
   if(next>=0&&next<=entry.text.length)return {entry,offset:next};
   const current=index.entries.indexOf(entry);
@@ -50,27 +54,34 @@ export function moveRangeHead(index, position, step) {
 }
 
 export function moveRangeWord(index, point, step) {
-  const {entry,offset}=point;
-  if((step!==-1&&step!==1)||!Number.isInteger(offset)||offset<0||offset>entry.text.length)return null;
-  const target=wordDeletionBoundary(entry.text,offset,step<0);
-  if(target!==offset)return {entry,offset:target};
-  const neighbor=moveRangeHead(index,point,step);
-  if(!neighbor)return null;
-  return {entry:neighbor.entry,offset:wordDeletionBoundary(neighbor.entry.text,neighbor.offset,step<0)};
+  const {offset}=point;
+  let entry=point.entry;
+  if((step!==-1&&step!==1)||!isMappedBoundary(entry,offset))return null;
+  let target=wordDeletionBoundary(entry.text,offset,step<0);
+  if(target===offset){
+    const neighbor=moveRangeHead(index,point,step);
+    if(!neighbor)return null;
+    entry=neighbor.entry;
+    target=wordDeletionBoundary(entry.text,neighbor.offset,step<0);
+  }
+  return isMappedBoundary(entry,target)?{entry,offset:target}:null;
 }
 
 export function moveRangeRow(index, point, step, column=null) {
   if(step!==-1&&step!==1)return null;
   const {entry,offset}=point;
+  if(!isMappedBoundary(entry,offset))return null;
   const rows=entry.rows;
-  const current=rows.includes(point.row)?point.row:
-    rows.find(row=>row.start<=offset&&offset<=row.end);
-  if(!current)return null;
-  const stop=current.offsets?.findIndex(value=>value>=offset);
-  const x=column??(current.clusters?bidiCaretAtOffset(current.clusters,offset,point.affinity)?.x:
-    stop<0?current.stops.at(-1):current.stops[stop]);
+  const rowIndex=point.row?rows.indexOf(point.row):
+    rows.findIndex(row=>rangeCaretStop(row,offset,point.affinity));
+  if(rowIndex<0)return null;
+  const stop=rangeCaretStop(rows[rowIndex],offset,point.affinity);
+  // A carried column affects the destination only. It cannot establish the
+  // origin when the row lacks the requested caret or bidi affinity.
+  if(!stop)return null;
+  const x=column??stop.x;
   if(!Number.isFinite(x))return null;
-  let target=rows[rows.indexOf(current)+step],targetEntry=entry;
+  let target=rows[rowIndex+step],targetEntry=entry;
   if(!target){
     // Reuse the logical paragraph-boundary check. Vertical motion may cross
     // a PDF page only when the source paragraphs are adjacent.
@@ -85,7 +96,7 @@ export function moveRangeRow(index, point, step, column=null) {
 export function rangePointAtRow(entry,row,x) {
   if(row.clusters){
     const point=bidiCaretAtX(row.clusters,x);
-    return point?{entry,offset:point.offset,row,column:x,affinity:point.affinity}:null;
+    return point&&isMappedBoundary(entry,point.offset)?{entry,offset:point.offset,row,column:x,affinity:point.affinity}:null;
   }
   const boundary=mappedBoundaries(entry);
   const glyphs=mappedBoundaries(row.line);
@@ -94,17 +105,34 @@ export function rangePointAtRow(entry,row,x) {
   return caret===null?null:{entry,offset:row.offsets[caret],row,column:x};
 }
 
+function rangeCaretStop(row,offset,affinity){
+  if(row.clusters){
+    const stop=bidiCaretAtOffset(row.clusters,offset,affinity);
+    return stop&&Number.isFinite(stop.x)&&(affinity==null||affinity===stop.affinity)?stop:null;
+  }
+  const x=row.stops?.[row.offsets.indexOf(offset)];
+  return affinity==null&&Number.isFinite(x)?{x}:null;
+}
+
+export function currentRangeCaret(index,{entry,offset,row,affinity}){
+  if(index?.bySource?.get(entry.file)?.get(entry.start)!==entry||!isMappedBoundary(entry,offset))return null;
+  const rows=row?(entry.rows.includes(row)?[row]:[]):entry.rows;
+  for(const candidate of rows){
+    const stop=rangeCaretStop(candidate,offset,affinity);
+    if(stop)return {row:candidate,x:stop.x,affinity:stop.affinity};
+  }
+  return null;
+}
+
 export function reprojectRangePoint(index,{entry:original,offset,row:originalRow,affinity}){
   const entry=index.bySource.get(original.file)?.get(original.start);
   if(!entry||entry.end!==original.end||entry.expected_source!==original.expected_source||entry.text!==original.text||
-      !Number.isInteger(offset)||offset<0||offset>entry.text.length)return null;
-  const boundary=mappedBoundaries(entry);
-  if(boundary&&!boundary.has(offset))return null;
-  const atStop=row=>row.clusters?bidiCaretAtOffset(row.clusters,offset,affinity):row.offsets.includes(offset);
+      !isMappedBoundary(entry,offset))return null;
+  const atStop=row=>row.clusters?rangeCaretStop(row,offset,affinity):affinity==null&&row.offsets.includes(offset);
   const trailing=originalRow?.end===offset&&originalRow.start!==offset;
   const row=trailing?entry.rows.find(atStop):entry.rows.findLast(atStop);
   if(!row)return null;
-  const placement=row.clusters?bidiCaretAtOffset(row.clusters,offset,affinity):null;
+  const placement=row.clusters?rangeCaretStop(row,offset,affinity):null;
   return {entry,offset,row,...(placement?{affinity:placement.affinity}:{})};
 }
 
@@ -301,8 +329,7 @@ export function exactPdfParagraphSplit(index,file,firstStart,secondStart,firstTe
 /** Return the authored editor position for a verified literal PDF caret. */
 export function sourceCaretForPdfPoint(point){
   const {entry,offset}=point;
-  const boundaries=mappedBoundaries(entry);
-  if(!Number.isInteger(offset)||boundaries&&!boundaries.has(offset))return null;
+  if(!isMappedBoundary(entry,offset))return null;
   const ordinary=!entry.listItem&&entry.headingAfter===undefined;
   const paragraphs=ordinary?literalParagraphs(entry):buildPlainProjection(entry);
   if(!paragraphs&&ordinary&&entry.generatedAnchors?.length&&!entry.rows[0]?.line.originalLine){

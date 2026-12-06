@@ -63,6 +63,48 @@ fn explicit_paragraph_breaks_keep_their_source_slots_during_reorder() {
 }
 
 #[test]
+fn paragraph_candidate_selection_follows_each_exact_occurrence_and_keeps_the_separator() {
+    let s = state("Same.\r\n\r\nMiddle שלום.\r\n\\par\r\nSame.\r\n\r\nTail.");
+    let source = &s.sources()["main.tex"];
+    let old_first = source.find("Same.").unwrap();
+    let old_last = source.rfind("Same.").unwrap();
+    let old_separator = source.find("\\par").unwrap() + 2;
+    let selected = Selection {
+        file: "main.tex".into(),
+        anchor: old_last + 4,
+        head: old_last + 1,
+        secondary: vec![(old_first + 1, old_first + 4), (old_separator, old_separator)],
+    };
+    let captured = s.source_selection(&selected).unwrap();
+    let plan = s.plan_visual_paragraph_order(
+        &target(&s, 2), &target(&s, 0), ParagraphPosition::Before,
+    ).unwrap();
+    let candidate = plan.intent.candidate_sources(&s).unwrap();
+    let after = &candidate["main.tex"];
+    let new_first = after.find("Same.").unwrap();
+    let new_second = after.rfind("Same.").unwrap();
+    let new_separator = after.find("\\par").unwrap() + 2;
+    assert_eq!(after, &document("Same.\r\n\r\nSame.\r\n\\par\r\nMiddle שלום.\r\n\r\nTail."));
+    assert_eq!(plan.intent.candidate_selection(&s, &captured).unwrap(), Some(Selection {
+        file: "main.tex".into(),
+        anchor: new_first + 4,
+        head: new_first + 1,
+        secondary: vec![(new_second + 1, new_second + 4), (new_separator, new_separator)],
+    }));
+    assert!(s.selection().is_none());
+    assert_eq!(s.resolve_source_selection(&captured), Ok(&selected));
+
+    let crossing = s.source_selection(&Selection {
+        secondary: vec![(old_first + 1, old_last + 2)],
+        ..selected.clone()
+    }).unwrap();
+    assert!(plan.intent.candidate_selection(&s, &crossing).unwrap().is_none());
+    let foreign = Session::from_checkpoint(s.checkpoint()).unwrap();
+    let foreign_selection = foreign.source_selection(&selected).unwrap();
+    assert_eq!(plan.intent.candidate_selection(&s, &foreign_selection), Err(EditError::ForeignSession));
+}
+
+#[test]
 fn typed_draft_intent_uses_shared_history_and_keeps_render_proof_unresolved() {
     let mut s = state("Same.\r\n\r\nSame.\r\n\r\nTail.");
     let original = s.sources().clone();
@@ -523,13 +565,15 @@ fn a_paragraph_moves_once_with_its_bytes_and_shared_undo() {
     );
     assert_eq!(s.sources()["main.tex"], expected);
     assert_eq!(s.sources()["keep.sty"], original["keep.sty"]);
-    assert!(s.selection().is_none());
+    let moved = s.selection().unwrap().clone();
+    assert_eq!((moved.anchor, moved.head), (neighbor, neighbor + "Same.".len()));
     assert_eq!(s.history_len(), 1);
     assert!(s.undo().unwrap());
     assert_eq!(s.sources(), &original);
     assert_eq!(s.selection().unwrap().anchor, offset);
     assert!(s.redo().unwrap());
     assert_eq!(s.sources()["main.tex"], expected);
+    assert_eq!(s.selection(), Some(&moved));
 }
 
 #[test]

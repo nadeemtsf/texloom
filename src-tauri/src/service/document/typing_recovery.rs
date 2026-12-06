@@ -67,7 +67,7 @@ impl Backend {
     /// Failure may follow partial OS writes, so the caller caches an uncertain
     /// outcome and must not claim this was a clean transactional refusal.
     pub(super) fn protect_source_intent(&self, id: &str, slot: &mut DocumentSlot,
-        base: u64, patch: Patch, proposed: &core::Session) -> Result<()> {
+        base: u64, patch: Patch, proposed: &core::Session, checkpoint_selection: bool) -> Result<()> {
         if !self.draft_recovery_enabled { return Ok(()); }
         let result = (|| {
             let snapshots = self.disk_snapshots.lock().map_err(fail)?;
@@ -77,8 +77,13 @@ impl Backend {
                 slot.protection.attempted = true;
                 slot.protection.journal = Some(store.begin(disk, &slot.session)?);
             }
-            slot.protection.journal.as_mut().ok_or("Recovery protection is unavailable")?.record(
-                &store, base, Mutation::Patch { patch, origin: Origin::Source, group: None, visual_selection: None }, proposed, disk)
+            let journal = slot.protection.journal.as_mut().ok_or("Recovery protection is unavailable")?;
+            if checkpoint_selection {
+                // A byte patch cannot replay the source identity of a moved selection.
+                journal.checkpoint(&store, proposed, disk)
+            } else {
+                journal.record(&store, base, Mutation::Patch { patch, origin: Origin::Source, group: None, visual_selection: None }, proposed, disk)
+            }
         })();
         slot.protection.error = result.as_ref().err().cloned();
         result

@@ -1,6 +1,6 @@
 //! Source-coordinate mapping, not a grapheme/caret/PDF identity or edit grant.
 use super::{
-    apply_replacements, EditError, EditResult, FileChange, PreparedSourceEdit, Replacement,
+    apply_replacements, validate_selection, EditError, EditResult, FileChange, PreparedSourceEdit, Replacement,
     Revision, Selection, Session, TypingGroup,
 };
 use std::{borrow::Cow, ops::Range, sync::Arc};
@@ -218,27 +218,35 @@ impl<'a> ChangeMap<'a> {
     }
 
     pub(super) fn map_selection(&self, selection: &Selection) -> Option<Selection> {
-        let pair = |a, h| {
-            let range = LogicalRange {
-                anchor: SourceByteOffset::checked(&self.before, a).ok()?,
-                head: SourceByteOffset::checked(&self.before, h).ok()?,
-            };
-            let mapped = self.map_range(range).ok()??;
-            Some((mapped.anchor.get(), mapped.head.get()))
-        };
-        let (anchor, head) = pair(selection.anchor, selection.head)?;
-        let secondary = selection
-            .secondary
-            .iter()
-            .map(|&(a, h)| pair(a, h))
-            .collect::<Option<Vec<_>>>()?;
-        Some(Selection {
-            file: selection.file.clone(),
-            anchor,
-            head,
-            secondary,
-        })
+        map_selection_ranges(selection, |anchor, head| self.map_offsets(anchor, head))
     }
+
+    pub(super) fn map_offsets(&self, anchor: usize, head: usize) -> Option<(usize, usize)> {
+        let range = LogicalRange {
+            anchor: SourceByteOffset::checked(&self.before, anchor).ok()?,
+            head: SourceByteOffset::checked(&self.before, head).ok()?,
+        };
+        let mapped = self.map_range(range).ok()??;
+        Some((mapped.anchor.get(), mapped.head.get()))
+    }
+}
+
+pub(super) fn map_selection_ranges(
+    selection: &Selection,
+    map: impl Fn(usize, usize) -> Option<(usize, usize)>,
+) -> Option<Selection> {
+    let (anchor, head) = map(selection.anchor, selection.head)?;
+    let secondary = selection
+        .secondary
+        .iter()
+        .map(|&(anchor, head)| map(anchor, head))
+        .collect::<Option<Vec<_>>>()?;
+    Some(Selection {
+        file: selection.file.clone(),
+        anchor,
+        head,
+        secondary,
+    })
 }
 
 /// Private, snapshot-bound source point; never an IPC or visual capability.
@@ -259,6 +267,20 @@ impl SourceAnchor {
     }
     pub fn affinity(&self) -> Affinity {
         self.affinity
+    }
+}
+
+/// A complete source selection bound to one session and source revision.
+#[derive(Clone, Debug)]
+pub struct SourceSelection {
+    owner: Arc<()>,
+    revision: Revision,
+    selection: Selection,
+}
+
+impl SourceSelection {
+    pub fn revision(&self) -> Revision {
+        self.revision
     }
 }
 
@@ -311,6 +333,25 @@ impl SourceChangeReceipt {
             affinity: anchor.affinity,
         }))
     }
+
+    /// Advance a whole selection only when every selected interval survives.
+    pub fn map_selection(&self, selection: &SourceSelection) -> EditResult<Option<SourceSelection>> {
+        if !Arc::ptr_eq(&self.owner, &selection.owner) {
+            return Err(EditError::ForeignSession);
+        }
+        if selection.revision != self.from {
+            return Err(EditError::StaleRevision);
+        }
+        let mapped = match &self.map {
+            Some(map) if selection.selection.file == self.file => map.map_selection(&selection.selection),
+            _ => Some(selection.selection.clone()),
+        };
+        Ok(mapped.map(|selection| SourceSelection {
+            owner: self.owner.clone(),
+            revision: self.to,
+            selection,
+        }))
+    }
 }
 
 impl Session {
@@ -346,6 +387,30 @@ impl Session {
             .ok_or_else(|| EditError::MissingFile(anchor.file.clone()))?;
         SourceByteOffset::checked(source, anchor.position.get())
     }
+
+    /// Capture selection identity without changing the active editor selection.
+    pub fn source_selection(&self, selection: &Selection) -> EditResult<SourceSelection> {
+        validate_selection(&self.sources, selection)?;
+        Ok(SourceSelection {
+            owner: self.owner.clone(),
+            revision: self.revision,
+            selection: selection.clone(),
+        })
+    }
+
+    pub fn resolve_source_selection<'a>(
+        &self,
+        selection: &'a SourceSelection,
+    ) -> EditResult<&'a Selection> {
+        if !Arc::ptr_eq(&self.owner, &selection.owner) {
+            return Err(EditError::ForeignSession);
+        }
+        if selection.revision != self.revision {
+            return Err(EditError::StaleRevision);
+        }
+        Ok(&selection.selection)
+    }
+
     pub fn commit_source_edit_with_mapping(
         &mut self,
         prepared: PreparedSourceEdit,

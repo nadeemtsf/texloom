@@ -1714,13 +1714,18 @@ test('Collapsing a PDF passage range preserves the chosen side of a soft wrap',a
  const t=await setup(),view=t.run('state.view');
  const first={start:0,end:4,offsets:[0,1,2,3,4],stops:[12,24,36,48,60],line:{page:1,x:12,y:25,height:10}};
  const next={start:4,end:8,offsets:[4,5,6,7,8],stops:[12,24,36,48,60],line:{page:1,x:12,y:38,height:10}};
- const entry={page:1,rows:[first,next]};
+ const entry={page:1,file:'main.tex',start:0,text:'abcdefgh',rows:[first,next]};
  const page={number:1};
  view.pages=[page];
+ view.inlineIndex={bySource:new Map([['main.tex',new Map([[0,entry]])]])};
  const {event,context}=t.run(`(entry,next)=>{
    const context={entry,surface:{}},head={entry,offset:4,row:next};
    pdfTextRange={owner:context,view:state.view,revision:state.revision,head,range:{end:head},layers:new Map()};
-   openInlineEdit=(line,page,x)=>{self.destination={line,page,x};return true};
+   openInlineEdit=(line,page,x)=>{
+     self.destination={line,page,x};
+     inlineEditContext={entry,surface:{select(){},drawSelection(){}}};
+     return true;
+   };
    revealInlineRow=()=>{};
    return {context,event:{key:'ArrowDown',preventDefault(){this.prevented=true}}};
  }`)(entry,next);
@@ -1931,6 +1936,42 @@ test('a PDF delete across two mapped pages waits for Compile with Auto compile o
  assert.equal(options.inlinePolicy.deleteEndPage,2);
  assert.deepEqual({...options.historySelection},{file:'main.tex',anchor:16,head:5});
  assert.equal(t.run('hasInlineDrafts()'),false);
+});
+
+for(const history of ['current','aborted','none'])
+test(`PDF preparation with ${history} history requests only the relevant directional pages`,async()=>{
+ const t=await setup(),requested=[];
+ const nativeInvoke=t.native.invoke.bind(t.native);
+ t.native.invoke=async(name,args)=>{
+  if(name==='inline_glyphs'){
+   requested.push(args.page);
+   return {glyphs:[]};
+  }
+  return nativeInvoke(name,args);
+ };
+ t.control.flows=source=>[{range:[0,source.length],text:source,expected:source}];
+ t.control.prepare=async result=>({
+  result,pdf:{destroy:async()=>{}},pageCount:5,
+  pages:Array.from({length:5},(_,index)=>({number:index+1,lines:[]})),dispose(){}
+ });
+ t.run(`history=>{
+   const candidate=(file,range)=>({file,flow:{range}});
+   findBidiCandidates=()=>new Map([
+    [1,[candidate('main.tex',[0,3])]],
+    [2,[candidate('main.tex',[7,11])]],
+    [3,[candidate('custom.sty',[14,19])]],
+    [4,[candidate('main.tex',[14,19])]],
+    [5,[candidate('main.tex',[21,26])]]
+   ]);
+   if(history==='none')return;
+   const controller=new AbortController();
+   if(history==='aborted')controller.abort();
+   pdfHistorySelection={controller,source:{file:'main.tex',anchor:16,head:9},
+     identity:sessionIdentity(state),client:state.client,focus:document.activeElement};
+ }`)(history);
+ await t.run("compile('manual')");
+ assert.equal(t.run('state.result.build_id'),'new-pdf');
+ assert.deepEqual(requested,history==='current'?[1,2,4]:[1]);
 });
 
 for(const cancelled of [false,true]){

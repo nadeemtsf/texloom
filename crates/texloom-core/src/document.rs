@@ -244,17 +244,25 @@ impl Session {
         self.selection.as_ref()
     }
     pub fn set_selection(&mut self, selection: Selection) -> EditResult<()> {
-        validate_selection(&self.sources, &selection)?;
+        self.replace_selection(Some(selection))
+    }
+    pub fn replace_selection(&mut self, selection: Option<Selection>) -> EditResult<()> {
+        if let Some(selection) = &selection {
+            validate_selection(&self.sources, selection)?;
+        }
+        self.record_selection(selection);
+        Ok(())
+    }
+    fn record_selection(&mut self, selection: Option<Selection>) {
         if let Some(entry) = self
             .cursor
             .checked_sub(1)
             .and_then(|i| self.history.get_mut(i))
             .filter(|e| e.last_revision == self.revision)
         {
-            entry.after_selection = Some(selection.clone());
+            entry.after_selection = selection.clone();
         }
-        self.selection = Some(selection);
-        Ok(())
+        self.selection = selection;
     }
 
     pub fn prepare(&self, patch: Patch) -> EditResult<Prepared> {
