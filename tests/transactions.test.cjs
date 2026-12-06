@@ -35,7 +35,7 @@ async function setup({tracing=false,presentation=false}={}){
  const {applyTextInputAppearance,renderProtectedCommands}=await import('../web/core/text-input-appearance.js');
  const {positionDialogNear,clearDialogPosition}=await import('../web/core/dialog-anchor.js');
  const elements=new Map();
- function element(id){if(!elements.has(id))elements.set(id,{id,value:'',checked:false,disabled:false,open:false,textContent:'',style:{},dataset:{},classList:{add(){},remove(){},toggle(){},contains(){return false}},setAttribute(){},getAttribute(){return null},replaceChildren(){},append(){},listeners:new Map(),addEventListener(name,fn){this.listeners.set(name,fn)},removeEventListener(name,fn){if(this.listeners.get(name)===fn)this.listeners.delete(name)},contains(){return false},focus(){},showModal(){this.open=true},close(){this.open=false}});return elements.get(id)}
+ function element(id){if(!elements.has(id))elements.set(id,{id,get ownerDocument(){return context.document},value:'',checked:false,disabled:false,open:false,textContent:'',style:{},dataset:{},classList:{add(){},remove(){},toggle(){},contains(){return false}},setAttribute(){},getAttribute(){return null},replaceChildren(){},append(){},listeners:new Map(),addEventListener(name,fn){this.listeners.set(name,fn)},removeEventListener(name,fn){if(this.listeners.get(name)===fn)this.listeners.delete(name)},contains(){return false},focus(){},showModal(){this.open=true},close(){this.open=false}});return elements.get(id)}
  const model={setValue(){},setEOL(){},getValue:()=>'',getOffsetAt:p=>p.column-1};
  const composition={};
  const editor={onDidChangeModelContent(fn){control.onEdit=fn},onDidChangeCursorPosition(){},onDidChangeCursorSelection(fn){control.onSelection=fn},addCommand(){},
@@ -62,6 +62,7 @@ async function setup({tracing=false,presentation=false}={}){
  let script=source.replace(/^import .*;\r?$/gm,'');
  script=script.replace(/\nvoid launchApp\(\);\s*$/,'\n');vm.runInContext(script,context);
  const run=s=>vm.runInContext(s,context);
+ context.performance=performance;context.document.defaultView=context.window;
  run('self.realPublishPrepared=publishPrepared');
  run("state.project={id:'test',main:'main.tex'};state.compileApproved=true;state.sources={'main.tex':'Original source','custom.sty':'Style source'};state.saved=structuredClone(state.sources);state.file='main.tex';state.revision=0;state.compiled=0;state.result={build_id:'last-good'};state.view={pageCount:1,pages:[],scale:1,prepareSelectionProof:async()=>{}};syncEditor=()=>{};publishPrepared=(prepared,result)=>{state.pdf=prepared.pdf;state.result=result;state.compiled=state.revision};");
  run("state.client=new DocumentClient(invoke,'test',initialSnapshot,{changed:acceptDocument,failed:syncFailed});projectSessions.remember(state.project,state.client);");
@@ -3965,5 +3966,36 @@ for (const change of ['active composition', 'settled composition', 'pending sour
   assert.equal(destroyed,1);
   assert.equal(t.native.sources['main.tex'],'Original source');
   assert.equal(t.run('state.result.build_id'),'last-good');
+ });
+}
+
+for(const scenario of ['browser completion','late echo','different window','newer preedit']){
+ test(`a ${scenario} at unchanged PDF focus has the correct composition outcome`,async()=>{
+  const {f,context}=await browserCompositionHandoff();
+  const hostWindow=f.t.run('window');
+  f.t.run('performance={now:()=>103}');
+  const input=(data,timeStamp)=>{
+   f.input.value='Original '+data;
+   f.select(f.input.value.length,f.input.value.length);
+   f.input.oninput(f.event({isComposing:true,inputType:'insertCompositionText',data,timeStamp}));
+  };
+  input('café',100);
+  f.input.listeners.get('compositionend')(f.event({isTrusted:false,data:'café',
+   view:scenario==='different window'?{}:hostWindow,timeStamp:scenario==='late echo'?108:102}));
+  if(scenario==='newer preedit')input('cafés',104);
+  await context.compositionEnd?.fn();
+  if(scenario==='browser completion'){
+   assert.equal(context.composing,false);
+   assert.equal(context.pendingReplacement.change.selection.content,'source');
+   assert.equal(f.t.native.history.length,0);
+   await f.t.elements.get('compile').onclick();
+   assert.equal(f.t.native.sources['main.tex'],'Original café');
+   assert.equal(f.t.native.history.length,1);
+   assert.deepEqual(f.t.native.history[0].selection,{file:'main.tex',anchor:15,head:9,secondary:[]});
+  }else{
+   assert.equal(context.composing,true);
+   assert.equal(f.t.native.sources['main.tex'],'Original source');
+   assert.equal(f.t.native.history.length,0);
+  }
  });
 }
