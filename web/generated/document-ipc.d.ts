@@ -34,7 +34,11 @@ export type HistoryRequest = { projectId: string, revision: number, redo: boolea
 
 export type CommitRequest = { projectId: string, token: string, buildId: string, historySelection?: VisualSelectionRequest, };
 
+export type CommitStatusRequest = { projectId: string, token: string, buildId: string, };
+
 export type VisualSelectionRequest = { before: EditorSelection | null, after: EditorSelection | null, };
+
+export type VisualCommitStatus = { "status": "committed", token: string, build_id: string, from_revision: number, revision: number, snapshot: DocumentSnapshot, } | { "status": "unknown" };
 
 export type DraftParagraphPosition = "before" | "after";
 
@@ -220,6 +224,7 @@ export interface DocumentRequests {
   document_profile: ProfileRequest;
   document_history: HistoryRequest;
   document_commit: CommitRequest;
+  document_commit_status: CommitStatusRequest;
   save_document: RevisionRequest;
   retry_typing_recovery: RevisionRequest;
 }
@@ -230,6 +235,7 @@ export interface DocumentReplies {
   document_profile: DocumentSnapshot;
   document_history: DocumentSnapshot;
   document_commit: DocumentSnapshot;
+  document_commit_status: VisualCommitStatus;
   save_document: RecoveryReply;
   retry_typing_recovery: RecoveryReply;
 }

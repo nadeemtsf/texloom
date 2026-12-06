@@ -657,12 +657,31 @@ fn native_approvals_are_one_shot_cancelled_and_rechecked_before_history() {
         .backend
         .document_commit("project", &prepared.token, "wrong-build")
         .is_err());
+    assert!(matches!(
+        f.backend.document_commit_status("project", &prepared.token, &build_id).unwrap(),
+        VisualCommitStatus::Unknown
+    ));
     let committed = f
         .backend
         .document_commit("project", &prepared.token, &build_id)
         .unwrap();
     assert_eq!(committed.sources, proposed);
     assert!(committed.can_undo);
+    let VisualCommitStatus::Committed { token, build_id: recorded_build, from_revision, revision, snapshot } =
+        f.backend.document_commit_status("project", &prepared.token, &build_id).unwrap()
+    else {
+        panic!("the accepted visual commit should have a receipt");
+    };
+    assert_eq!(token, prepared.token);
+    assert_eq!(recorded_build, build_id);
+    assert_eq!((from_revision, revision, snapshot.revision), (0, 1, 1));
+    assert_eq!(snapshot.sources, proposed);
+    for (project, build) in [("other-project", build_id.as_str()), ("project", "wrong-build")] {
+        assert!(matches!(
+            f.backend.document_commit_status(project, &prepared.token, build).unwrap(),
+            VisualCommitStatus::Unknown
+        ));
+    }
     assert!(f
         .backend
         .document_commit("project", &prepared.token, &build_id)
@@ -674,6 +693,13 @@ fn native_approvals_are_one_shot_cancelled_and_rechecked_before_history() {
             .sources,
         current.sources
     );
+    let VisualCommitStatus::Committed { revision, snapshot, .. } =
+        f.backend.document_commit_status("project", &prepared.token, &build_id).unwrap()
+    else {
+        panic!("Undo should preserve the receipt for the prior commit");
+    };
+    assert_eq!((revision, snapshot.revision), (1, 2));
+    assert_eq!(snapshot.sources, current.sources);
     assert_eq!(
         f.backend
             .document_history("project", 2, true)

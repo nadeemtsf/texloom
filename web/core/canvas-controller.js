@@ -18,6 +18,9 @@ export class CanvasController {
   clear(){this.cancelGesture?.();this.pending++;this.selection=null;this.hits=[];this.drawFrame();this.onSelected(null)}
   bind(view) {
     this.cancelGesture?.();this.unbindPages();this.view=view;this.pending++;this.hits=[];
+    if(!view){
+      this.selection=null;this.onSelected(null);return;
+    }
     if(view.loadDirectionalPage)view.pageVisible=page=>{
       void view.loadDirectionalPage(page.number).then(lines=>{
         if(this.view!==view)return;

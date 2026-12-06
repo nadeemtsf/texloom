@@ -3,7 +3,7 @@ import type { DocumentRequests, EditorChange, EditorRange, BuildPurpose, Compile
 import { acceptCompilation, acceptSourceLocation, acceptSourceRectangle, acceptResolvedSelection, assertSourceLine, BuildProtocolError, invokeUnit, requestBuild } from './build-protocol.js';
 import type { CompileContext } from './build-protocol.js';
 import {
-  acceptReply, assertRevision, assertSnapshot, DocumentProtocolError, preparedReply,
+  acceptReply, assertRevision, assertSnapshot, committedSnapshot, DocumentProtocolError, preparedReply,
   sourceTargetsReply, sourceDraftReply,
   assertSourceOperationId, assertDraftSourceIntent,
   sameSources,
@@ -45,8 +45,23 @@ export class DocumentClient {
       // Caller arguments cannot replace queue-owned project/revision identity.
       const request: Record<string, unknown> = { ...args, projectId: this.projectId };
       if (name !== 'document_commit') request.revision = this.snapshot.revision;
-      const next: unknown = await this.invoke(name, request);
-      const accepted = acceptReply(name, request, next, this.snapshot);
+      let accepted;
+      try {
+        accepted = acceptReply(name, request, await this.invoke(name, request), this.snapshot);
+      } catch (error) {
+        if (name !== 'document_commit' || typeof request.token !== 'string') throw error;
+        const candidate = this.candidates.get(request.token);
+        if (!candidate || candidate.base !== this.snapshot.revision) throw error;
+        // Ask about the exact commit while dependent writes are still queued.
+        // Repeating the original mutation would lose the one-shot guarantee.
+        try {
+          const lookup = {projectId:this.projectId,token:request.token,buildId:request.buildId};
+          const reply = await this.invoke('document_commit_status', lookup);
+          accepted = { snapshot: committedSnapshot(reply, request, this.snapshot, candidate.context), sourceChanged: true };
+        } catch {
+          throw new DocumentProtocolError('The visual commit status is unresolved.');
+        }
+      }
       if (accepted.snapshot.revision !== this.snapshot.revision) this.candidates.clear();
       this.snapshot = accepted.snapshot;
       if (accepted.sourceChanged) this.unpublished = true;

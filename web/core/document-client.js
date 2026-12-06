@@ -1,6 +1,6 @@
 // Generated from frontend/protocol/document-client.ts. Run npm run protocol:emit; do not edit.
 import { acceptCompilation, acceptSourceLocation, acceptSourceRectangle, acceptResolvedSelection, assertSourceLine, BuildProtocolError, invokeUnit, requestBuild } from './build-protocol.js';
-import { acceptReply, assertRevision, assertSnapshot, DocumentProtocolError, preparedReply, sourceTargetsReply, sourceDraftReply, assertSourceOperationId, assertDraftSourceIntent, sameSources, } from './document-protocol.js';
+import { acceptReply, assertRevision, assertSnapshot, committedSnapshot, DocumentProtocolError, preparedReply, sourceTargetsReply, sourceDraftReply, assertSourceOperationId, assertDraftSourceIntent, sameSources, } from './document-protocol.js';
 export { editorText, sameSources } from './document-protocol.js';
 function errorOf(value) { return value instanceof Error ? value : new Error(String(value)); }
 export class SourceIntentResolutionRequired extends Error {
@@ -52,8 +52,27 @@ export class DocumentClient {
             const request = { ...args, projectId: this.projectId };
             if (name !== 'document_commit')
                 request.revision = this.snapshot.revision;
-            const next = await this.invoke(name, request);
-            const accepted = acceptReply(name, request, next, this.snapshot);
+            let accepted;
+            try {
+                accepted = acceptReply(name, request, await this.invoke(name, request), this.snapshot);
+            }
+            catch (error) {
+                if (name !== 'document_commit' || typeof request.token !== 'string')
+                    throw error;
+                const candidate = this.candidates.get(request.token);
+                if (!candidate || candidate.base !== this.snapshot.revision)
+                    throw error;
+                // Ask about the exact commit while dependent writes are still queued.
+                // Repeating the original mutation would lose the one-shot guarantee.
+                try {
+                    const lookup = { projectId: this.projectId, token: request.token, buildId: request.buildId };
+                    const reply = await this.invoke('document_commit_status', lookup);
+                    accepted = { snapshot: committedSnapshot(reply, request, this.snapshot, candidate.context), sourceChanged: true };
+                }
+                catch {
+                    throw new DocumentProtocolError('The visual commit status is unresolved.');
+                }
+            }
             if (accepted.snapshot.revision !== this.snapshot.revision)
                 this.candidates.clear();
             this.snapshot = accepted.snapshot;

@@ -41,6 +41,18 @@ An input method can show provisional letters while you type or select a candidat
 
 Backspace and Delete can join mapped plain paragraphs or remove a selected range while preserving the LaTeX outside it. This includes two adjacent ordinary paragraphs on consecutive pages when the joined paragraph fits on one of those pages. If Auto compile is off, use Compile or Save to apply the pending deletion. Undo restores the source selection and returns it to the PDF when the restored document compiles and its text maps again. Use Layout controls to remove a supported image reference while keeping the caption and the image file.
 
+While an input method is composing in the source editor, Texloom keeps the last
+PDF visible. A visual edit still being verified gives way to the source editor.
+Choose Compile during composition to build the settled source when composition
+finishes. Cancel compile withdraws the queued request and keeps the draft.
+
+If a PDF edit reaches source history but its preview fails, choose Compile to
+refresh the display. Texloom reconnects pending plain-text drafts when it can
+verify their refreshed passages. With Auto compile off, choose Compile again
+to apply the pending text. If a passage cannot be verified, its draft remains
+available to copy. If Texloom cannot confirm whether the edit reached source
+history, it pauses writes and keeps the draft available.
+
 Character edits that fit on a mapped line display a draft at the compiled baseline and leave the neighboring PDF lines in place. Edits that change line breaks or need more room use the multiline draft before TeX publishes the verified layout.
 
 Supported text can contain LaTeX nonbreaking spaces such as `256~MiB`, explicit punctuation commands, and ordinary TeX shorthand for dashes and paired quotation marks. Texloom matches the punctuation printed by the project's font. Editing a nearby word preserves the original TeX spelling.

@@ -365,6 +365,18 @@ async fn document_commit(
     .map_err(|e| e.to_string())?
 }
 #[tauri::command]
+async fn document_commit_status(
+    state: State<'_, Arc<Backend>>,
+    project_id: String,
+    token: String,
+    build_id: String,
+) -> Result<service::VisualCommitStatus, String> {
+    let request = document_protocol::CommitStatusRequest { project_id, token, build_id };
+    let backend = state.inner().clone();
+    background(move || backend.document_commit_status(&request.project_id, &request.token, &request.build_id)).await
+}
+
+#[tauri::command]
 fn document_discard(
     state: State<'_, Arc<Backend>>,
     project_id: String,
@@ -487,6 +499,7 @@ pub fn run() {
             document_history,
             document_prepare,
             document_commit,
+            document_commit_status,
             document_discard,
             source_from_pdf,
             pdf_from_source,

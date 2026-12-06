@@ -85,6 +85,7 @@ const state={
 };
 let inlineEditContext=null,inlineTransaction=null,pdfTextRange=null,pdfHistorySelection=null;
 let inlineSessions=new Set();
+let sourceCompositionEpoch=0;
 const projectSessions=new ProjectSessions();
 let closingTabs=false,closingProjectTab=false;
 let activeProjectTabButton=null;
@@ -97,9 +98,10 @@ const surfaceElements={pages:$('pages'),scroller:$('preview-scroll'),count:$('pa
 const preliminarySurface=ENABLE_PRELIMINARY_PREVIEW?new PreliminaryPDFSurface({container:surfaceElements.scroller,pages:surfaceElements.pages,document,
   dismiss:()=>{preliminary?.clear();$('cancel-compile').focus()}}):null;
 const preliminary=preliminarySurface?new PreliminaryPreview({
+  // The early preview makes the earlier pages inert, including any PDF draft editor.
   current:request=>state.project?.id===request.projectId&&state.revision===request.revision&&state.client===request.client&&
     state.buildEpoch===request.epoch&&state.engine===request.engine&&state.busy&&!state.cancelRequested&&!state.opening&&
-    !state.mutating&&!state.saving&&!state.composing&&!state.client?.pending&&!state.client?.error,
+    !state.mutating&&!state.saving&&!state.composing&&!inlineEditContext&&!state.client?.pending&&!state.client?.error,
   render:(preview,{signal})=>renderPreliminaryPDF(pdfViewLibrary,preview,{document,signal,
     width:surfaceElements.scroller.clientWidth,page:Number(state.view?capturePDFScrollAnchor(surfaceElements)?.page:1)||1,
     resources:{cMapUrl:new URL('/pdfjs/cmaps/',location.href).href,cMapPacked:true,
@@ -225,6 +227,9 @@ function canChangeBuildProfile(inlinePending=hasInlineDrafts()){
 function canUseHistory(){
   return !!state.client&&!state.opening&&!state.mutating&&!state.saving&&!state.composing&&!state.client.error;
 }
+function ownsDeferredCompile(request){
+  return !!request&&request.client===state.client&&request.epoch===state.buildEpoch;
+}
 function updateControls(){
   typingRecovery?.renderProtection();
   pdfPageActions.update();
@@ -245,12 +250,13 @@ function updateControls(){
   $('open').disabled=!!state.saving||state.mutating||state.opening;
   for(const id of ['projects','layout-controls','import-image'])$(id).disabled=inlinePending||state.busy||state.composing||state.mutating||state.opening||!!state.saving;
   $('engine').disabled=$('main-file').disabled=!canChangeBuildProfile(inlinePending);
-  $('cancel-compile').disabled=!state.busy||state.mutating;
+  const compileQueued=state.pending==='manual'||[...inlineSessions].some(context=>ownsDeferredCompile(context.compileAfterComposition));
+  $('cancel-compile').disabled=state.mutating||!state.busy&&!compileQueued;
   const canUseCurrentHistory=canUseHistory();
   $('undo').disabled=!state.canUndo||!canUseCurrentHistory;
   $('redo').disabled=!state.canRedo||!canUseCurrentHistory;
   undoContext.set(!$('undo').disabled);redoContext.set(!$('redo').disabled);
-  const compiling=state.busy?'Compiling candidate…':null;
+  const compiling=state.busy?'Compiling candidate…':compileQueued?'Compile queued':null;
   for(const [id,text] of [
     ['compile-state',compiling??state.compileFeedback?.label??''],
     ['compile-announcement',compiling??state.compileFeedback?.announcement??''],
@@ -401,10 +407,23 @@ async function navigateProjectSource(client,file,line=null){
 }
 async function cancelCompile(){
   preliminary?.clear();
+  const running=state.busy;
   const preview=projectSessions.active?.previewJob;
   if(preview)preview.cancelled=true;
+  const compositionIdentity=sessionIdentity(state);
   state.cancelRequested=true;state.buildEpoch++;state.pending=false;clearTimeout(state.compileTimer);
-  try{await state.client?.cancel()}catch(error){toast(message(error))}
+  // Cancel invalidates the Compile request. A composition already bound to
+  // the current passage can still settle against the same source and PDF.
+  for(const context of inlineSessions){
+    context.compileAfterComposition=null;
+    const selection=context.compositionSelection;
+    if(selection?.identity===compositionIdentity&&selection.entry===context.entry)
+      selection.identity=sessionIdentity(state);
+  }
+  updateControls();
+  if(running||preview){
+    try{await state.client?.cancel()}catch(error){toast(message(error))}
+  }
 }
 function renderFiles(){
   if(!state.project)return;
@@ -527,6 +546,12 @@ function parkCurrentProject(){
   state.buildEpoch++;
   projectSessions.park(state,display);
 }
+function resetEmptyPreview(){
+  const {pages,empty,count}=surfaceElements;
+  pages.replaceChildren();
+  empty.classList.remove('hidden');
+  count.textContent='Not compiled';
+}
 function restoreProjectTab(id){
   const display=projectSessions.activate(id,state);
   homeLauncher.showEditor();
@@ -547,8 +572,7 @@ function restoreProjectTab(id){
     if(display.search.trim()&&!inlineEditContext)void pdfSearch.restore(display.searchState);
     $('fit').textContent=state.zoom?Math.round(state.view.scale*100)+'%':'Fit';
   }else{
-    $('pages').replaceChildren();$('empty').classList.remove('hidden');
-    $('page-count').textContent='Not compiled';$('fit').textContent='Fit';
+    resetEmptyPreview();$('fit').textContent='Fit';
   }
   status();updateControls();
 }
@@ -558,6 +582,7 @@ function canSwitchTabs(){
 }
 function resumeProjectCompile(){
   if(closingTabs||state.busy)return;
+  queueRecoveredInlineDrafts();
   if(state.pending)finishJob();
   else if(state.compiled!==state.revision)scheduleCompile();
 }
@@ -623,7 +648,7 @@ async function openProject(path=null,supplied=null,{compileOnOpen=false,replaceR
     $('pdf-query').value='';
     surfaceElements.scroller.scrollTop=0;surfaceElements.scroller.scrollLeft=0;
     setupHelp.update(null);
-    $('project-name').textContent=project.name;$('pages').replaceChildren();$('empty').classList.remove('hidden');$('page-count').textContent='Not compiled';
+    $('project-name').textContent=project.name;resetEmptyPreview();
     $('banner').classList.add('hidden');setCompilerOutput(false);$('log').textContent='';
     renderDiagnostics([]);
     syncEditor();status();updateControls();
@@ -819,48 +844,58 @@ function previewConfiguration(){
   return {main:state.project.main,width:$('preview-scroll').clientWidth,zoom:state.zoom,mode:state.mode};
 }
 async function prepareResult(result,workerStartup,sources=state.sources,policy=null,configuration=previewConfiguration(),savedSelection=null){
+  const {draftRecoveries=[]}=configuration;
   // Prepare the character map alongside PDF painting, before the page accepts input.
   const projection=invoke('inline_flows',{main:configuration.main,sources}).catch(error=>({error:message(error)}));
   const view=await preparePDFView(pdfViewLibrary,result,{...configuration,lazy:true,inlineGeometry:true,workerStartup});
-  const flows=await projection;
-  view.inlineIndex=buildInlineIndex(view,Array.isArray(flows)?flows:[],sources,document.createElement('canvas').getContext?.('2d'));
-  if(flows.error)view.inlineIndex.error=flows.error;
-  if(result.verification_eligible!==false&&Array.isArray(flows)&&flows.length){
-    const pages=findBidiCandidates(view,flows);
-    if(pages.size){
-      let pending=Promise.resolve(),disposed=false;
-      const dispose=view.dispose;
-      view.dispose=()=>{disposed=true;dispose()};
-      view.loadDirectionalPage=number=>{
-        const candidates=pages.get(number);
-        if(!candidates)return Promise.resolve([]);
-        pages.delete(number);
-        const load=pending.then(async()=>{
-          if(disposed)return [];
-          const {glyphs}=await invoke('inline_glyphs',{buildId:result.build_id,page:number});
-          return disposed?[]:bindBidiPage(view.inlineIndex,sources,document,candidates,glyphs);
-        }).catch(()=>[]);
-        pending=load;
-        return load;
-      };
-      const visiblePoints=[savedSelection?.caret,savedSelection?.range?.anchor,savedSelection?.range?.head]
-        .filter(point=>point?.entry.rows.some(row=>row.clusters));
-      const history=configuration.historySelection;
-      const historyOffsets=history?[history.anchor,history.head]:[];
-      const priority=new Set([1]);
-      for(const [page,candidates] of pages){
-        if(candidates.some(({file,flow})=>
-          policy?.file===file&&(
-            policy.start===flow.range[0]&&policy.text===flow.text||
-            policy.secondStart===flow.range[0]&&policy.second===flow.text
-          )||history?.file===file&&historyOffsets.some(offset=>flow.range[0]<=offset&&offset<=flow.range[1])||
-            visiblePoints.some(({entry})=>file===entry.file&&flow.range[0]===entry.start&&
-            flow.range[1]===entry.end&&flow.text===entry.text)))priority.add(page);
-      }
-      for(const page of priority)await view.loadDirectionalPage(page);
-    }
-  }
   try{
+    const flows=await projection;
+    view.inlineIndex=buildInlineIndex(view,Array.isArray(flows)?flows:[],sources,document.createElement('canvas').getContext?.('2d'));
+    if(flows.error)view.inlineIndex.error=flows.error;
+    if(result.verification_eligible!==false&&Array.isArray(flows)&&flows.length){
+      const pages=findBidiCandidates(view,flows);
+      if(pages.size){
+        let pending=Promise.resolve(),disposed=false;
+        const dispose=view.dispose;
+        view.dispose=()=>{disposed=true;dispose()};
+        view.loadDirectionalPage=number=>{
+          const candidates=pages.get(number);
+          if(!candidates)return Promise.resolve([]);
+          pages.delete(number);
+          const load=pending.then(async()=>{
+            if(disposed)return [];
+            const {glyphs}=await invoke('inline_glyphs',{buildId:result.build_id,page:number});
+            return disposed?[]:bindBidiPage(view.inlineIndex,sources,document,candidates,glyphs);
+          }).catch(()=>[]);
+          pending=load;
+          return load;
+        };
+        const visiblePoints=[savedSelection?.caret,savedSelection?.range?.anchor,savedSelection?.range?.head]
+          .filter(point=>point?.entry.rows.some(row=>row.clusters));
+        const history=configuration.historySelection;
+        const historyOffsets=history?[history.anchor,history.head]:[];
+        const priority=new Set([1]);
+        for(const [page,candidates] of pages){
+          if(candidates.some(({file,flow})=>
+            policy?.file===file&&(
+              policy.start===flow.range[0]&&policy.text===flow.text||
+              policy.secondStart===flow.range[0]&&policy.second===flow.text
+            )||history?.file===file&&historyOffsets.some(offset=>flow.range[0]<=offset&&offset<=flow.range[1])||
+              draftRecoveries.some(draft=>draft.file===file&&draft.start===flow.range[0]&&draft.text===flow.text)||
+              visiblePoints.some(({entry})=>file===entry.file&&flow.range[0]===entry.start&&
+              flow.range[1]===entry.end&&flow.text===entry.text)))priority.add(page);
+        }
+        for(const page of priority)await view.loadDirectionalPage(page);
+      }
+    }
+    const recoveryEntries=new Set(),recoveryPages=new Set();
+    for(const recovery of draftRecoveries){
+      const entry=findDraftRecoveryEntry(view,recovery);
+      if(!entry||recoveryEntries.has(entry))throw Error(draftRecoveryMatchFailure);
+      recoveryEntries.add(entry);
+      recoveryPages.add(entry.page);
+    }
+    if(view.lazy)for(const page of recoveryPages)await view.ensurePage(page);
     if(policy?.deleteEndPage&&policy.text.trim()){
       view.verifiedInlineDeletion=exactPdfParagraph(view.inlineIndex,policy.file,policy.start,policy.text);
       if(!view.verifiedInlineDeletion)
@@ -893,7 +928,9 @@ async function prepareResult(result,workerStartup,sources=state.sources,policy=n
       await view.ensurePage(view.verifiedContinuation?.entry.page??view.verifiedParagraphSplit?.entry.page??view.caretAfterDeletion?.entry.page??view.verifiedInlineDeletion?.entry.page??target?.page??Math.min(policy.page,view.pageCount));
     }
   }catch(error){
-    view.dispose();await view.pdf.destroy();throw error;
+    try{view.dispose()}catch{}
+    try{await view.pdf.destroy()}catch{}
+    throw error;
   }
   return view;
 }
@@ -911,12 +948,36 @@ function compileFailureFeedback(error,canceled,hasPreview){
 function publishPrepared(prepared,result,{preserveAnchor=false}={}){
   clearPdfTextRange();
   preliminary?.clear();
-  const previous=state.pdf;
+  const previous=state.pdf,previousView=state.view;
+  const {scroller}=surfaceElements;
+  const position={anchor:null,top:scroller.scrollTop,left:scroller.scrollLeft};
+  prepared.result={...result,pdf:[]};prepared.mode=state.mode;
+  let binding=false;
+  try{
+    publishPDFView(prepared,surfaceElements,{preserveAnchor});
+    binding=true;
+    canvas.bind(prepared);
+  }catch(error){
+    try{
+      if(previousView)returnPDFView(previousView,surfaceElements,position);
+      else{
+        resetEmptyPreview();
+        scroller.scrollTop=position.top;scroller.scrollLeft=position.left;
+      }
+    }catch{}
+    if(binding){try{canvas.bind(previousView)}catch{}}
+    throw error;
+  }
   state.renderSerial++;state.renderAbort?.abort();
-  state.view?.dispose?.();pdfSearch.reset();
-  state.pdf=prepared.pdf;state.result={...result,pdf:[]};state.compiled=state.revision;
-  prepared.result=state.result;prepared.mode=state.mode;state.view=prepared;state.previewZooming=false;surfaceElements.pages.classList.remove('zooming');
-  publishPDFView(prepared,surfaceElements,{preserveAnchor});canvas.bind(prepared);
+  state.pdf=prepared.pdf;state.result=prepared.result;state.compiled=state.revision;
+  state.view=prepared;state.previewZooming=false;
+  try{previousView?.dispose?.()}catch(error){toast(message(error))}
+  if(previous&&previous!==prepared.pdf){
+    try{Promise.resolve(previous.destroy()).catch(error=>toast(message(error)))}catch(error){toast(message(error))}
+  }
+  state.client.pin(result.build_id).catch(error=>toast(message(error)));
+  surfaceElements.pages.classList.remove('zooming');
+  pdfSearch.reset();
   void pdfSearch.refreshFocused();
   $('fit').textContent=state.zoom?Math.round(prepared.scale*100)+'%':'Fit';
   $('log').textContent=result.log;$('banner').classList.add('hidden');
@@ -924,10 +985,6 @@ function publishPrepared(prepared,result,{preserveAnchor=false}={}){
   setupHelp.update(result.verification_eligible===false?new CompilationFailure(result.log,result.diagnostics):null);
   if(result.verification_eligible===false){$('banner').textContent='PDF compiled with unresolved diagnostics. Resolve them before visual editing or export.';$('banner').classList.remove('hidden')}
   status((dirty()?'Unsaved':'Saved')+' · '+result.engine);
-  if(previous&&previous!==prepared.pdf){
-    try{Promise.resolve(previous.destroy()).catch(error=>toast(message(error)))}catch(error){toast(message(error))}
-  }
-  state.client.pin(result.build_id).catch(error=>toast(message(error)));
 }
 function publishParkedPreview(session,target,prepared,result){
   const previous=target.pdf;
@@ -950,25 +1007,46 @@ function publishParkedPreview(session,target,prepared,result){
 
 async function compile(reason='manual'){
   if(closingTabs||!state.project)return;clearTimeout(state.compileTimer);
-  if(state.composing||state.saving||state.opening||state.mutating)return;
+  if(state.saving||state.opening||state.mutating)return;
+  if(state.composing){
+    if(reason==='manual'){state.pending='manual';updateControls()}
+    return;
+  }
   if(reason==='auto'&&!$('auto').checked)return;
+  if(reason==='manual'&&!state.busy&&state.pending==='manual'){
+    state.pending=false;updateControls();
+  }
   let selection=null,focusAfterClose;
+  let recoveringDrafts=[];
   if(inlineEditContext){
     if(reason!=='manual')return;
-    if(hasInlineDrafts()){
-      await finishInlineEdit({verify:true,keepFocus:true});
+    const composing=[...inlineSessions].find(context=>context.composing);
+    if(composing){
+      composing.compileAfterComposition={client:state.client,epoch:state.buildEpoch};
+      updateControls();
       return;
     }
-    selection=capturePdfSelection();
-    const originalFocus=document.activeElement;
-    for(const context of inlineSessions)closeInlineEdit(context);
-    if(selection&&document.activeElement===originalFocus)originalFocus.blur();
-    focusAfterClose=document.activeElement;
+    if(hasInlineDrafts()){
+      recoveringDrafts=[...inlineSessions];
+      if(!canRefreshInlineDrafts(recoveringDrafts)){
+        await finishInlineEdit({verify:true,keepFocus:true});
+        return;
+      }
+    }else{
+      selection=capturePdfSelection();
+      const originalFocus=document.activeElement;
+      for(const context of inlineSessions)closeInlineEdit(context);
+      if(selection&&document.activeElement===originalFocus)originalFocus.blur();
+      focusAfterClose=document.activeElement;
+    }
   }
   if(!state.compileApproved&&reason!=='manual')return;
   if(reason==='manual')state.compileApproved=true;
   if(state.busy){if(reason==='manual'||!state.pending)state.pending=reason;return}
   const client=state.client,epoch=state.buildEpoch;
+  const recovering=recoveringDrafts.length>0;
+  const ownsDrafts=()=>recovering?canRefreshInlineDrafts(recoveringDrafts):!inlineEditContext;
+  const recoveringComposition=()=>recoveringDrafts.find(context=>inlineSessions.has(context)&&context.composing);
   const trace=diagnostics.begin(reason==='manual'?'compile-manual':'compile-auto');
   try{await client.flush();trace?.mark('sync-flushed')}catch(error){
     if(state.client!==client){trace?.finish('superseded');return}
@@ -976,8 +1054,18 @@ async function compile(reason='manual'){
   }
   // Flushing yields to project/trust, cancellation, history and save actions.
   // A request made for the old client must never compile the newly opened one.
-  if(state.client!==client||state.buildEpoch!==epoch||state.opening||state.saving||state.mutating||state.composing||
-    inlineEditContext||!state.compileApproved||reason==='auto'&&!$('auto').checked){trace?.finish('superseded');return}
+  if(state.client!==client||state.buildEpoch!==epoch||state.opening||state.saving||state.mutating||
+    !ownsDrafts()||
+    !state.compileApproved||reason==='auto'&&!$('auto').checked){trace?.finish('superseded');return}
+  const composingDraft=recoveringComposition();
+  if(composingDraft){
+    composingDraft.compileAfterComposition={client,epoch};
+    updateControls();trace?.finish('superseded');return;
+  }
+  if(state.composing){
+    if(reason==='manual'){state.pending='manual';updateControls()}
+    trace?.finish('superseded');return;
+  }
   if(state.busy){trace?.finish('superseded');if(reason==='manual'||!state.pending)state.pending=reason;return}
   const session=projectSessions.active;
   if(!session||session.client!==client){trace?.finish('superseded');return}
@@ -985,7 +1073,8 @@ async function compile(reason='manual'){
   const history=pdfHistorySelection;
   const historySelection=history?.client===client&&history.identity===sessionIdentity(state)&&
     !history.controller.signal.aborted?history.source:null;
-  const configuration={...previewConfiguration(),historySelection};
+  const draftRecoveries=recoveringDrafts.map(context=>context.previewRecovery);
+  const configuration={...previewConfiguration(),historySelection,draftRecoveries};
   const {main}=configuration,engine=state.engine;
   let settled;
   const done=new Promise(resolve=>{settled=resolve});
@@ -1003,9 +1092,15 @@ async function compile(reason='manual'){
       window.addEventListener('blur',cancel,{signal});
     }
   }
+  let interruptedByComposition=false;
   const getIdentity=()=>{
     const destination=target(),snapshot=client.snapshot;
-    return session.previewJob===job&&!job.cancelled&&destination&&
+    if(session.previewJob!==job||job.cancelled||!destination)return null;
+    if(destination.composing||(destination===state&&recoveringComposition())){
+      interruptedByComposition=true;
+      return null;
+    }
+    return (destination!==state||ownsDrafts())&&!client.pending&&!client.error&&
       destination.revision===revision&&snapshot.revision===revision&&
       snapshot.main===main&&snapshot.engine===engine?identity:null;
   };
@@ -1020,12 +1115,12 @@ async function compile(reason='manual'){
         },
         prepare:result=>prepareResult(result,workerStartup,sources,null,configuration,
           selectionAbort.signal.aborted?null:selection),
-        policy:null,verify:result=>client.verify(result.build_id),trace});
+        policy:null,requireVerified:recovering,verify:result=>client.verify(result.build_id),trace});
     prepared=candidate.prepared;
     if(getIdentity()!==identity)throw new StaleCandidate();
     const destination=target();
     if(destination===state){
-      publishPrepared(prepared,candidate.result,{preserveAnchor:!!selection&&!selectionAbort.signal.aborted});
+      publishPrepared(prepared,candidate.result,{preserveAnchor:recovering||!!selection&&!selectionAbort.signal.aborted});
       const view=state.view;
       published=view;
       state.compileFeedback=compiledFeedback(candidate.result,view.pageCount);
@@ -1039,6 +1134,15 @@ async function compile(reason='manual'){
     if(prepared?.pdf&&prepared.pdf===destination?.pdf)destination.compiled=-1;
     trace?.finish(performanceOutcome(error));
     if(destination===state){
+      if(client.error)return;
+      if(interruptedByComposition&&!job.cancelled&&state.client===client&&state.buildEpoch===epoch){
+        if(reason==='manual'){
+          const draft=recoveringComposition();
+          if(draft)draft.compileAfterComposition={client,epoch};
+          else state.pending='manual';
+        }else if(!state.composing)scheduleCompile();
+        return;
+      }
       if(prepared?.pdf&&prepared.pdf===state.pdf){try{canvas.clear()}catch{}}
       if(job.cancelled||destination.revision===revision){
         state.compileFeedback=compileFailureFeedback(error,job.cancelled,!!state.pdf);
@@ -1081,25 +1185,40 @@ async function compile(reason='manual'){
   }
 }
 function finishJob(){
-  state.busy=false;updateControls();
-  if(state.pending){
-    const reason=state.pending,client=state.client,epoch=state.buildEpoch;state.pending=false;
-    if(reason==='manual')setTimeout(()=>{if(state.client===client&&state.buildEpoch===epoch)compile()},0);
-    else scheduleCompile();
+  state.busy=false;
+  queueRecoveredInlineDrafts();
+  if(state.pending&&!state.composing){
+    if(state.pending==='manual'){
+      const request={client:state.client,epoch:state.buildEpoch};
+      setTimeout(()=>{
+        if(!ownsDeferredCompile(request)||state.pending!=='manual'||state.busy||state.composing)return;
+        state.pending=false;updateControls();
+        void compile();
+      },0);
+    }else{state.pending=false;scheduleCompile()}
   }
+  updateControls();
 }
 async function commitSources(sources,{file=state.file,policy=null,operation=null,expectedIdentity=sessionIdentity(state),trace=null,historySelection,historyDestination=null}={}){
   if(!fresh()||sessionIdentity(state)!==expectedIdentity)return toast('Compile the latest source before applying this edit.');
   const client=state.client,baseRevision=client.snapshot.revision;
+  const baselineBuildId=state.result.build_id,previousPageCount=state.view.pageCount;
+  const compositionEpoch=sourceCompositionEpoch;
+  // A source composition can begin before Monaco reports changed bytes.
+  // A native source write can also be pending before its revision is published.
+  const getIdentity=()=>state.client===client&&!state.opening&&!state.composing&&
+    sourceCompositionEpoch===compositionEpoch&&!client.pending&&!client.error&&!client.unresolvedSourceIntent&&
+    client.snapshot.revision===baseRevision&&state.result?.build_id===baselineBuildId?
+    sessionIdentity(state):null;
   let nativeCandidate=null,prepared=null,committed=false,commitAttempted=false;
   state.busy=true;state.cancelRequested=false;clearTimeout(state.compileTimer);updateControls();
   try{
-    nativeCandidate=await client.prepare(sources,state.result.build_id,operation);
+    nativeCandidate=await client.prepare(sources,baselineBuildId,operation);
     trace?.mark('native-prepared');
-    const candidate=await stageCandidate({revision:nativeCandidate.revision,identity:expectedIdentity,getIdentity:()=>sessionIdentity(state),
-      compile:()=>client.compile(nativeCandidate.token),prepare:result=>prepareResult(result,null,sources,policy),policy,previousPageCount:state.view.pageCount,requireVerified:true,verify:result=>client.verify(result.build_id),trace});
+    const candidate=await stageCandidate({revision:nativeCandidate.revision,identity:expectedIdentity,getIdentity,
+      compile:()=>client.compile(nativeCandidate.token),prepare:result=>prepareResult(result,null,sources,policy),policy,previousPageCount,requireVerified:true,verify:result=>client.verify(result.build_id),trace});
     prepared=candidate.prepared;
-    if(sessionIdentity(state)!==expectedIdentity)throw new StaleCandidate();
+    if(getIdentity()!==expectedIdentity)throw new StaleCandidate();
     state.mutating=true;editorReadOnly();updateControls();
     let history;
     if(historySelection!==undefined){
@@ -1110,6 +1229,7 @@ async function commitSources(sources,{file=state.file,policy=null,operation=null
       history={before:historySelection?{...historySelection,secondary:[]}:null,
         after:after?{...after,secondary:[]}:null};
     }
+    if(getIdentity()!==expectedIdentity)throw new StaleCandidate();
     commitAttempted=true;
     await client.commit(nativeCandidate.token,candidate.result.build_id,history);
     committed=true;
@@ -1238,7 +1358,9 @@ async function textOperation(selection,{dx,dy,content,literalEdits,spacingEdits,
       try{canvas.clear()}catch{}
       error=new CommittedPresentationFailure(error);showFailure(error);
     }
-    trace?.finish(performanceOutcome(error));toast(message(error));return false;
+    trace?.finish(performanceOutcome(error));
+    if(inlinePolicy&&(error instanceof CommittedPresentationFailure||error instanceof CommitStatusUnknown))throw error;
+    toast(message(error));return false;
   }
 }
 async function reorderText(selection,{line,before,wholeParagraph=false}){
@@ -1553,10 +1675,66 @@ async function restorePdfHistorySelection(){
 
 function isPdfSelectionOnly(entry){return !!(entry.multiPage||entry.readOnly)}
 function inlineDirty(context){
-  return !!(context.pendingJoin||context.pendingSplit||context.pendingContinuation||context.pendingAdjacentDelete||context.surface.value!==context.entry.text);
+  return !!(context.previewRecovery||context.pendingJoin||context.pendingSplit||context.pendingContinuation||context.pendingAdjacentDelete||context.surface.value!==context.entry.text);
 }
 function hasInlineDrafts(){
   return !!inlineTransaction||[...inlineSessions].some(context=>context.composing||inlineDirty(context));
+}
+function rememberDraftRecovery(context,text,start=context.entry.start){
+  const {file}=context.entry;
+  context.previewRecovery={client:state.client,revision:state.revision,file,start,
+    source:state.sources[file],text};
+}
+function rawSourceIndex(source,offset){
+  let index=offset+(source.startsWith('\uFEFF')?1:0);
+  for(const match of source.matchAll(/\r\n/gu)){
+    if(match.index>=index)break;
+    index++;
+  }
+  return index;
+}
+function unchangedSiblingStart(entry,edited,source){
+  const before=entry.expected_source;
+  if(before===source)return entry.start;
+  if(!edited||edited.file!==entry.file||edited.expected_source!==before||typeof source!=='string')return null;
+  if(entry.start<edited.end&&entry.end>edited.start)return null;
+  // The committed plain edit must leave both sides of its original passage
+  // byte-for-byte intact. The following passage moves by the editor offset delta.
+  const prefix=before.slice(0,rawSourceIndex(before,edited.start));
+  const suffix=before.slice(rawSourceIndex(before,edited.end));
+  if(source.length<prefix.length+suffix.length||!source.startsWith(prefix)||!source.endsWith(suffix))return null;
+  return entry.end<=edited.start?entry.start:entry.start+editorText(source).length-editorText(before).length;
+}
+function retainUnchangedSiblingDrafts(context,error,edited){
+  for(const sibling of inlineSessions){
+    if(sibling===context)continue;
+    const {entry,surface}=sibling;
+    if(isPdfSelectionOnly(entry)||surface.value===entry.text||
+        sibling.composing||sibling.previewRecovery||sibling.pendingJoin||sibling.pendingSplit||
+        sibling.pendingPlainSplit||sibling.pendingSoftBreak||sibling.pendingContinuation||
+        sibling.pendingAdjacentDelete||sibling.pendingPlainDelete||sibling.pendingReplacement)continue;
+    const start=unchangedSiblingStart(entry,edited,state.sources[entry.file]);
+    if(start===null)continue;
+    rememberDraftRecovery(sibling,entry.text,start);
+    sibling.error=message(error);
+  }
+}
+function handleInlinePublicationFailure(context,error,submitted,plainText=null){
+  if(error instanceof CommittedPresentationFailure){
+    context.pendingAdjacentDelete=null;
+    if(!context.composing&&context.surface.value===submitted){
+      // The native history already owns this edit. Release its draft so an
+      // ordinary Compile can refresh the preview from the committed source.
+      closeInlineEdit(context);
+    }else{
+      if(plainText)rememberDraftRecovery(context,plainText);
+      context.error=message(error);
+    }
+    retainUnchangedSiblingDrafts(context,error,plainText?context.entry:null);
+    return false;
+  }
+  context.error=message(error);
+  return false;
 }
 document.addEventListener('selectionchange',()=>{
   if(!inlineEditContext)return;
@@ -1729,12 +1907,16 @@ function openInlineEdit(line,page,x,{extend=false,drag=false,word=false,vertical
         context.composing=false;
         context.trustedEmptyCompositionInput=false;
         if(!ownsInput())releaseInput();
+        const request=context.compileAfterComposition;
+        context.compileAfterComposition=null;
+        const resume=ownsDeferredCompile(request);
         const original=context.compositionSelection;
         context.compositionSelection=null;
         if(context.virtualComposition){
           context.virtualComposition=false;
           restoreVirtualDraft();
           updateControls();
+          if(resume)return compile();
           return;
         }
         if(original&&original.entry===context.entry&&original.identity===sessionIdentity(state)&&
@@ -1752,6 +1934,7 @@ function openInlineEdit(line,page,x,{extend=false,drag=false,word=false,vertical
           }
         }
         surface.refresh();
+        if(resume){updateControls();return compile()}
         if(!inlineDirty(context)&&!context.inFlight&&document.activeElement!==node){
           closeInlineEdit(context);
           return;
@@ -2289,6 +2472,7 @@ async function commitAdjacentPdfDelete(context,automatic){
     const next=view.inlineIndex?.bySource.get(entry.file)?.get(entry.start);
     return next?.text===deletion.text?{entry:next,selection:collapsedSelection(deletion.displayRange.start)}:null;
   };
+  const draft=context.surface.value;
   context.inFlight=true;
   inlineTransaction=(async()=>{
     if(!await textOperation(deletion.selection,{content:deletion.joined,plain:true,
@@ -2322,7 +2506,9 @@ async function commitAdjacentPdfDelete(context,automatic){
       }
     }
     return true;
-  })().finally(()=>{inlineTransaction=null;context.inFlight=false;updateControls()});
+  })().catch(error=>handleInlinePublicationFailure(context,error,draft)).finally(()=>{
+    inlineTransaction=null;context.inFlight=false;updateControls();
+  });
   return inlineTransaction;
 }
 
@@ -2536,6 +2722,7 @@ function inlineKeydown(event,context){
 
 function queueInlineEdit(context){
   if(!inlineSessions.has(context))return;
+  if(context.previewRecovery&&!restoreDraftFromPreview(context)){updateControls();return}
   context.error='';updateControls();
   clearTimeout(context.timer);
   context.timer=null;
@@ -2592,6 +2779,39 @@ function restoreInlineCaret(context, original, editAt, target, targetAt, operati
   if(!active)previousFocus?.focus?.({preventScroll:true});
 }
 
+function currentDraftRecovery(context){
+  const recovery=context.previewRecovery;
+  return recovery&&recovery.client===state.client&&recovery.revision===state.revision&&
+    recovery.source===state.sources[recovery.file]?recovery:null;
+}
+function canRefreshInlineDrafts(contexts){
+  return state.compiled!==state.revision&&contexts.length===inlineSessions.size&&
+    contexts.every(context=>inlineSessions.has(context)&&currentDraftRecovery(context));
+}
+function queueRecoveredInlineDrafts(){
+  if(!fresh())return;
+  for(const context of inlineSessions){
+    if(context.previewRecovery)queueInlineEdit(context);
+  }
+}
+const draftRecoveryMatchFailure='The refreshed PDF could not match this passage. Your additional draft is still available to copy.';
+function findDraftRecoveryEntry(view,recovery){
+  const entry=view?.inlineIndex?.bySource.get(recovery.file)?.get(recovery.start);
+  return entry&&entry.text===recovery.text&&entry.expected_source===recovery.source&&
+    !isPdfSelectionOnly(entry)&&view.pages.some(page=>page.number===entry.page)?entry:null;
+}
+function restoreDraftFromPreview(context){
+  const recovery=currentDraftRecovery(context);
+  if(!recovery||context.composing||!fresh())return false;
+  const entry=findDraftRecoveryEntry(state.view,recovery);
+  if(!entry||[...inlineSessions].some(other=>other!==context&&other.entry===entry)){
+    context.error=draftRecoveryMatchFailure;
+    return false;
+  }
+  rebindInlineContext(context,entry.start,entry.text);
+  context.previewRecovery=null;
+  return true;
+}
 function rebindInlineContext(context,start,text){
   const next=state.view.inlineIndex?.bySource.get(context.entry.file)?.get(start);
   if(!next||next.text!==text){
@@ -2601,6 +2821,16 @@ function rebindInlineContext(context,start,text){
   const {surface}=context,page=state.view.pages.find(p=>p.number===next.page);
   const previous=context.entry;
   context.entry=next;
+  if(context.historyBefore?.entry===previous){
+    const selection=context.historyBefore.selection;
+    if(selection&&previous.content===next.content&&previous.text===next.text){
+      const shift=next.start-previous.start;
+      context.historyBefore={entry:next,selection:{...selection,
+        anchor:selection.anchor+shift,head:selection.head+shift}};
+    }else{
+      context.historyBefore=null;
+    }
+  }
   if(context.compositionSelection?.entry===previous&&previous.text===next.text)
     context.compositionSelection={...context.compositionSelection,entry:next,identity:sessionIdentity(state)};
   const pending=context.pendingReplacement;
@@ -2636,7 +2866,7 @@ async function flushInlineEdit(context,format=null,{automatic=false,splitAt=null
   // older drafts are being compiled and independently verified.
   while(inlineTransaction)await inlineTransaction;
   if(!inlineSessions.has(context))return true;
-  if(context.composing)return false;
+  if(context.composing||context.previewRecovery)return false;
   if(context.pendingAdjacentDelete)return commitAdjacentPdfDelete(context,automatic);
   const entry=context.entry,draft=context.surface.value;
   const pendingSplit=context.pendingSplit,pendingJoin=context.pendingJoin,paragraphSplit=context.pendingPlainSplit;
@@ -2752,6 +2982,10 @@ async function flushInlineEdit(context,format=null,{automatic=false,splitAt=null
     const next=view.inlineIndex?.bySource.get(entry.file)?.get(entry.start);
     return next?.text===text?{entry:next,selection:afterSelection}:null;
   };
+  // An exact edit can use the same recovery path when its proof still
+  // describes the entire surviving passage at the original source start.
+  const recoveryText=!format&&policy.kind==='inline-text'&&
+    (!exact||exact.joined===text&&!policy.emptyPlainParagraph)?text:null;
   context.inFlight=true;
   inlineTransaction=(async()=>{
     if(!await textOperation(continuation?.selection||paragraphSplit?.selection||exact?.selection||join?.selection||entry,{
@@ -2816,11 +3050,19 @@ async function flushInlineEdit(context,format=null,{automatic=false,splitAt=null
       restoreInlineCaret(context,caretBase,caretBaseOffset,target,target.offset+continuationBody.length,'new passage',{deferred});
     }
     return !inlineSessions.has(context)||context.entry!==entry;
-  })().catch(error=>{context.error=message(error);return false}).finally(()=>{
+  })().catch(error=>{
+    if(error instanceof CommittedPresentationFailure&&exact&&recoveryText){
+      context.historyBefore=null;
+      if(context.pendingPlainDelete===pendingDelete)context.pendingPlainDelete=null;
+      if(context.pendingReplacement===pendingReplacement)context.pendingReplacement=null;
+      if(context.cutDraft===text)context.cutDraft=null;
+    }
+    return handleInlinePublicationFailure(context,error,draft,recoveryText);
+  }).finally(()=>{
     inlineTransaction=null;context.inFlight=false;updateControls();
     if(!inlineSessions.has(context))return;
     const latest=context.surface.value;
-    if(inlineDirty(context)&&(!context.error||latest!==draft))queueInlineEdit(context);
+    if(inlineDirty(context)&&(!context.error||latest!==draft&&fresh()))queueInlineEdit(context);
     else if(!context.error&&document.activeElement!==context.surface.element)closeInlineEdit(context);
   });
   return inlineTransaction;
@@ -2874,10 +3116,17 @@ model.undo=()=>undo();model.redo=()=>undo(true);
 editor.addAction({id:'texloom.undo',label:'Undo',precondition:'texloomCanUndo',contextMenuGroupId:'1_modification',contextMenuOrder:1,run:()=>undo()});
 editor.addAction({id:'texloom.redo',label:'Redo',precondition:'texloomCanRedo',contextMenuGroupId:'1_modification',contextMenuOrder:2,run:()=>undo(true)});
 editor.onDidCompositionStart(()=>{
-  if(!state.composing)state.typingGroup++;
+  if(!state.composing){
+    state.typingGroup++;
+    sourceCompositionEpoch++;
+  }
   preliminary?.clear();state.composing=true;state.lastHistory=0;canvas.clear();updateControls();
 });
-editor.onDidCompositionEnd(()=>{state.composing=false;state.lastHistory=0;scheduleCompile();updateControls()});
+editor.onDidCompositionEnd(()=>{
+  state.composing=false;state.lastHistory=0;
+  if(!state.busy&&state.pending)finishJob();
+  else{scheduleCompile();updateControls()}
+});
 editor.onDidChangeCursorPosition(()=>{const position=editor.getPosition();$('cursor').textContent='Ln '+position.lineNumber+', Col '+position.column});
 function sendSelection(selections=editor.getSelections()){
   if(state.suppress||!state.client||state.opening||state.mutating||state.client.error)return;

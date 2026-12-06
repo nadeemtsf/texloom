@@ -67,6 +67,15 @@ pub struct CommitRequest {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[cfg_attr(feature = "typegen", derive(ts_rs::TS))]
+pub struct CommitStatusRequest {
+    pub project_id: String,
+    pub token: String,
+    pub build_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "typegen", derive(ts_rs::TS))]
 pub struct VisualSelectionRequest {
