@@ -68,9 +68,12 @@ export class CanvasController {
           e.preventDefault();
           if(e.button!==0||e.pointerType!=='mouse'||!unmodified(e))plainClicks=0;
           if(e.button===0&&e.pointerType==='mouse'&&!e.ctrlKey&&!e.metaKey&&this.view===view){
-            this.beginInlineSelection(e,line,page,view,hit,released=>{
+            const handled=this.beginInlineSelection(e,line,page,view,hit,released=>{
               plainClicks=released&&unmodified(e)&&unmodified(released)?plainClicks+1:0;
             });
+            // A refused plain click still moves focus to its destination.
+            // Otherwise typing would continue in the previously active draft.
+            if(!handled&&unmodified(e))hit.focus({preventScroll:true});
           }
         };
         hit.onclick=e=>{
@@ -119,7 +122,7 @@ export class CanvasController {
     const {pointerId,clientX,clientY}=event,{shell}=page;
     const x=(clientX-shell.getBoundingClientRect().left)/view.scale;
     const select=this.inlineEdit(line,page,x,{extend:event.shiftKey,drag:true});
-    if(typeof select!=='function'){recordClick();return}
+    if(typeof select!=='function'){recordClick();return select===true}
     const scroller=shell.closest?.('#preview-scroll');
     const animation=this.eventWindow;
     let moved=false,lastPoint=null,frame=null;
@@ -187,6 +190,7 @@ export class CanvasController {
     for(const [name,handler] of listeners)shell.addEventListener(name,handler);
     // Capture on the hit so Chromium keeps the click target on the line.
     hit.setPointerCapture(pointerId);
+    return true;
   }
   position(el,r,scale){Object.assign(el.style,{left:r.x*scale+'px',top:r.y*scale+'px',width:Math.max(3,r.width*scale)+'px',height:Math.max(8,r.height*scale)+'px'})}
   fresh(){const s=this.getSession();return !!this.view&&s.result?.verification_eligible!==false&&!s.previewZooming&&!s.busy&&s.revision===s.compiled&&!s.client?.pending&&!s.client?.error&&!s.mutating&&!s.composing&&!s.opening}

@@ -105,6 +105,32 @@ test('Ctrl-click on a typeset line routes to source navigation without creating 
  assert.equal(navigations.length,1);
 });
 
+test('a refused ordinary PDF line click moves focus without starting an editor or gesture',()=>{
+ const t=setup({mode:'inline'}),shell=new Element();
+ shell.append=()=>{};
+ shell.getBoundingClientRect=()=>({left:0,top:0});
+ const line={text:'Repeated source',x:20,y:60,width:100,height:12};
+ const page={shell,lines:[line],number:3};
+ const navigations=[];
+ t.c.revealSource=(...args)=>navigations.push(args);
+ t.c.inlineEdit=()=>undefined;
+ t.c.bindPage(t.c.view,page);
+ const hit=t.generated[0],down={...t.event,pointerType:'mouse',clientX:30};
+ hit.onpointerdown(down);
+ assert.deepEqual(hit.focused,{preventScroll:true});
+ assert.equal(hit.capture,undefined);
+ assert.equal(t.c.cancelGesture,null);
+ assert.deepEqual(navigations,[]);
+
+ for(const modifier of ['ctrlKey','metaKey','shiftKey','altKey']){
+   hit.focused=undefined;
+   hit.onpointerdown({...down,[modifier]:true});
+   assert.equal(hit.focused,undefined);
+ }
+ hit.onclick({...down,detail:1,ctrlKey:true});
+ assert.deepEqual(navigations,[[line,page,30]]);
+});
+
 test('dragging PDF text uses document coordinates, keeps the anchor and suppresses the release click',()=>{
  const t=setup({mode:'inline',scale:2}),shell=new Element();
  shell.append=()=>{};
