@@ -30,6 +30,12 @@ impl PreparedSourceEdit {
     pub(super) fn file(&self) -> &str {
         &self.file
     }
+    pub(super) fn change_map<'a>(&'a self, before: &'a str) -> Option<position::ChangeMap<'a>> {
+        let [FileChange::Edit { edits, .. }] = self.forward.files.as_slice() else {
+            return None;
+        };
+        Some(position::ChangeMap::from_prepared(before, &self.text, edits))
+    }
     pub fn recovery_patch(&self) -> Patch {
         Patch {
             base: self.base,
@@ -98,9 +104,7 @@ impl Session {
         let revision = self.next_revision()?;
         let after_selection = self.selection.as_ref().and_then(|selection| {
             if selection.file == prepared.file {
-                let FileChange::Edit { edits, .. } = &prepared.forward.files[0] else { return None; };
-                position::ChangeMap::from_prepared(self.sources.get(&prepared.file)?, &prepared.text, edits)
-                    .map_selection(selection)
+                prepared.change_map(self.sources.get(&prepared.file)?)?.map_selection(selection)
             } else {
                 validate_selection(&self.sources, selection).ok().map(|_| selection.clone())
             }

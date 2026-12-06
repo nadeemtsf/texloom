@@ -774,6 +774,7 @@ fn mapped_point_endpoints_do_not_preserve_replaced_entity_or_range_identity() {
     let right = s
         .source_anchor("main.tex", point(source, start + 6), Affinity::Before)
         .unwrap();
+    let selection = s.source_selection(&selected(start, start + 6)).unwrap();
     let edit = replacement(source, start..start + 6, "other!");
     let map = ChangeMap::new(source, &[edit.clone()]).unwrap();
     assert!(map
@@ -781,6 +782,7 @@ fn mapped_point_endpoints_do_not_preserve_replaced_entity_or_range_identity() {
         .unwrap()
         .is_none());
     let receipt = tracked_edit(&mut s, "main.tex", vec![edit]);
+    assert!(receipt.map_selection(&selection).unwrap().is_none());
     assert_eq!(
         s.resolve_source_anchor(&receipt.map_anchor(&left).unwrap().unwrap())
             .unwrap()
@@ -797,6 +799,82 @@ fn mapped_point_endpoints_do_not_preserve_replaced_entity_or_range_identity() {
         s.plan_source_intent(SourceIntent::DeleteParagraphContent { target: entity }),
         Err(PlanError::Source(EditError::StaleRevision))
     ));
+}
+
+#[test]
+fn source_selection_receipt_preserves_direction_and_invalidates_a_changed_secondary_range() {
+    let source = "\u{feff}Cafe\u{301} 😀\r\nשלום\r\nשלום";
+    let mut s = state(source);
+    let repeated = "שלום";
+    let first = source.find(repeated).unwrap();
+    let second = source.rfind(repeated).unwrap();
+    let original = Selection {
+        secondary: vec![(first, first + repeated.len())],
+        ..selected(second + repeated.len(), second)
+    };
+    let captured = s.source_selection(&original).unwrap();
+    assert!(s.selection().is_none());
+    s.set_selection(original.clone()).unwrap();
+
+    let added = "بين ";
+    let receipt = tracked_edit(
+        &mut s, "main.tex", vec![replacement(source, second..second, added)],
+    );
+    let mapped = receipt.map_selection(&captured).unwrap().unwrap();
+    let expected = Selection {
+        anchor: original.anchor + added.len(),
+        head: original.head + added.len(),
+        ..original.clone()
+    };
+    assert_eq!(mapped.revision(), Revision(1));
+    assert_eq!(s.resolve_source_selection(&mapped), Ok(&expected));
+    assert_eq!(s.selection(), Some(&expected));
+    assert_eq!(s.resolve_source_selection(&captured), Err(EditError::StaleRevision));
+
+    let replace_first = replacement(&s.sources()["main.tex"], first..first + repeated.len(), "آخر");
+    let next = tracked_edit(&mut s, "main.tex", vec![replace_first]);
+    assert!(next.map_selection(&mapped).unwrap().is_none());
+    assert!(s.selection().is_none());
+    assert_eq!(next.map_selection(&captured).err(), Some(EditError::StaleRevision));
+
+    assert!(s.undo().unwrap());
+    assert_eq!(s.selection(), Some(&expected));
+    assert_eq!(s.resolve_source_selection(&mapped), Err(EditError::StaleRevision));
+}
+
+#[test]
+fn source_selection_receipt_preserves_included_file_and_rejects_foreign_captures() {
+    let included = "א😀\r\nب";
+    let main = "\\documentclass{article}\n\\begin{document}\n\\input{part}\n\\end{document}";
+    let mut s = Session::new(
+        Sources::from([("main.tex".into(), main.into()), ("part.tex".into(), included.into())]),
+        Profile { main: "main.tex".into(), engine: "auto".into() },
+    ).unwrap();
+    let selection = Selection {
+        file: "part.tex".into(),
+        anchor: "א😀".len(),
+        head: "א".len(),
+        secondary: vec![],
+    };
+    let invalid = Selection { head: selection.head + 1, ..selection.clone() };
+    assert_eq!(s.source_selection(&invalid).err(), Some(EditError::InvalidBoundary));
+    let captured = s.source_selection(&selection).unwrap();
+    let foreign = Session::from_checkpoint(s.checkpoint()).unwrap();
+    let foreign_selection = foreign.source_selection(&selection).unwrap();
+    assert_eq!(foreign.resolve_source_selection(&captured), Err(EditError::ForeignSession));
+
+    let unchanged = tracked_edit(
+        &mut s, "part.tex", vec![replacement(included, selection.head..selection.anchor, "😀")],
+    );
+    let retained = unchanged.map_selection(&captured).unwrap().unwrap();
+    assert_eq!(retained.revision(), Revision(0));
+    assert_eq!(s.resolve_source_selection(&retained), Ok(&selection));
+    assert_eq!(unchanged.map_selection(&foreign_selection).err(), Some(EditError::ForeignSession));
+
+    let other_file = tracked_edit(&mut s, "main.tex", vec![replacement(main, 0..0, "% New\n")]);
+    let shifted_revision = other_file.map_selection(&retained).unwrap().unwrap();
+    assert_eq!(shifted_revision.revision(), Revision(1));
+    assert_eq!(s.resolve_source_selection(&shifted_revision), Ok(&selection));
 }
 
 #[test]

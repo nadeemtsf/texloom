@@ -26,10 +26,10 @@ import {TypingRecoveryController} from './core/typing-recovery.js';
 import {CloseController} from './core/close-controller.js';
 import draftRecoveryEnabled from './draft-recovery.json';
 import {validateSelectionProbe} from './core/selection-proof.js';
-import {bidiCaretAtOffset,bidiCaretAtX,moveBidiCaret} from './core/bidi-geometry.js';
+import {bidiCaretAtX,moveBidiCaret} from './core/bidi-geometry.js';
 import {bindBidiPage,buildInlineIndex,findBidiCandidates,findInlineFlow,findSplitBullet,insertedAtInlineChange,isRTLLine,adjacentBulletJoin} from './core/inline-text.js';
 import {InlineSurface,inlineSelectionMark} from './core/inline-surface.js';
-import {exactPdfParagraph,exactPdfParagraphSplit,extendPlainParagraphDelete,generatedSourceUseAtRow,inlineRangeParts,literalPdfHistoryRange,moveRangeHead,moveRangeRow,moveRangeWord,planAdjacentPdfDelete,planPlainParagraphChange,planPlainParagraphDelete,rangePointAtRow,reprojectRangePoint,sourceCaretForPdfPoint,tailPdfParagraph} from './core/inline-range.js';
+import {currentRangeCaret,exactPdfParagraph,exactPdfParagraphSplit,extendPlainParagraphDelete,generatedSourceUseAtRow,inlineRangeParts,literalPdfHistoryRange,moveRangeHead,moveRangeRow,moveRangeWord,planAdjacentPdfDelete,planPlainParagraphChange,planPlainParagraphDelete,rangePointAtRow,reprojectRangePoint,sourceCaretForPdfPoint,tailPdfParagraph} from './core/inline-range.js';
 import {createWorkspaceInvoke} from './core/workspace-protocol.js';
 import {ProjectControls,renderProjectRecents} from './core/project-controls.js';
 import {HomeLauncher} from './core/home-launcher.js';
@@ -845,13 +845,16 @@ async function prepareResult(result,workerStartup,sources=state.sources,policy=n
       };
       const visiblePoints=[savedSelection?.caret,savedSelection?.range?.anchor,savedSelection?.range?.head]
         .filter(point=>point?.entry.rows.some(row=>row.clusters));
+      const history=configuration.historySelection;
+      const historyOffsets=history?[history.anchor,history.head]:[];
       const priority=new Set([1]);
       for(const [page,candidates] of pages){
         if(candidates.some(({file,flow})=>
           policy?.file===file&&(
             policy.start===flow.range[0]&&policy.text===flow.text||
             policy.secondStart===flow.range[0]&&policy.second===flow.text
-          )||visiblePoints.some(({entry})=>file===entry.file&&flow.range[0]===entry.start&&
+          )||history?.file===file&&historyOffsets.some(offset=>flow.range[0]<=offset&&offset<=flow.range[1])||
+            visiblePoints.some(({entry})=>file===entry.file&&flow.range[0]===entry.start&&
             flow.range[1]===entry.end&&flow.text===entry.text)))priority.add(page);
       }
       for(const page of priority)await view.loadDirectionalPage(page);
@@ -978,7 +981,11 @@ async function compile(reason='manual'){
   if(state.busy){trace?.finish('superseded');if(reason==='manual'||!state.pending)state.pending=reason;return}
   const session=projectSessions.active;
   if(!session||session.client!==client){trace?.finish('superseded');return}
-  const revision=state.revision, sources={...state.sources}, configuration=previewConfiguration();
+  const revision=state.revision,sources={...state.sources};
+  const history=pdfHistorySelection;
+  const historySelection=history?.client===client&&history.identity===sessionIdentity(state)&&
+    !history.controller.signal.aborted?history.source:null;
+  const configuration={...previewConfiguration(),historySelection};
   const {main}=configuration,engine=state.engine;
   let settled;
   const done=new Promise(resolve=>{settled=resolve});
@@ -1511,7 +1518,7 @@ async function restorePdfHistorySelection(){
     if(anchor.entry!==head.entry||anchor.entry.multiPage){
       paintPdfTextRange(context,anchor,head,saved.range);
     }else{
-      context.surface.select(head.offset,head.row,anchor.offset);
+      context.surface.select(head.offset,head.row,anchor.offset,null,head.affinity);
       context.surface.drawSelection();
     }
   }catch{/* Keep the source selection if the view changed during repaint. */}
@@ -1973,21 +1980,14 @@ function restorePdfSelection(saved){
 
 function focusMappedPdfPoint(point,{reveal=true}={}){
   const {entry,offset}=point;
-  const contains=row=>row.start<=offset&&offset<=row.end;
-  const row=entry.rows.includes(point.row)&&contains(point.row)
-    ? point.row
-    : entry.rows.find(contains)||entry.rows.at(-1);
-  if(!row)return false;
+  const placement=currentRangeCaret(state.view?.inlineIndex,point);
+  if(!placement)return false;
+  const {row,x,affinity}=placement;
   const page=state.view.pages.find(page=>page.number===(row.line.page??entry.page));
-  if(!page)return false;
-  const column=row.offsets?.findIndex(offset=>offset>=point.offset);
-  const x=row.clusters?bidiCaretAtOffset(row.clusters,point.offset,point.affinity)?.x:row.stops[column]??row.line.x;
-  if(!Number.isFinite(x)||!openInlineEdit(row.line,page,x))return false;
-  if(inlineEditContext?.entry===point.entry){
-    const {surface}=inlineEditContext;
-    surface.select(point.offset,row,point.offset,point.column??null,point.affinity);
-    surface.drawSelection();
-  }
+  if(!page||!openInlineEdit(row.line,page,x)||inlineEditContext?.entry!==entry)return false;
+  const {surface}=inlineEditContext;
+  surface.select(offset,row,offset,point.column??null,affinity);
+  surface.drawSelection();
   if(reveal)revealInlineRow(page,row.line);
   return true;
 }

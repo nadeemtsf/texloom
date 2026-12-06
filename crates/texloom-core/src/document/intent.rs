@@ -1,5 +1,6 @@
 //! Typed candidate planning and explicit source drafts. No UI, compilation or visual commit.
 use super::{
+    position::{map_selection_ranges, SourceSelection},
     structure::{EntityReference, OperationKind, RegionKind},
     *,
 };
@@ -67,6 +68,7 @@ pub struct IntentPlan {
     kind: OperationKind,
     prepared: PreparedSourceEdit,
     required_proof: RequiredProof,
+    moved_ranges: Vec<(Range<usize>, Range<usize>)>,
 }
 
 /// Exact source ranges in visual order before and after a proposed move.
@@ -126,6 +128,56 @@ impl IntentPlan {
     pub fn source_patch(&self) -> Patch {
         self.prepared.recovery_patch()
     }
+    /// Map a captured selection to this exact candidate's source bytes.
+    /// The result is a coordinate value for the prospective source.
+    pub fn candidate_selection(
+        &self,
+        session: &Session,
+        selection: &SourceSelection,
+    ) -> EditResult<Option<Selection>> {
+        self.prepared.validate_for(session)?;
+        let selection = session.resolve_source_selection(selection)?;
+        self.map_candidate_selection(session, selection)
+    }
+
+    /// Project the live selection through this plan without applying it.
+    pub fn candidate_current_selection(&self, session: &Session) -> EditResult<Option<Selection>> {
+        self.prepared.validate_for(session)?;
+        match session.selection() {
+            Some(selection) => self.map_candidate_selection(session, selection),
+            None => Ok(None),
+        }
+    }
+
+    fn map_candidate_selection(&self, session: &Session, selection: &Selection) -> EditResult<Option<Selection>> {
+        let file = self.prepared.file();
+        if selection.file != file || !self.changed() {
+            return Ok(Some(selection.clone()));
+        }
+        let source = session.sources().get(file).ok_or_else(|| EditError::MissingFile(file.into()))?;
+        let fallback = self.prepared.change_map(source).ok_or(EditError::InvalidRange)?;
+        let mapped = map_selection_ranges(selection, |anchor, head| {
+            let (start, end) = (anchor.min(head), anchor.max(head));
+            for (before, after) in &self.moved_ranges {
+                let contained = if start == end {
+                    before.contains(&start)
+                } else {
+                    before.start <= start && end <= before.end
+                };
+                if contained {
+                    return Some((after.start + (anchor - before.start), after.start + (head - before.start)));
+                }
+                if before.start < end && start < before.end {
+                    return None;
+                }
+            }
+            fallback.map_offsets(anchor, head)
+        });
+        if let Some(selection) = &mapped {
+            super::validate_selection_text(self.prepared.text(), selection)?;
+        }
+        Ok(mapped)
+    }
     pub fn required_proof(&self) -> &RequiredProof {
         &self.required_proof
     }
@@ -137,23 +189,32 @@ impl IntentPlan {
 impl Session {
     /// Explicit source-draft lane, analogous to typing in the source editor.
     /// Callers must invalidate rendered editing capabilities, retain the last
-    /// good PDF, and journal the plan's source_patch before applying it. A
+    /// good PDF, and protect the candidate source and selection before applying it. A
     /// verified visual transaction must use its separate native approval lane.
     /// This consumes a privately constructed plan, never a raw replacement.
     pub fn apply_source_intent_draft(
         &mut self,
         plan: IntentPlan,
     ) -> EditResult<DraftIntentReceipt> {
+        let mapped_selection = if plan.changed() && !plan.moved_ranges.is_empty() && self.selection().is_some() {
+            Some(plan.candidate_current_selection(self)?)
+        } else {
+            None
+        };
         let IntentPlan {
             kind,
             prepared,
             required_proof,
+            ..
         } = plan;
         let from_revision = prepared.base();
         let changed = prepared.changed();
         // commit rechecks private session ownership and base revision before
         // any mutation; no-op plans must pass the same provenance guards.
         let revision = self.commit_source_edit(prepared, None)?;
+        if let Some(selection) = mapped_selection {
+            self.record_selection(selection);
+        }
         Ok(DraftIntentReceipt {
             kind,
             from_revision,
@@ -229,6 +290,7 @@ impl Session {
             kind,
             prepared,
             required_proof,
+            moved_ranges: Vec::new(),
         })
     }
 
@@ -334,6 +396,9 @@ impl Session {
                 original_neighbor: neighbor_range,
                 position,
             },
+            moved_ranges: reordered.iter().map(|(index, after)| {
+                (original[*index].clone(), after.clone())
+            }).collect(),
         };
         Ok(ParagraphOrderPlan { intent, original, reordered })
     }

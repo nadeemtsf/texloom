@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {buildInlineIndex} from '../web/core/inline-text.js';
-import {exactPdfParagraph,exactPdfParagraphSplit,extendPlainParagraphDelete,inlineRangeParts,literalPdfHistoryRange,moveRangeHead,moveRangeRow,moveRangeWord,planAdjacentPdfDelete,planPlainParagraphChange,planPlainParagraphDelete,reprojectRangePoint,sourceCaretForPdfPoint} from '../web/core/inline-range.js';
+import {currentRangeCaret,exactPdfParagraph,exactPdfParagraphSplit,extendPlainParagraphDelete,inlineRangeParts,literalPdfHistoryRange,moveRangeHead,moveRangeRow,moveRangeWord,planAdjacentPdfDelete,planPlainParagraphChange,planPlainParagraphDelete,rangePointAtRow,reprojectRangePoint,sourceCaretForPdfPoint} from '../web/core/inline-range.js';
 
 function twoPassages(gap='\r\n\r\n'){
   const a='First e\u0301.',b='👩🏽‍🔬 second.';
@@ -92,6 +92,57 @@ test('word ranges extend to the next logical word across an adjacent page',()=>{
  assert.equal(moveRangeWord({entries:[first,separated]},end,1),null);
 });
 
+test('word and vertical PDF navigation require whole grapheme origins',()=>{
+  const text='e\u0301 X';
+  const first={start:0,end:2,offsets:[0,2],stops:[10,20],line:{text:'e\u0301'}};
+  const second={start:3,end:4,offsets:[3,4],stops:[10,20],line:{text:'X'}};
+  const entry={text,rows:[first,second]};
+  const index={entries:[entry]};
+  for(const offset of [-1,1,1.5,text.length+1]){
+    const point={entry,row:first,offset};
+    assert.equal(moveRangeWord(index,point,1),null);
+    assert.equal(moveRangeRow(index,point,1,10),null);
+  }
+  assert.equal(moveRangeWord(index,{entry,offset:0},1).offset,2);
+  assert.deepEqual(moveRangeRow(index,{entry,row:first,offset:2},1),{entry,offset:4,row:second,column:20});
+});
+
+test('vertical navigation refuses a missing stop and a stale row even with a carried column', () => {
+  const first = {start: 0, end: 4, offsets: [0, 2, 4], stops: [10, 20, 30], line: {text: 'abcd', page: 1}};
+  const second = {start: 4, end: 6, offsets: [4, 5, 6], stops: [10, 20, 30], line: {text: 'ef', page: 1}};
+  const entry = {text: 'abcdef', rows: [first, second]};
+  const index = {entries: [entry]};
+  for (const point of [{entry, row: first, offset: 1}, {entry, row: {...first}, offset: 2}]) {
+    assert.equal(moveRangeRow(index, point, 1), null);
+    assert.equal(moveRangeRow(index, point, 1, 20), null);
+  }
+  assert.equal(moveRangeRow(index, {entry, row: first, offset: 4}, 1).row, second);
+  assert.equal(moveRangeRow(index, {entry, row: second, offset: 4}, -1).row, first);
+});
+
+test('vertical navigation preserves the requested bidi stop and refuses an unmatched affinity', () => {
+  const first = {start: 0, end: 2, clusters: [
+    {start: 0, end: 1, direction: 'ltr', left: 10, right: 20},
+    {start: 1, end: 2, direction: 'rtl', left: 40, right: 50},
+  ]};
+  const second = {start: 2, end: 3, offsets: [2, 3], stops: [20, 50], line: {text: 'b', page: 1}};
+  const entry = {text: 'aשb', rows: [first, second]};
+  const index = {entries: [entry]};
+  assert.equal(moveRangeRow(index, {entry, row: first, offset: 1, affinity: 'leading'}, 1).offset, 3);
+  assert.equal(moveRangeRow(index, {entry, row: first, offset: 1, affinity: 'trailing'}, 1).offset, 2);
+  const unmatched = {entry, row: first, offset: 2, affinity: 'leading'};
+  assert.equal(moveRangeRow(index, unmatched, 1), null);
+  assert.equal(moveRangeRow(index, unmatched, 1, 50), null);
+});
+
+test('a bidi caret hit does not select an offset inside a mapped cluster',()=>{
+  const entry={text:'ש\u05b8A'};
+  const split={clusters:[{start:0,end:1,direction:'rtl',left:10,right:20}]};
+  const whole={clusters:[{start:0,end:2,direction:'rtl',left:10,right:20}]};
+  assert.equal(rangePointAtRow(entry,split,10),null);
+  assert.deepEqual(rangePointAtRow(entry,whole,10),{entry,offset:2,row:whole,column:10,affinity:'trailing'});
+});
+
 test('a rebuilt view resolves the original source point and its side of a wrap',()=>{
   const {first}=twoPassages(),offset=6;
   const trailing={start:0,end:offset,offsets:[0,offset]};
@@ -108,6 +159,50 @@ test('a rebuilt view resolves the original source point and its side of a wrap',
   assert.equal(reprojectRangePoint(index,{entry:first,offset}),null);
   bySource.get(first.file).delete(first.start);
   assert.equal(reprojectRangePoint(index,{entry:first,offset}),null);
+});
+
+test('a rebuilt bidi view requires the saved side of a logical boundary',()=>{
+  const text='AאB';
+  const clusters=[
+    {start:0,end:1,direction:'ltr',left:0,right:10},
+    {start:1,end:2,direction:'rtl',left:10,right:20},
+    {start:2,end:3,direction:'ltr',left:20,right:30},
+  ];
+  const original={file:'main.tex',start:0,end:text.length,text,expected_source:text};
+  const row={start:0,end:text.length,clusters};
+  const entry={...original,rows:[row]};
+  const byStart=new Map([[0,entry]]);
+  const index={bySource:new Map([[original.file,byStart]])};
+  const saved={entry:original,offset:1,row,affinity:'leading'};
+  assert.deepEqual(reprojectRangePoint(index,saved),{entry,offset:1,row,affinity:'leading'});
+  assert.deepEqual(reprojectRangePoint(index,{...saved,affinity:'trailing'}),
+    {entry,offset:1,row,affinity:'trailing'});
+
+  byStart.set(0,{...entry,rows:[{start:0,end:text.length,offsets:[0,1,2,3]}]});
+  assert.equal(reprojectRangePoint(index,saved),null);
+  assert.equal(reprojectRangePoint(index,{...saved,affinity:null}).offset,1);
+
+  byStart.set(0,{...entry,rows:[{start:0,end:1,clusters:clusters.slice(0,1)}]});
+  assert.equal(reprojectRangePoint(index,saved),null);
+  assert.equal(reprojectRangePoint(index,{...saved,affinity:'trailing'}).affinity,'trailing');
+});
+
+test('current mapped caret placement requires a current entry and the exact requested x stop',()=>{
+  const a={offsets:[0,2,4],stops:[10,20,30]};
+  const b={offsets:[4,5],stops:[12,26]};
+  const left={clusters:[{start:4,end:5,direction:'ltr',left:10,right:20}]};
+  const right={clusters:[{start:3,end:4,direction:'rtl',left:30,right:42}]};
+  const entry={file:'main.tex',start:0,text:'e\u0301abc',rows:[a,b,left,right]};
+  const index={bySource:new Map([[entry.file,new Map([[entry.start,entry]])]])};
+  assert.equal(currentRangeCaret(index,{entry,offset:4,row:a}).x,30);
+  assert.equal(currentRangeCaret(index,{entry,offset:4,row:b}).x,12);
+  assert.equal(currentRangeCaret(index,{entry,offset:1,row:a}),null);
+  assert.equal(currentRangeCaret(index,{entry,offset:3,row:a}),null);
+  assert.equal(currentRangeCaret(index,{entry:{...entry},offset:4,row:a}),null);
+  assert.equal(currentRangeCaret(index,{entry,offset:4,row:{...a}}),null);
+  assert.equal(currentRangeCaret(index,{entry,offset:4,row:left,affinity:'leading'}).x,10);
+  assert.equal(currentRangeCaret(index,{entry,offset:4,row:right,affinity:'trailing'}).x,30);
+  assert.equal(currentRangeCaret(index,{entry,offset:4,row:right,affinity:'leading'}),null);
 });
 
 test('a unique paragraph across consecutive pages retains one logical source range',()=>{

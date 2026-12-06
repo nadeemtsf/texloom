@@ -310,6 +310,55 @@ fn accepted_draft_recovers_exact_shared_history_without_operation_or_visual_auth
     fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(feature = "draft-recovery-tests")]
+#[test]
+fn moved_draft_selection_recovers_with_undo_and_redo() {
+    let root = std::env::temp_dir().join(format!("texloom-move-restart-{}", Uuid::new_v4().simple()));
+    let input = root.join("project/main.tex");
+    fs::create_dir_all(root.join("project")).unwrap();
+    fs::write(&input, SOURCE).unwrap();
+    let backend = Backend::new(root.join("app"));
+    let project = backend.open_project(Some(input.to_string_lossy().into_owned())).unwrap();
+    let list = targets(&backend, &project, 0);
+    let original = (list[1].end, list[1].start);
+    backend.document_selection(&project.id, 0, "main.tex".into(), original.0, original.1, vec![]).unwrap();
+    let intent = DraftSourceIntent::MoveAdjacentParagraph {
+        target: list[1].handle.clone(),
+        neighbor: list[2].handle.clone(),
+        position: DraftParagraphPosition::After,
+    };
+    let reply = backend.document_source_intent(&project.id, 0, &"7".repeat(32), intent).unwrap();
+    applied(&reply, 0, 1, true);
+    assert_eq!(reply.snapshot.recovery.protected_revision, Some(1));
+    let expected = SOURCE.replace("Repeated.\r\n\r\nTail.", "Tail.\r\n\r\nRepeated.");
+    let start = EditorProjection::new(&expected).editor_offset(expected.rfind("Repeated.").unwrap()).unwrap();
+    let moved = (start + "Repeated.".len(), start);
+    let selection = reply.snapshot.selection.unwrap();
+    assert_eq!((selection.anchor, selection.head), moved);
+    drop(backend);
+
+    let backend = Backend::new(root.join("app"));
+    let inventory = backend.typing_drafts().unwrap();
+    assert_eq!(inventory.drafts.len(), 1);
+    let recovered = backend.open_typing_draft(&inventory.drafts[0].id).unwrap();
+    assert_eq!(recovered.sources["main.tex"], expected);
+    let snapshot = backend.document_snapshot(&recovered.id).unwrap();
+    assert_eq!(snapshot.revision, 1);
+    let selection = snapshot.selection.unwrap();
+    assert_eq!((selection.anchor, selection.head), moved);
+    let undo = backend.document_history(&recovered.id, 1, false).unwrap();
+    assert_eq!(undo.sources["main.tex"], SOURCE);
+    let selection = undo.selection.unwrap();
+    assert_eq!((selection.anchor, selection.head), original);
+    let redo = backend.document_history(&recovered.id, 2, true).unwrap();
+    assert_eq!(redo.sources["main.tex"], expected);
+    let selection = redo.selection.unwrap();
+    assert_eq!((selection.anchor, selection.head), moved);
+    assert_eq!(fs::read_to_string(&input).unwrap(), SOURCE);
+    drop(backend);
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn cached_refusal_is_not_replanned_after_later_changes_or_undo_and_payload_conflicts_refuse() {
     fixture(|b,p,_| {

@@ -14,6 +14,8 @@ Each frame contains a little-endian length and complement, JSON payload and a SH
 
 Core restoration validates the entire retained undo/redo timeline and exact inverses. Infrastructure replays the journal tail with the recorded typing groups, then breaks those groups once when adopting a fresh UI session. This preserves the historical grouping across a checkpoint in the middle of typing while preventing new typing from joining pre-crash edits. Restoration requires a fresh compile before any visual operation.
 
+A guarded source paragraph move uses a checkpoint when the selection follows moved content and the patch alone would restore different coordinates. The checkpoint retains both sides of the selection change for Undo and Redo.
+
 A physical partial final frame restores only the preceding complete verified state and exposes a warning. Its bytes are preserved. A complete frame with bad checksum, revision ordering, schema, path or state transition is refused. A partial new checkpoint can fall back to the preceding complete generation with a warning. A corrupt complete checkpoint is not silently skipped.
 
 ## Bounded storage and cleanup
