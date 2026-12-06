@@ -515,7 +515,21 @@ fn a_blank_line_bounded_literal_input_preserves_main_paragraph_candidates() {
     assert!(main.entity_reference(index).is_none());
     let included = s.source_projection("chapters/notes.tex").unwrap();
     exact_partition(&included, part);
-    assert!(candidates(&included).is_empty());
+    let directive = source.find(input).unwrap();
+    let expected_scope = SourceScope::Included {
+        parent: "main.tex".into(),
+        directive: directive..directive + input.len(),
+    };
+    assert_eq!(included.scope(), &expected_scope);
+    let positions = candidates(&included);
+    assert_eq!(positions.iter().filter_map(|&index| included.text(index)).collect::<Vec<_>>(),
+        ["First note.", "Second note."]);
+    let target = included.entity_reference(positions[1]).unwrap();
+    assert_eq!(s.resolve_entity_reference(&target).unwrap().scope(), &expected_scope);
+    let paragraph = &included.regions()[positions[1]];
+    assert_eq!(paragraph.readiness(OperationKind::ReplaceText), Readiness::CandidateRequiringPlanAndProof);
+    assert_eq!(paragraph.readiness(OperationKind::ReorderContent),
+        Readiness::Unavailable(UnavailableReason::IncludedOrderRequiresContext));
 }
 
 #[test]
@@ -648,4 +662,82 @@ fn known_literal_command_spellings_require_exact_empty_terminators() {
             assert!(candidates(&p).is_empty());
         }
     }
+}
+
+#[test]
+fn an_included_file_roundtrips_bom_crlf_and_stays_opaque_when_the_input_is_repeated() {
+    let directive = "\\input{sections/part.tex}";
+    let fragment = "\u{feff}  A unique item.\r\n\r\nSecond é.";
+    let once = document(&format!("First.\r\n\r\n{directive}\r\n\r\nLast."));
+    let twice = document(&format!("First.\r\n\r\n{directive}\r\n\r\n{directive}\r\n\r\nLast."));
+    for (main, repeated) in [(once,false),(twice,true)] {
+        let s = Session::new(
+            BTreeMap::from([("main.tex".into(), main), ("sections/part.tex".into(), fragment.into())]),
+            Profile { main: "main.tex".into(), engine: "auto".into() },
+        ).unwrap();
+        let part = s.source_projection("sections/part.tex").unwrap();
+        exact_partition(&part, fragment);
+        if repeated {
+            assert_eq!(part.scope(), &SourceScope::Unresolved);
+            assert!(candidates(&part).is_empty());
+        } else {
+            assert_eq!(candidates(&part).iter().filter_map(|&index| part.text(index)).collect::<Vec<_>>(),
+                ["A unique item.", "Second é."]);
+        }
+    }
+}
+
+#[test]
+fn file_generation_cannot_grant_included_source_authority() {
+    let part = "Authored part.\r\n\r\nStill authored.";
+    let input = "\\input{sections/part.tex}";
+    let document = document(&format!("Before.\n\n{input}\n\nAfter."));
+    let start = document.find(input).unwrap();
+    let included = SourceScope::Included {
+        parent: "main.tex".into(),
+        directive: start..start + input.len(),
+    };
+    let cases = [
+        ("", included),
+        ("\\begin{filecontents}{sections/part.tex}\nGenerated copy.\n\\end{filecontents}\n", SourceScope::Unresolved),
+        ("\\begin{filecontents*}[overwrite]{sections/part.tex}\nGenerated copy.\n\\end{filecontents*}\n", SourceScope::Unresolved),
+    ];
+    for (preamble, scope) in cases {
+        let source = format!("{preamble}{document}");
+        let session = Session::new(
+            BTreeMap::from([("main.tex".into(), source.clone()), ("sections/part.tex".into(), part.into())]),
+            Profile { main: "main.tex".into(), engine: "auto".into() },
+        ).unwrap();
+        let main = session.source_projection("main.tex").unwrap();
+        let included = session.source_projection("sections/part.tex").unwrap();
+        exact_partition(&main, &source);
+        exact_partition(&included, part);
+        assert_eq!(included.scope(), &scope);
+        if scope == SourceScope::Unresolved {
+            assert!(candidates(&main).is_empty());
+            assert!((0..included.regions().len()).all(|index| included.entity_reference(index).is_none()));
+        } else {
+            assert_eq!(candidates(&included).len(), 2);
+        }
+    }
+}
+
+#[test]
+fn nested_formatting_groups_expose_literal_ranges_without_whole_paragraph_authority() {
+    let source = document("A \\textbf{bold \\emph{é}} and \\texttt{code}.\r\n\r\n\\begin{quote}\r\n\r\nHidden \\textbf{text}.\r\n\r\n\\end{quote}\r\n\r\nPlain.");
+    let s = session(&source);
+    let projection = s.source_projection("main.tex").unwrap();
+    exact_partition(&projection, &source);
+    let formatted: Vec<_> = projection.regions().iter().enumerate()
+        .filter(|(_, region)| region.kind() == RegionKind::FormattedParagraph).collect();
+    let [(index, region)] = formatted.as_slice() else { panic!("{formatted:?}") };
+    let runs = projection.literal_runs(*index).unwrap();
+    let raw: Vec<_> = runs.iter().map(|run| &source[run.range.clone()]).collect();
+    assert_eq!(raw, ["A", "bold", "é", "and", "code", "."]);
+    assert_eq!(runs[2].styles, ["Bold", "Italic"]);
+    assert!(projection.entity_reference(*index).is_none());
+    for operation in [OperationKind::ReplaceText, OperationKind::DeleteContent, OperationKind::ReorderContent] {
+        assert_eq!(region.readiness(operation), Readiness::Unavailable(UnavailableReason::FormattedSpanRequired));
+    }
+    assert_eq!(candidates(&projection).into_iter().filter_map(|index| projection.text(index)).collect::<Vec<_>>(), ["Plain."]);
 }

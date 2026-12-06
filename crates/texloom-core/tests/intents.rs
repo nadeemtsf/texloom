@@ -642,3 +642,36 @@ fn identical_paragraph_bytes_do_not_create_an_undetectable_source_move() {
     assert_eq!(s.revision(), Revision(0));
     assert!(!s.can_undo());
 }
+
+#[test]
+fn an_included_literal_intent_updates_only_its_own_file_and_checks_the_parent_revision() {
+    let main = document("Repeated text.\r\n\r\n\\input{notes.tex}\r\n\r\nClosing.");
+    let notes = "\u{feff}  Repeated text.\r\n\r\nKeep me.\r\n";
+    let mut s = Session::new(
+        BTreeMap::from([("main.tex".into(), main.clone()), ("notes.tex".into(), notes.into())]),
+        Profile { main: "main.tex".into(), engine: "auto".into() },
+    ).unwrap();
+    let (target, neighbor) = {
+        let p = s.source_projection("notes.tex").unwrap();
+        let mut refs = (0..p.regions().len()).filter_map(|index| p.entity_reference(index));
+        (refs.next().unwrap(), refs.next().unwrap())
+    };
+    assert!(matches!(s.plan_visual_paragraph_order(&target, &neighbor, ParagraphPosition::After),
+        Err(PlanError::ExpectedContinuousParagraphs)));
+
+    let replacement = || SourceIntent::ReplaceLiteralParagraph { target: target.clone(), text: "A note & 50%.".into() };
+    let plan = s.plan_source_intent(replacement()).unwrap();
+    let candidate = plan.candidate_sources(&s).unwrap();
+    assert_eq!(candidate["main.tex"], main);
+    assert_eq!(candidate["notes.tex"], "\u{feff}  A note \\& 50\\%.\r\n\r\nKeep me.\r\n");
+    let call = main.find("\\input{notes.tex}").unwrap();
+    let removed_input = s.prepare_source_edit(s.revision(), "main.tex", vec![Replacement {
+        range: call..call+"\\input{notes.tex}".len(),
+        expected: "\\input{notes.tex}".into(),
+        text: String::new(),
+    }]).unwrap();
+    s.commit_source_edit(removed_input, None).unwrap();
+    assert!(s.plan_source_intent(replacement()).is_err());
+    assert_eq!(s.sources()["notes.tex"], notes);
+    assert_eq!(s.source_projection("notes.tex").unwrap().scope(), &SourceScope::Unresolved);
+}

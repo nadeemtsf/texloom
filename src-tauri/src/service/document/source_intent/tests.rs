@@ -394,3 +394,43 @@ fn benchmark_reply_ablation_uses_same_source_transaction_and_falls_back_after_ca
         assert_eq!(delta.revision,2);assert!(delta.sources.is_empty());assert!(delta.can_redo);
     });
 }
+
+#[test]
+fn included_source_draft_replaces_the_selected_file_and_retains_exact_undo() {
+    fixture(|_, _, root| {
+        let main = SOURCE.replace("Tail.", "\\input{notes.tex}\r\n\r\nTail.");
+        let notes = "\u{feff}  Repeated.\r\n\r\nAnother.\r\n";
+        let path = root.join("project/main.tex");
+        let included = root.join("project/notes.tex");
+        fs::write(&path, &main).unwrap();
+        fs::write(&included, notes).unwrap();
+        let backend = Backend::new(root.join("included-app")).with_draft_recovery(false);
+        let project = backend
+            .open_project(Some(path.to_string_lossy().into_owned()))
+            .unwrap();
+        let main_targets = targets(&backend, &project, 0);
+        let candidates = backend
+            .document_source_targets(&project.id, 0, "notes.tex")
+            .unwrap()
+            .targets;
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].text, main_targets[0].text);
+        let request = DraftSourceIntent::ReplaceLiteralParagraph {
+            target: candidates[0].handle.clone(),
+            text: "Updated & retained.".into(),
+        };
+        let reply = backend
+            .document_source_intent(&project.id, 0, &"e".repeat(32), request)
+            .unwrap();
+        applied(&reply, 0, 1, true);
+        assert_eq!(reply.snapshot.sources["main.tex"], main);
+        assert_eq!(
+            reply.snapshot.sources["notes.tex"],
+            notes.replace("Repeated.", "Updated \\& retained.")
+        );
+        assert_eq!(fs::read(&included).unwrap(), notes.as_bytes());
+        let undo = backend.document_history(&project.id, 1, false).unwrap();
+        assert_eq!(undo.sources["notes.tex"], notes);
+        assert_eq!(fs::read_to_string(path).unwrap(), main);
+    });
+}

@@ -51,7 +51,7 @@ async function setup({tracing=false,presentation=false}={}){
   CanvasController:class{clear(){}bind(){}selectObject(){}},
   monaco:{languages:{register(){},setMonarchTokensProvider(){},setLanguageConfiguration(){}},editor:{defineTheme(){},createModel:()=>model,create:()=>editor,EndOfLineSequence:{LF:0}},KeyMod:{CtrlCmd:1,Shift:2},KeyCode:{KeyS:1,Enter:2,KeyZ:3,KeyY:4}},
   pdfjs:{GlobalWorkerOptions:{}},structuredClone,AbortController,crypto:require('node:crypto').webcrypto,
-  document:{getElementById:element,createElement:()=>element('generated-'+Math.random()),querySelector:()=>null,querySelectorAll:()=>[],addEventListener(){}},window:{addEventListener(){}},
+  document:{getElementById:element,createElement:()=>element('generated-'+Math.random()),getSelection:()=>null,querySelector:()=>null,querySelectorAll:()=>[],addEventListener(){}},window:{addEventListener(){}},
   draftRecoveryEnabled:false,getCurrentWindow:()=>({onCloseRequested(fn){control.onClose=fn}}),open:async()=>null,save:async()=>control.save?.()??null,confirm:async()=>false,
   installPerformanceDiagnostics:()=>installPerformanceDiagnostics({enabled:tracing,document:{visibilityState:'visible'},
     ...(presentation?{requestFrame:fn=>{control.frames.set(++control.frameId,fn);return control.frameId},cancelFrame:id=>control.frames.delete(id)}:{})}),
@@ -1228,6 +1228,58 @@ test('Auto compile off keeps PDF typing and blur local until Compile',async()=>{
  assert.equal(f.builds(),1);
  assert.equal(f.t.native.sources['main.tex'],'Updated source');
  assert.equal(f.t.native.history.length,1);
+});
+
+test('a read-only PDF hit releases the parked draft editing host and DOM selection',async()=>{
+ const f=await pausedPDFDraft();
+ f.auto.checked=false;
+ f.input.onfocus?.();
+ assert.equal(f.input.contentEditable,'plaintext-only');
+ f.edit('Parked draft');
+ const insideDraft={};
+ f.input.contains=node=>node===insideDraft;
+ const selection={anchorNode:insideDraft,focusNode:insideDraft,removeAllRanges(){
+   this.anchorNode=null;
+   this.focusNode=null;
+ }};
+ f.t.run('(selection)=>{document.getSelection=()=>selection;document.activeElement={className:"line-hit"}}')(selection);
+ f.input.onblur();
+ assert.equal(f.input.contentEditable,'false');
+ assert.equal(selection.anchorNode,null);
+ assert.equal(selection.focusNode,null);
+ let prevented=false;
+ f.input.onbeforeinput({isTrusted:true,inputType:'insertText',data:'X',preventDefault(){prevented=true}});
+ assert.equal(prevented,true);
+ assert.equal(f.input.value,'Parked draft');
+ assert.equal(f.t.native.history.length,0);
+ f.t.run('document.activeElement=$("inline-text")');
+ f.input.onfocus();
+ assert.equal(f.input.contentEditable,'plaintext-only');
+ f.edit('Reopened draft');
+ await f.t.elements.get('compile').onclick();
+ assert.equal(f.t.native.sources['main.tex'],'Reopened draft');
+ assert.equal(f.t.native.history.length,1);
+});
+
+test('a selection-only PDF passage resets a recycled editable host',async()=>{
+ const f=await pausedPDFDraft();
+ f.input.onfocus?.();
+ assert.equal(f.input.contentEditable,'plaintext-only');
+ f.t.run(`{
+   const {entry}=inlineEditContext;
+   closeInlineEdit(inlineEditContext);
+   document.activeElement=null;
+   entry.readOnly=true;
+   const [page]=state.view.pages;
+   openInlineEdit(page.lines[0],page,50);
+ }`);
+ assert.equal(f.input.hidden,false);
+ assert.equal(f.input.contentEditable,'false');
+ f.t.run('document.activeElement=$("inline-text")');
+ f.input.onfocus();
+ assert.equal(f.input.contentEditable,'false');
+ assert.equal(f.input.value,f.original);
+ assert.equal(f.t.native.history.length,0);
 });
 
 test('toggling Auto compile retires queued PDF edit callbacks and resumes the draft when enabled',async()=>{

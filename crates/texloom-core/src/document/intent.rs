@@ -179,8 +179,10 @@ impl Session {
         // frontend-supplied raw range can authorize another occurrence.
         let resolved = self.resolve_entity_reference(target)?;
         let projection = self.source_projection(resolved.file())?;
+        let operation = if text.is_some() { OperationKind::ReplaceText } else { OperationKind::DeleteContent };
         if !projection.regions().iter().any(|region| {
-            region.kind() == RegionKind::PlainParagraph && region.range() == resolved.range()
+            region.range() == resolved.range()
+                && region.readiness(operation) == super::structure::Readiness::CandidateRequiringPlanAndProof
         }) {
             return Err(PlanError::UnsupportedTarget);
         }
@@ -275,6 +277,12 @@ impl Session {
         };
         let target_index = index(&target_range)?;
         let neighbor_index = index(&neighbor_range)?;
+        if [target_index, neighbor_index].into_iter().any(|slot|
+            regions[slot].readiness(OperationKind::ReorderContent)
+                != super::structure::Readiness::CandidateRequiringPlanAndProof)
+        {
+            return Err(PlanError::ExpectedContinuousParagraphs);
+        }
         let first = target_index.min(neighbor_index);
         let last = target_index.max(neighbor_index);
         let run = &regions[first..=last];

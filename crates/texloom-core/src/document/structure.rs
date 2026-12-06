@@ -35,6 +35,7 @@ pub enum OpaqueReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegionKind {
     PlainParagraph,
+    FormattedParagraph,
     ParagraphBreak,
     Trivia,
     Opaque(OpaqueReason),
@@ -47,6 +48,8 @@ pub enum UnavailableReason {
     NoLocalParameter,
     NotPositioned,
     AssetLifecycleRequired,
+    IncludedOrderRequiresContext,
+    FormattedSpanRequired,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,6 +64,7 @@ pub enum Readiness {
 pub struct SourceRegion {
     range: Range<usize>,
     kind: RegionKind,
+    included: bool,
 }
 impl SourceRegion {
     pub fn range(&self) -> Range<usize> {
@@ -77,7 +81,9 @@ impl SourceRegion {
         match self.kind {
             RegionKind::Opaque(_) => Readiness::Unavailable(OpaqueSource),
             RegionKind::Trivia | RegionKind::ParagraphBreak => Readiness::Unavailable(NotContent),
+            RegionKind::FormattedParagraph => Readiness::Unavailable(FormattedSpanRequired),
             RegionKind::PlainParagraph => match operation {
+                OperationKind::ReorderContent if self.included => Readiness::Unavailable(IncludedOrderRequiresContext),
                 OperationKind::AdjustSpacing => Readiness::Unavailable(NoLocalParameter),
                 OperationKind::RemovePositioning => Readiness::Unavailable(NotPositioned),
                 _ => Readiness::CandidateRequiringPlanAndProof,
@@ -86,12 +92,24 @@ impl SourceRegion {
     }
 }
 
+/// Source context for the current project's immutable revision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SourceScope {
+    Document,
+    Included {
+        parent: String,
+        directive: Range<usize>,
+    },
+    Unresolved,
+}
+
 pub struct SourceProjection<'a> {
     owner: Arc<()>,
     file: &'a str,
     revision: Revision,
     source: &'a str,
     regions: Vec<SourceRegion>,
+    scope: SourceScope,
 }
 impl<'a> SourceProjection<'a> {
     pub fn file(&self) -> &str {
@@ -103,6 +121,9 @@ impl<'a> SourceProjection<'a> {
     pub fn source(&self) -> &'a str {
         self.source
     }
+    pub fn scope(&self) -> &SourceScope {
+        &self.scope
+    }
     pub fn regions(&self) -> &[SourceRegion] {
         &self.regions
     }
@@ -111,6 +132,22 @@ impl<'a> SourceProjection<'a> {
             .get(index)
             .and_then(|r| self.source.get(r.range.clone()))
     }
+    /// Literal ranges inside a recognized formatted paragraph. These are
+    /// inspection data; they cannot be used as whole-paragraph edit handles.
+    pub fn literal_runs(&self, index: usize) -> Option<Vec<crate::literal_text::LiteralRun>> {
+        let region = self.regions.get(index)?;
+        if region.kind != RegionKind::FormattedParagraph {
+            return None;
+        }
+        let text = self.text(index)?;
+        let mut runs = crate::literal_text::describe(text, text).ok()?.runs;
+        for run in &mut runs {
+            run.range.start += region.range.start;
+            run.range.end += region.range.start;
+        }
+        Some(runs)
+    }
+
     /// Snapshot-local identity, deliberately not serialized or accepted by IPC.
     pub fn entity_reference(&self, index: usize) -> Option<EntityReference> {
         let region = self.regions.get(index)?;
@@ -123,6 +160,7 @@ impl<'a> SourceProjection<'a> {
             revision: self.revision,
             range: region.range.clone(),
             expected: self.source[region.range.clone()].into(),
+            scope: self.scope.clone(),
         })
     }
 }
@@ -134,12 +172,14 @@ pub struct EntityReference {
     revision: Revision,
     range: Range<usize>,
     expected: String,
+    scope: SourceScope,
 }
 
 pub struct ResolvedEntity<'a> {
     file: &'a str,
     range: Range<usize>,
     text: &'a str,
+    scope: SourceScope,
 }
 impl ResolvedEntity<'_> {
     pub fn file(&self) -> &str {
@@ -151,6 +191,9 @@ impl ResolvedEntity<'_> {
     pub fn text(&self) -> &str {
         self.text
     }
+    pub fn scope(&self) -> &SourceScope {
+        &self.scope
+    }
 }
 
 impl Session {
@@ -159,15 +202,40 @@ impl Session {
             .sources
             .get_key_value(file)
             .ok_or_else(|| EditError::MissingFile(file.into()))?;
-        let root_sources = (file == &self.profile.main && !file.contains('/')).then_some(&self.sources);
+        let main = &self.profile.main;
+        let root_sources = (file == main && !file.contains('/')).then_some(&self.sources);
+        let (regions, scope) = match envelope(source, root_sources) {
+            Ok(view) => (project_envelope(source, view), SourceScope::Document),
+            Err(reason) => match self.included_context(file) {
+                Some((regions, scope)) => (regions, scope),
+                None => (opaque(source, reason), SourceScope::Unresolved),
+            },
+        };
         Ok(SourceProjection {
             owner: self.owner.clone(),
             file,
             revision: self.revision,
             source,
-            regions: project(source, root_sources),
+            regions,
+            scope,
         })
     }
+
+    fn included_context(&self, file: &str) -> Option<(Vec<SourceRegion>, SourceScope)> {
+        let main = &self.profile.main;
+        if main == file || main.contains('/') {
+            return None;
+        }
+        let source = self.sources.get(main)?;
+        let mut matches = envelope(source, Some(&self.sources)).ok()?.inputs.into_iter()
+            .filter(|input| input.file == file);
+        let input = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        Some((input.regions, SourceScope::Included { parent: main.clone(), directive: input.directive }))
+    }
+
     /// Resolves source identity only; it grants no mutation or render authority.
     pub fn resolve_entity_reference(
         &self,
@@ -193,6 +261,7 @@ impl Session {
             file,
             range: reference.range.clone(),
             text,
+            scope: reference.scope.clone(),
         })
     }
 }
@@ -204,6 +273,7 @@ fn opaque(source: &str, reason: OpaqueReason) -> Vec<SourceRegion> {
         vec![SourceRegion {
             range: 0..source.len(),
             kind: RegionKind::Opaque(reason),
+            included: false,
         }]
     }
 }
@@ -217,6 +287,13 @@ struct Envelope {
     body: Range<usize>,
     blocked: Vec<Range<usize>>,
     boundaries: Vec<Boundary>,
+    inputs: Vec<StaticInput>,
+}
+
+struct StaticInput {
+    file: String,
+    directive: Range<usize>,
+    regions: Vec<SourceRegion>,
 }
 
 /// Bounded lexical forms in the preamble only. This preserves their bytes and
@@ -380,10 +457,10 @@ fn standalone_boundary(
     Some(line_start..boundary_end)
 }
 
-/// A project-local input can bound main-file paragraphs only when its whole
-/// source is ordinary text or explicit paragraph separators. Nested inputs
-/// and context-changing commands are opaque in this check.
-fn static_input(source: &str, command_start: usize, sources: &Sources) -> Option<Range<usize>> {
+/// A standalone literal input is a boundary in the parent. Its fragment must
+/// also be ordinary text or explicit paragraph separators before it can
+/// contribute source regions in its own file.
+fn static_input(source: &str, command_start: usize, sources: &Sources) -> Option<(Range<usize>, StaticInput)> {
     let line_start = source[..command_start].rfind('\n')? + 1;
     let line_end = command_start + source[command_start..].find('\n')? + 1;
     let line = source[line_start..line_end].trim_matches(ascii_space);
@@ -403,16 +480,42 @@ fn static_input(source: &str, command_start: usize, sources: &Sources) -> Option
     if fragment.is_empty() || fragment.len() > MAX_STATIC_INPUT_BYTES {
         return None;
     }
+    // Parse the fragment in a private lexical envelope. Return only regions
+    // within its original bytes, using offsets relative to the included file.
     let prefix = "\\begin{document}\n";
-    let wrapped = format!("{prefix}{fragment}\n\\end{{document}}\n");
-    let regions = project(&wrapped, None);
-    let fragment_range = prefix.len()..prefix.len() + fragment.len();
-    let mut body = regions.iter().filter(|region| {
-        region.range.start < fragment_range.end && fragment_range.start < region.range.end
-    }).peekable();
-    (body.peek().is_some() && body.all(|region| matches!(region.kind,
-        RegionKind::PlainParagraph | RegionKind::ParagraphBreak | RegionKind::Trivia
-    ))).then_some(line_start..line_end)
+    let body = fragment.strip_prefix('\u{feff}').unwrap_or(fragment);
+    let bom = fragment.len() - body.len();
+    let wrapped = format!("{prefix}{body}\n\\end{{document}}\n");
+    let parsed = project_envelope(&wrapped, envelope(&wrapped, None).ok()?);
+    let mut regions = Vec::new();
+    if bom > 0 {
+        regions.push(SourceRegion { range: 0..bom, kind: RegionKind::Trivia, included: true });
+    }
+    let limit = prefix.len() + body.len();
+    for region in parsed {
+        let start = region.range.start.max(prefix.len());
+        let end = region.range.end.min(limit);
+        if start >= end {
+            continue;
+        }
+        if matches!(region.kind, RegionKind::Opaque(_) | RegionKind::FormattedParagraph) {
+            // The active include subset remains ordinary unformatted prose.
+            return None;
+        }
+        regions.push(SourceRegion {
+            range: bom + start - prefix.len()..bom + end - prefix.len(),
+            kind: region.kind,
+            included: true,
+        });
+    }
+    if regions.is_empty() {
+        return None;
+    }
+    Some((line_start..line_end, StaticInput {
+        file: path.into(),
+        directive: command_start..command_start + line.len(),
+        regions,
+    }))
 }
 
 fn envelope(source: &str, sources: Option<&Sources>) -> Result<Envelope, OpaqueReason> {
@@ -424,7 +527,7 @@ fn envelope(source: &str, sources: Option<&Sources>) -> Result<Envelope, OpaqueR
     let mut boundaries = Vec::new();
     let mut begin = None;
     let mut finish = None;
-    let mut inputs = 0;
+    let mut inputs = Vec::new();
     while i < source.len() {
         steps += 1;
         if steps > MAX_STEPS {
@@ -492,13 +595,13 @@ fn envelope(source: &str, sources: Option<&Sources>) -> Result<Envelope, OpaqueR
                 if command == "\\input" && finish.is_none() && groups.is_empty()
                     && matches!(envs.as_slice(), [("document", _)])
                 {
-                    if inputs == MAX_STATIC_INPUTS {
+                    if inputs.len() == MAX_STATIC_INPUTS {
                         return Err(OpaqueReason::BudgetExceeded);
                     }
-                    let boundary = sources.and_then(|sources| static_input(source, i, sources))
+                    let (boundary, input) = sources.and_then(|sources| static_input(source, i, sources))
                         .ok_or(OpaqueReason::DynamicSyntax)?;
                     i = boundary.end;
-                    inputs += 1;
+                    inputs.push(input);
                     boundaries.push(Boundary { range: boundary, kind: RegionKind::Opaque(OpaqueReason::UnsupportedSyntax) });
                     continue;
                 }
@@ -517,6 +620,11 @@ fn envelope(source: &str, sources: Option<&Sources>) -> Result<Envelope, OpaqueR
                         return Err(OpaqueReason::UnsupportedSyntax);
                     }
                     if command == "\\begin" {
+                        // The build can write files before a later input reads
+                        // them. A project snapshot alone cannot prove origin.
+                        if matches!(name, "filecontents" | "filecontents*") {
+                            return Err(OpaqueReason::DynamicSyntax);
+                        }
                         if envs.len() >= MAX_SCOPES {
                             return Err(OpaqueReason::BudgetExceeded);
                         }
@@ -632,6 +740,7 @@ fn envelope(source: &str, sources: Option<&Sources>) -> Result<Envelope, OpaqueR
         body,
         blocked: merged,
         boundaries,
+        inputs,
     })
 }
 
@@ -661,15 +770,11 @@ fn append(regions: &mut Vec<SourceRegion>, source: &str, range: Range<usize>, ki
             last.kind = kind;
         }
     } else {
-        regions.push(SourceRegion { range, kind });
+        regions.push(SourceRegion { range, kind, included: false });
     }
 }
 
-fn project(source: &str, sources: Option<&Sources>) -> Vec<SourceRegion> {
-    let view = match envelope(source, sources) {
-        Ok(view) => view,
-        Err(reason) => return opaque(source, reason),
-    };
+fn project_envelope(source: &str, view: Envelope) -> Vec<SourceRegion> {
     let mut regions = Vec::new();
     append(
         &mut regions,
@@ -718,14 +823,20 @@ fn project(source: &str, sources: Option<&Sources>) -> Vec<SourceRegion> {
             while blocked_index < view.blocked.len() && view.blocked[blocked_index].end <= start {
                 blocked_index += 1;
             }
-            let blocked = view
-                .blocked
-                .get(blocked_index)
-                .is_some_and(|r| r.start < end);
-            let kind = if blocked {
-                RegionKind::Opaque(OpaqueReason::UnsupportedSyntax)
-            } else {
+            let mut intersecting = view.blocked[blocked_index..].iter()
+                .take_while(|range| range.start < end).peekable();
+            let kind = if intersecting.peek().is_none() {
                 boundary_kind.unwrap_or(RegionKind::PlainParagraph)
+            } else {
+                let fragment = &source[start..end];
+                let local = intersecting.all(|range| start <= range.start && range.end <= end);
+                if local && boundary_kind.is_none() && fragment.contains('{')
+                    && crate::literal_text::describe(fragment, fragment).is_ok_and(|model| !model.runs.is_empty())
+                {
+                    RegionKind::FormattedParagraph
+                } else {
+                    RegionKind::Opaque(OpaqueReason::UnsupportedSyntax)
+                }
             };
             append(&mut regions, source, start..end, kind);
         }

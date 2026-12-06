@@ -47,3 +47,11 @@ The first 12 November source/reference pilot refused every actual plan, includin
 This is lexical source-model coverage, not evaluation of package behavior or a font/render proof. Before/after font options, computed/nested arguments, other languages/font switches/registers, dynamic definitions and body context changes still refuse. No generalized font or language editor was added. Preamble recognition cannot give a paragraph visual permission. Actual engine/font health and target/render identity remain separate obligations. See the amended, pre-execution corrective protocol in `research/SOURCE-INTENT-REFERENCE-PLAN.md`; the unavailable Hebrew/LuaTeX fixture package remains an observed setup limitation, not a pass or automatic installation.
 
 Primary syntax references: [fontspec maintained user-command documentation](https://latex3.github.io/fontspec/user.html) and [Polyglossia manual source](https://github.com/reutenauer/polyglossia/blob/master/doc/polyglossia.tex). The implemented subset is deliberately narrower than either package's full grammar.
+
+## Source context in a literal input
+
+The source planner can project paragraphs from a uniquely referenced project file with a standalone, blank-line-bounded `\input{path.tex}`. An included paragraph retains its file, byte range and project revision. Its context also carries the location of the input directive in the main file. Edits to either file invalidate the old handle.
+
+Only ordinary prose and explicit paragraph separators have this included-file context. A computed path, nested input, repeated inclusion or unresolved surrounding TeX leaves the fragment opaque. Replace and Delete operate on a literal paragraph range in its own file. Reordering still requires a separate context check for included files. The source projection preserves UTF-8 BOMs, line endings and surrounding trivia.
+
+Inside a recognized formatting group, the projection can also report the original byte ranges of literal runs and their inherited styles. The complete formatted paragraph has separate capabilities from a plain paragraph. Its braces and commands stay in the original file, and whole-paragraph Replace, Delete and Reorder do not use those runs as source targets.

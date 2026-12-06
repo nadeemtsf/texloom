@@ -1578,10 +1578,10 @@ function openInlineEdit(line,page,x,{extend=false,drag=false,word=false,vertical
   let context=[...inlineSessions].find(c=>c.entry===entry);
   if(!context){
     const template=$('inline-text'),node=template.hidden?template:template.cloneNode(false);
+    node.contentEditable='false';
     if(node!==template){node.removeAttribute('id');surfaceElements.scroller.append(node)}
     node.hidden=false;
     const selectionOnly=isPdfSelectionOnly(entry);
-    node.contentEditable=selectionOnly?'false':'plaintext-only';
     node.tabIndex=-1;
     node.setAttribute('aria-readonly',String(!!selectionOnly));
     const surface=new InlineSurface(node);
@@ -1589,6 +1589,17 @@ function openInlineEdit(line,page,x,{extend=false,drag=false,word=false,vertical
     inlineSessions.add(context);
     surface.initialize(entry,state.view.scale);
     surface.position(page,entry,state.view.scale,surfaceElements.scroller);
+    const ownsInput=()=>inlineSessions.has(context)&&document.activeElement===node;
+    const acceptsInput=event=>ownsInput()||inlineSessions.has(context)&&context.composing&&
+      event.isTrusted&&(event.isComposing||event.inputType==='insertFromComposition');
+    const releaseInput=()=>{
+      // Moving focus to a PDF hit can leave the browser selection in this
+      // draft. Keep its DOM for Save and reopening, but disable native edits.
+      const selection=document.getSelection();
+      if(selection&&node.contains(selection.anchorNode)&&node.contains(selection.focusNode))
+        selection.removeAllRanges();
+      node.contentEditable='false';
+    };
     const restoreVirtualDraft=()=>{
       const {page,scale}=surface,{entry,lastSelection}=context;
       surface.initialize(entry,scale);
@@ -1599,6 +1610,7 @@ function openInlineEdit(line,page,x,{extend=false,drag=false,word=false,vertical
     };
     node.onbeforeinput=event=>{
       context.selectionInput=null;
+      if(!acceptsInput(event)){event.preventDefault();return}
       if(!event.isComposing&&!context.composing)capturePdfDraftSelection(context);
       if(selectionOnly||context.pendingAdjacentDelete||pdfTextRange?.owner===context){
         event.preventDefault();return;
@@ -1610,6 +1622,7 @@ function openInlineEdit(line,page,x,{extend=false,drag=false,word=false,vertical
       if(change)context.selectionInput={entry:context.entry,selection,change,identity:sessionIdentity(state)};
     };
     node.oninput=event=>{
+      if(!acceptsInput(event))return;
       if(context.composing&&event.isTrusted&&event.isComposing&&event.inputType==='insertCompositionText')
         context.trustedEmptyCompositionInput=event.data===null||event.data==='';
       const captured=context.selectionInput;
@@ -1648,7 +1661,7 @@ function openInlineEdit(line,page,x,{extend=false,drag=false,word=false,vertical
       }
     };
     context.onCompositionStart=event=>{
-      if(event?.isTrusted===false)return;
+      if(event?.isTrusted===false||!ownsInput())return;
       context.trustedEmptyCompositionInput=false;
       context.selectionInput=null;
       capturePdfDraftSelection(context);
@@ -1677,6 +1690,7 @@ function openInlineEdit(line,page,x,{extend=false,drag=false,word=false,vertical
         if(!inlineSessions.has(context))return;
         context.composing=false;
         context.trustedEmptyCompositionInput=false;
+        if(!ownsInput())releaseInput();
         const original=context.compositionSelection;
         context.compositionSelection=null;
         if(context.virtualComposition){
@@ -1710,12 +1724,17 @@ function openInlineEdit(line,page,x,{extend=false,drag=false,word=false,vertical
     // Chromium exposes these events through EventTarget listeners.
     node.addEventListener('compositionstart',context.onCompositionStart);
     node.addEventListener('compositionend',context.onCompositionEnd);
-    node.onfocus=()=>{inlineEditContext=context;updateControls()};
+    node.onfocus=()=>{
+      if(!selectionOnly)node.contentEditable='plaintext-only';
+      inlineEditContext=context;updateControls();
+    };
     node.onblur=()=>{
       context.selectionInput=null;
       if(pdfTextRange?.owner===context)clearPdfTextRange();
       context.lastSelection=surface.selection||context.lastSelection;
       surface.clearSelection();
+      // Let a composition that began here finish before disabling its host.
+      if(!context.composing)releaseInput();
       // Pointer focus can move to another passage while verification is pending.
       setTimeout(()=>{
         if(!inlineSessions.has(context)||node.contains(document.activeElement))return;
@@ -2049,7 +2068,7 @@ function copyInlineText(event,context){
 
 async function cutInlineText(event,context){
   event.preventDefault();
-  if(!event.isTrusted||context.composing)return;
+  if(!event.isTrusted||context.composing||document.activeElement!==context.surface.element)return;
   const range=pdfTextRange?.owner===context?pdfTextRange:null;
   if(!range&&isPdfSelectionOnly(context.entry))return toast('Use the source editor to change this passage.');
   const selected=range?.range??selectedInlineText(context);
@@ -2095,6 +2114,7 @@ async function cutInlineText(event,context){
 
 function pasteInlineText(event,context){
   event.preventDefault();
+  if(document.activeElement!==context.surface.element)return;
   if(isPdfSelectionOnly(context.entry))return toast('Use the source editor to change this passage.');
   if(pdfTextRange?.owner===context)return toast('Select one editable PDF passage before pasting.');
   if(!event.isTrusted||context.composing)return;
