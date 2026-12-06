@@ -625,7 +625,7 @@ impl Backend {
         if line == 0 {
             return Err("Source lines begin at one".into());
         }
-        let file = relative(file)?;
+        let source_path = relative(file)?;
         let build = self
             .builds
             .lock()
@@ -634,6 +634,7 @@ impl Backend {
             .cloned()
             .ok_or("Compile the document first")?;
         self.check_mapping_snapshot(&build)?;
+        self.check_inverse_source(&build, file, line)?;
         let sibling = build.compiler.with_file_name(if cfg!(windows) {
             "synctex.exe"
         } else {
@@ -649,13 +650,14 @@ impl Backend {
             .current_dir(&build.directory)
             .arg("view")
             .arg("-i")
-            .arg(format!("{line}:0:{}", build.directory.join(file).display()))
+            .arg(format!("{line}:0:{}", build.directory.join(source_path).display()))
             .arg("-o")
             .arg(build.directory.join(".out/preview.pdf"));
         let output = synctex::run(command, &Default::default())?;
         self.check_mapping_snapshot(&build)?;
         self.project_root(&build.project_id)?;
-        synctex::forward(&output)
+        self.check_inverse_source(&build, file, line)?;
+        synctex::forward(synctex::result_block(&output)?)
     }
 }
 

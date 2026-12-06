@@ -1347,19 +1347,26 @@ function renderPDF(requestedZoom=state.zoom){
 }
 
 let pdfSourceJump=null;
+function beginPdfSourceJump(){
+  const attempt=new AbortController(),{signal}=attempt;
+  pdfSourceJump=attempt;
+  const cancel=()=>attempt.abort();
+  // A delayed lookup yields to any later navigation in the workspace.
+  document.addEventListener('pointerdown',cancel,{capture:true,signal});
+  document.addEventListener('keydown',cancel,{capture:true,signal});
+  document.addEventListener('wheel',cancel,{capture:true,passive:true,signal});
+  window.addEventListener('blur',cancel,{signal});
+  signal.addEventListener('abort',()=>{if(pdfSourceJump===attempt)pdfSourceJump=null},{once:true});
+  return attempt;
+}
 async function revealPDFSource(line,page,x){
   pdfSourceJump?.abort();
   if(inlineEditContext?.composing||hasInlineDrafts())return toast('Finish the PDF draft before jumping to its source.');
   if(!fresh())return toast('Compile the current source before jumping from the PDF.');
   const identity=sessionIdentity(state),client=state.client,view=state.view;
   const focus=document.activeElement,file=state.file;
-  const attempt=new AbortController(),{signal}=attempt;
-  pdfSourceJump=attempt;
-  const cancel=()=>attempt.abort();
-  // A lookup should never take focus from a later click or keystroke.
-  document.addEventListener('pointerdown',cancel,{capture:true,signal});
-  document.addEventListener('keydown',cancel,{capture:true,signal});
-  window.addEventListener('blur',cancel,{signal});
+  const attempt=beginPdfSourceJump();
+  const {signal}=attempt;
   const current=()=>!signal.aborted&&fresh()&&state.mode==='inline'&&
     identity===sessionIdentity(state)&&state.client===client&&state.view===view&&
     state.file===file&&document.activeElement===focus&&!inlineEditContext?.composing&&!hasInlineDrafts();
@@ -1388,18 +1395,18 @@ async function revealPDFSource(line,page,x){
     editor.revealLineInCenter(target.line);
     editor.focus();
   }catch(error){if(current())toast(message(error))}
-  finally{
-    attempt.abort();
-    if(pdfSourceJump===attempt)pdfSourceJump=null;
-  }
+  finally{attempt.abort()}
 }
 
 async function showCurrentSourceInPDF(){
+  pdfSourceJump?.abort();
   if(!fresh())return;
   const identity=sessionIdentity(state),client=state.client,view=state.view;
   const file=state.file,line=editor.getPosition()?.lineNumber;
   if(!line||!file.endsWith('.tex'))return toast('Place the cursor on a typeset source line.');
-  const current=()=>identity===sessionIdentity(state)&&state.view===view&&state.file===file&&editor.getPosition()?.lineNumber===line;
+  const attempt=beginPdfSourceJump();
+  const current=()=>!attempt.signal.aborted&&fresh()&&identity===sessionIdentity(state)&&
+    state.client===client&&state.view===view&&state.file===file&&editor.getPosition()?.lineNumber===line;
   try{
     const mapped=await client.forward(state.result.build_id,file,line);
     if(!current())return;
@@ -1410,6 +1417,7 @@ async function showCurrentSourceInPDF(){
       +mapped.y*view.scale-scroller.clientHeight/2;
     scroller.scrollTop+=offset;
   }catch(error){if(current())toast(message(error))}
+  finally{attempt.abort()}
 }
 async function appendParagraph(context,content){
   if(!fresh()||context.identity!==sessionIdentity(state))return toast('Compile the current source before adding a paragraph.');
