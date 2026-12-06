@@ -26,7 +26,7 @@ import {TypingRecoveryController} from './core/typing-recovery.js';
 import {CloseController} from './core/close-controller.js';
 import draftRecoveryEnabled from './draft-recovery.json';
 import {validateSelectionProbe} from './core/selection-proof.js';
-import {bidiCaretAtX,moveBidiCaret} from './core/bidi-geometry.js';
+import {bidiCaretAtX,bidiRangeEdge,moveBidiCaret} from './core/bidi-geometry.js';
 import {bindBidiPage,buildInlineIndex,findBidiCandidates,findInlineFlow,findSplitBullet,insertedAtInlineChange,isRTLLine,adjacentBulletJoin} from './core/inline-text.js';
 import {InlineSurface,inlineSelectionMark} from './core/inline-surface.js';
 import {currentRangeCaret,exactPdfParagraph,exactPdfParagraphSplit,extendPlainParagraphDelete,generatedSourceUseAtRow,inlineRangeParts,literalPdfHistoryRange,moveRangeHead,moveRangeRow,moveRangeWord,planAdjacentPdfDelete,planPlainParagraphChange,planPlainParagraphDelete,rangePointAtRow,reprojectRangePoint,sourceCaretForPdfPoint,tailPdfParagraph} from './core/inline-range.js';
@@ -870,8 +870,9 @@ async function prepareResult(result,workerStartup,sources=state.sources,policy=n
           pending=load;
           return load;
         };
-        const visiblePoints=[savedSelection?.caret,savedSelection?.range?.anchor,savedSelection?.range?.head]
-          .filter(point=>point?.entry.rows.some(row=>row.clusters));
+        const visibleEntries=[savedSelection?.caret?.entry,savedSelection?.range?.anchor.entry,
+          savedSelection?.range?.head.entry,configuration.rebindEntry]
+          .filter(entry=>entry?.rows.some(row=>row.clusters));
         const history=configuration.historySelection;
         const historyOffsets=history?[history.anchor,history.head]:[];
         const priority=new Set([1]);
@@ -882,7 +883,7 @@ async function prepareResult(result,workerStartup,sources=state.sources,policy=n
               policy.secondStart===flow.range[0]&&policy.second===flow.text
             )||history?.file===file&&historyOffsets.some(offset=>flow.range[0]<=offset&&offset<=flow.range[1])||
               draftRecoveries.some(draft=>draft.file===file&&draft.start===flow.range[0]&&draft.text===flow.text)||
-              visiblePoints.some(({entry})=>file===entry.file&&flow.range[0]===entry.start&&
+              visibleEntries.some(entry=>file===entry.file&&flow.range[0]===entry.start&&
               flow.range[1]===entry.end&&flow.text===entry.text)))priority.add(page);
         }
         for(const page of priority)await view.loadDirectionalPage(page);
@@ -1216,7 +1217,14 @@ async function commitSources(sources,{file=state.file,policy=null,operation=null
     nativeCandidate=await client.prepare(sources,baselineBuildId,operation);
     trace?.mark('native-prepared');
     const candidate=await stageCandidate({revision:nativeCandidate.revision,identity:expectedIdentity,getIdentity,
-      compile:()=>client.compile(nativeCandidate.token),prepare:result=>prepareResult(result,null,sources,policy),policy,previousPageCount,requireVerified:true,verify:result=>client.verify(result.build_id),trace});
+      compile:()=>client.compile(nativeCandidate.token),prepare:result=>{
+        const context=inlineEditContext;
+        const entry=context?.entry;
+        const rebindEntry=entry&&context.surface.element===document.activeElement&&
+          !context.composing&&context.surface.value===entry.text&&sources[entry.file]===entry.expected_source?
+          entry:null;
+        return prepareResult(result,null,sources,policy,{...previewConfiguration(),rebindEntry});
+      },policy,previousPageCount,requireVerified:true,verify:result=>client.verify(result.build_id),trace});
     prepared=candidate.prepared;
     if(getIdentity()!==expectedIdentity)throw new StaleCandidate();
     state.mutating=true;editorReadOnly();updateControls();
@@ -2009,7 +2017,8 @@ function openInlineEdit(line,page,x,{extend=false,drag=false,word=false,vertical
   const range=word?surface.wordAt(row,x):null;
   const head=range?.end??Math.min(offset,surface.value.length);
   const anchor=range?.start??originalAnchor??(extend&&document.activeElement===surface.element?surface.selection?.anchor:undefined)??head;
-  surface.select(head,row,anchor,verticalX,point?.affinity??null);
+  const affinity=point?.offset===head?point.affinity:null;
+  surface.select(head,row,anchor,verticalX,affinity);
   if(entry.multiPage&&anchor!==head){
     const start={entry,offset:anchor,row:surface.rowAt(anchor)},end={entry,offset:head,row:surface.rowAt(head)};
     const selection=inlineRangeParts(index,start,end);
@@ -2019,8 +2028,8 @@ function openInlineEdit(line,page,x,{extend=false,drag=false,word=false,vertical
   if(!drag)return true;
   const initialView=state.view,initialRevision=state.revision;
   const mappedPages=new WeakMap();
-  const origin={entry,offset:anchor,row};
-  let lastHead=head,lastRow=row;
+  const origin={entry,offset:anchor,row,...(anchor===head?{affinity}:{})};
+  let lastHead=head,lastRow=row,lastAffinity=affinity;
   return (x,y,destination=page)=>{
     if(state.view!==initialView||!inlineSessions.has(context)||context.entry!==entry||
         state.revision!==initialRevision||state.opening||state.mode!=='inline'||
@@ -2035,7 +2044,8 @@ function openInlineEdit(line,page,x,{extend=false,drag=false,word=false,vertical
         !nearest||distance(hit.row)<distance(nearest.row)?hit:nearest,target?{entry,row:target}:null);
       if(neighbor&&(neighbor.entry!==entry||entry.multiPage)){
         const end=rangePointAtRow(neighbor.entry,neighbor.row,x),previous=pdfTextRange?.owner===context?pdfTextRange:null;
-        if(end&&previous&&end.row===previous.head.row&&end.offset===previous.head.offset)return true;
+        if(end&&previous&&end.row===previous.head.row&&end.offset===previous.head.offset&&
+            end.affinity===previous.head.affinity)return true;
         const selection=end&&inlineRangeParts(index,origin,end);
         if(selection)paintPdfTextRange(context,origin,end,selection,{reveal:false});
         // A drag may stop at a structural boundary between two source ranges.
@@ -2047,13 +2057,14 @@ function openInlineEdit(line,page,x,{extend=false,drag=false,word=false,vertical
       clearPdfTextRange();
       lastHead=null;
     }
-    const offset=surface.offsetAt(target,x);
+    const caret=target.clusters?bidiCaretAtX(target.clusters,x):null;
+    const offset=caret?.offset??surface.offsetAt(target,x);
     if(offset!==null){
       const next=Math.min(offset,surface.value.length);
-      if(next!==lastHead||target!==lastRow){
-        lastHead=next;lastRow=target;
-        const caret=target.clusters?bidiCaretAtX(target.clusters,x):null;
-        surface.select(next,target,anchor,null,caret?.affinity??null);
+      const affinity=caret?.offset===next?caret.affinity:null;
+      if(next!==lastHead||target!==lastRow||affinity!==lastAffinity){
+        lastHead=next;lastRow=target;lastAffinity=affinity;
+        surface.select(next,target,anchor,null,affinity);
         surface.drawSelection();
       }
     }
@@ -2186,7 +2197,8 @@ function capturePdfSelection(){
   if(!hasCurrentPdfCaret()||!fresh()||context.surface.element!==document.activeElement)return null;
   const {surface,entry}=context,own=surface.selection;
   if(!own)return null;
-  const caret={entry,offset:own.head,row:surface.rowAt(own.head),affinity:surface.affinity};
+  const caret={entry,offset:own.head,row:surface.rowAt(own.head),
+    affinity:surface.affinityAt(own.head)};
   const range=pdfTextRange?.owner===context&&pdfTextRange.view===state.view&&pdfTextRange.revision===state.revision
     ? {anchor:pdfTextRange.anchor,head:pdfTextRange.head}:null;
   return {view:state.view,caret,anchor:{entry,offset:own.anchor},range};
@@ -2228,6 +2240,12 @@ function focusMappedPdfPoint(point,{reveal=true}={}){
   return true;
 }
 
+function visualRangeEdge(entry,row,anchor,head,step){
+  if(!row?.clusters||row.start>Math.min(anchor,head)||Math.max(anchor,head)>row.end)return null;
+  const edge=bidiRangeEdge(row.clusters,anchor,head,step);
+  return edge?{...edge,entry,row}:null;
+}
+
 function handlePdfRangeKey(event,context){
   const selected=pdfTextRange?.owner===context?pdfTextRange:null;
   const horizontal=event.key==='ArrowLeft'||event.key==='ArrowRight';
@@ -2243,9 +2261,13 @@ function handlePdfRangeKey(event,context){
     if(selected){
       event.preventDefault();
       const {entry,offset,row}=selected.head;
+      const anchor=selected.anchor;
+      const visual=horizontal&&!word&&anchor.entry===entry&&(!anchor.row||anchor.row===row)
+        ? visualRangeEdge(entry,row,anchor.offset,offset,event.key==='ArrowLeft'?-1:1)
+        : null;
       const rtl=isRTLLine((row||entry.rows.find(line=>line.start<=offset&&offset<=line.end))?.line);
       const start=vertical?event.key==='ArrowUp':event.key===(rtl?'ArrowRight':'ArrowLeft');
-      const point=start?selected.range.start:selected.range.end;
+      const point=visual??(start?selected.range.start:selected.range.end);
       clearPdfTextRange();
       focusMappedPdfPoint(point);
       return true;
@@ -2254,14 +2276,26 @@ function handlePdfRangeKey(event,context){
     const mapOwnRow=isPdfSelectionOnly(context.entry)||!!context.entry.bidiLayout;
     if((!word&&!mapOwnRow)||!index||!fresh()||hasInlineDrafts())return false;
     const {surface,entry}=context,selection=surface.selection;
-    if(!selection||selection.anchor!==selection.head)return false;
+    if(!selection)return false;
     const row=surface.rowAt?.(selection.head)||entry.rows[0];
     const rtl=isRTLLine(row?.line);
     const step=event.key===(vertical?'ArrowUp':!row?.clusters&&rtl?'ArrowRight':'ArrowLeft')?-1:1;
-    const point={entry,offset:selection.head,row,affinity:surface.affinity};
+    const visualHorizontal=horizontal&&!word&&!!row?.clusters;
+    if(selection.anchor!==selection.head){
+      if(!visualHorizontal)return false;
+      const edge=visualRangeEdge(entry,row,selection.anchor,selection.head,step);
+      if(!edge)return false;
+      event.preventDefault();
+      focusMappedPdfPoint(edge);
+      return true;
+    }
+    const point={entry,offset:selection.head,row,affinity:surface.affinityAt(selection.head)};
     if(!mapOwnRow&&selection.head!==(step<0?0:entry.text.length))return false;
     const target=pdfArrowPoint(index,point,step,{vertical,word,column:surface.verticalX});
-    if(!target||target.entry===entry&&!mapOwnRow||!focusMappedPdfPoint(target))return false;
+    if(!target||target.entry===entry&&!mapOwnRow||!focusMappedPdfPoint(target)){
+      if(visualHorizontal)event.preventDefault();
+      return visualHorizontal;
+    }
     event.preventDefault();
     return true;
   }
@@ -2269,7 +2303,7 @@ function handlePdfRangeKey(event,context){
   if(!index||!fresh()||hasInlineDrafts())return false;
   const own=context.surface.selection;
   if(!selected&&!own)return false;
-  const head=selected?.head??{entry:context.entry,offset:own.head,row:context.surface.rowAt?.(own.head),affinity:context.surface.affinity};
+  const head=selected?.head??{entry:context.entry,offset:own.head,row:context.surface.rowAt?.(own.head),affinity:context.surface.affinityAt(own.head)};
   const anchor=selected?.anchor??{entry:context.entry,offset:own.anchor};
   const rtl=isRTLLine(head.row?.line||head.entry.rows[0].line);
   const step=event.key===(vertical?'ArrowUp':!head.row?.clusters&&rtl?'ArrowRight':'ArrowLeft')?-1:1;
@@ -2278,8 +2312,9 @@ function handlePdfRangeKey(event,context){
   const next=pdfArrowPoint(index,head,step,{vertical,word,column:head.column??context.surface.verticalX});
   const range=next&&inlineRangeParts(index,anchor,next);
   if(!range){
-    if(selected)event.preventDefault();
-    return !!selected;
+    const visualHorizontal=horizontal&&!word&&!!head.row?.clusters;
+    if(selected||visualHorizontal)event.preventDefault();
+    return !!selected||visualHorizontal;
   }
   event.preventDefault();
   if(next.entry===context.entry&&!next.entry.multiPage){

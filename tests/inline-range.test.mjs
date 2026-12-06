@@ -168,15 +168,18 @@ test('a rebuilt bidi view requires the saved side of a logical boundary',()=>{
     {start:1,end:2,direction:'rtl',left:10,right:20},
     {start:2,end:3,direction:'ltr',left:20,right:30},
   ];
-  const original={file:'main.tex',start:0,end:text.length,text,expected_source:text};
-  const row={start:0,end:text.length,clusters};
+  const originalRow={start:0,end:text.length,clusters};
+  const original={file:'main.tex',start:0,end:text.length,text,expected_source:text,rows:[originalRow]};
+  const row={...originalRow,clusters:clusters.map(cluster=>({...cluster,left:cluster.left+50,right:cluster.right+50}))};
   const entry={...original,rows:[row]};
   const byStart=new Map([[0,entry]]);
   const index={bySource:new Map([[original.file,byStart]])};
-  const saved={entry:original,offset:1,row,affinity:'leading'};
+  const saved={entry:original,offset:1,row:originalRow,affinity:'leading'};
   assert.deepEqual(reprojectRangePoint(index,saved),{entry,offset:1,row,affinity:'leading'});
   assert.deepEqual(reprojectRangePoint(index,{...saved,affinity:'trailing'}),
     {entry,offset:1,row,affinity:'trailing'});
+  assert.equal(currentRangeCaret(index,reprojectRangePoint(index,saved)).x,70);
+  assert.equal(currentRangeCaret(index,reprojectRangePoint(index,{...saved,affinity:'trailing'})).x,60);
 
   byStart.set(0,{...entry,rows:[{start:0,end:text.length,offsets:[0,1,2,3]}]});
   assert.equal(reprojectRangePoint(index,saved),null);
@@ -185,6 +188,25 @@ test('a rebuilt bidi view requires the saved side of a logical boundary',()=>{
   byStart.set(0,{...entry,rows:[{start:0,end:1,clusters:clusters.slice(0,1)}]});
   assert.equal(reprojectRangePoint(index,saved),null);
   assert.equal(reprojectRangePoint(index,{...saved,affinity:'trailing'}).affinity,'trailing');
+});
+
+test('a rebuilt bidi view refuses a side when the authored cluster direction or original proof changes',()=>{
+  const clusters=[
+    {start:0,end:1,direction:'ltr',left:0,right:8},
+    {start:1,end:2,direction:'rtl',left:10,right:18},
+    {start:2,end:3,direction:'ltr',left:20,right:28},
+  ];
+  const row={start:0,end:3,clusters};
+  const previous={file:'main.tex',start:0,end:3,text:'AאB',expected_source:'AאB\n\nAאB',rows:[row]};
+  const newRow={...row,clusters:clusters.map(cluster=>cluster.start===1?{...cluster,direction:'ltr'}:cluster)};
+  const updated={...previous,rows:[newRow]};
+  const index={bySource:new Map([[previous.file,new Map([[0,updated],[5,{...updated,start:5,end:8}]])]])};
+  const saved={entry:previous,offset:1,row,affinity:'leading'};
+  assert.equal(reprojectRangePoint(index,saved),null);
+  assert.equal(reprojectRangePoint(index,{...saved,affinity:'trailing'}).row,newRow);
+  index.bySource.get(previous.file).set(0,{...updated,rows:[row]});
+  assert.equal(reprojectRangePoint(index,{...saved,row:{...row}}),null);
+  assert.equal(reprojectRangePoint(index,{...saved,entry:{...previous,expected_source:'AאB'}}),null);
 });
 
 test('current mapped caret placement requires a current entry and the exact requested x stop',()=>{

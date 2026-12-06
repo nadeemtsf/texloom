@@ -2423,6 +2423,33 @@ test('PDF pointer drag extends into adjacent plain text and can return to its ow
  assert.equal(t.run('inlineEditContext.surface.selection.head'),4);
  assert.equal(t.native.history.length,0);
 });
+test('PDF drag follows two visual sides of the same logical offset',async()=>{
+ const t=await setup(),selected=[];
+ const text='aאבb';
+ const row={start:0,end:text.length,line:{text,page:1,x:0,y:10,height:10},clusters:[
+  {start:0,end:1,direction:'ltr',left:0,right:8},
+  {start:2,end:3,direction:'rtl',left:10,right:18},
+  {start:1,end:2,direction:'rtl',left:20,right:28},
+  {start:3,end:4,direction:'ltr',left:30,right:38},
+ ]};
+ const entry={file:'main.tex',start:0,end:text.length,text,expected_source:text,rows:[row],bidiLayout:{}};
+ const page={number:1,lines:[row.line]};
+ t.run(`(entry,row,selected)=>{
+  const surface={element:{},value:entry.text,offsetAt:()=>1,
+    select(head,row,anchor,_column,affinity){this.selection={head,anchor};selected.push([head,anchor,affinity])},
+    drawSelection(){}};
+  const context={entry,surface};
+  inlineSessions.add(context);inlineEditContext=context;document.activeElement=surface.element;
+  state.mode='inline';state.view.inlineIndex={entries:[entry],byLine:new Map([[row.line,{entry,row}]])};
+ }`)(entry,row,selected);
+ const drag=t.run('openInlineEdit')(row.line,page,8,{drag:true});
+ assert.equal(drag(28,15),true);
+ assert.equal(drag(8,15),true);
+ assert.equal(drag(8,15),true);
+ assert.deepEqual(selected.map(value=>Array.from(value)),[[1,1,'trailing'],[1,1,'leading'],[1,1,'trailing']]);
+ assert.equal(t.native.history.length,0);
+});
+
 test('Collapsing a PDF passage range preserves the chosen side of a soft wrap',async()=>{
  const t=await setup(),view=t.run('state.view');
  const first={start:0,end:4,offsets:[0,1,2,3,4],stops:[12,24,36,48,60],line:{page:1,x:12,y:25,height:10}};
@@ -2584,7 +2611,7 @@ test('keyboard selection crosses a natural page break and paints only mounted pa
      line:{text:'Second',x:10,y:20,height:10,page:2}};
    const entry={multiPage:true,page:1,text:'First Second',file:'main.tex',start:0,end:12,rows:[first,next],
      expected_source:'First Second',rowsByPage:new Map([[1,[first]],[2,[next]]])};
-   const surface={selection:{anchor:2,head:2},page:page1,rowAt:offset=>offset<6?first:next,clearSelection(){}};
+   const surface={selection:{anchor:2,head:2},page:page1,rowAt:offset=>offset<6?first:next,affinityAt:()=>null,clearSelection(){}};
    const context={entry,surface};
    state.view.pages=[page1,page2];state.view.lazy=true;
    state.view.inlineIndex={entries:[entry]};
@@ -2692,6 +2719,40 @@ test(`PDF preparation with ${history} history requests only the relevant directi
  await t.run("compile('manual')");
  assert.equal(t.run('state.result.build_id'),'new-pdf');
  assert.deepEqual(requested,history==='current'?[1,2,4]:[1]);
+});
+
+for(const condition of ['current','composing','focus-left','source-changed'])
+test(`a verified publication prepares only the eligible directional page when ${condition}`,async()=>{
+ const t=await setup(),requested=[];
+ const invoke=t.native.invoke.bind(t.native);
+ t.native.invoke=(name,args)=>{
+  if(name==='inline_glyphs'){
+   requested.push(args.page);
+   return Promise.resolve({glyphs:[]});
+  }
+  return invoke(name,args);
+ };
+ t.control.flows=source=>[{range:[0,source.length],text:source,expected:source}];
+ t.control.prepare=async result=>({result,pdf:{destroy:async()=>{}},pageCount:5,
+  pages:Array.from({length:5},(_,index)=>({number:index+1,lines:[]})),dispose(){}});
+ t.run(`condition=>{
+  const text='AאB';
+  const entry={file:'main.tex',start:0,end:3,text,expected_source:state.sources['main.tex'],rows:[{clusters:[]}]};
+  const element={};
+  inlineEditContext={entry,composing:condition==='composing',surface:{element,value:text}};
+  document.activeElement=condition==='focus-left'?{}:element;
+  findBidiCandidates=()=>new Map([
+   [1,[{file:entry.file,flow:{range:[4,7],text}}]],
+   [3,[{file:entry.file,flow:{range:[0,3],text}}]],
+   [4,[{file:entry.file,flow:{range:[9,12],text}}]],
+   [5,[{file:'custom.sty',flow:{range:[0,3],text}}]],
+  ]);
+  self.proposed={...state.sources,'custom.sty':'Other file changed'};
+  if(condition==='source-changed')self.proposed['main.tex']='Focused file changed';
+ }`)(condition);
+ assert.equal(await t.run('commitSources(self.proposed)'),true);
+ assert.deepEqual(requested,condition==='current'?[1,3]:[1]);
+ assert.equal(t.native.history.length,1);
 });
 
 for(const cancelled of [false,true]){
@@ -3998,4 +4059,78 @@ for(const scenario of ['browser completion','late echo','different window','newe
    assert.equal(f.t.native.history.length,0);
   }
  });
+}
+
+
+
+for(const [key,offset,affinity,x] of [['ArrowLeft',3,'trailing',10],['ArrowRight',1,'leading',30]]){
+ for(const backward of [false,true])test(`${key} collapses the ${backward?'backward':'forward'} selection to its physical RTL edge`,async()=>{
+  const t=await setup();
+  t.run(`backward=>{
+   const clusters=[
+    {start:0,end:1,direction:'ltr',left:0,right:10},
+    {start:2,end:3,direction:'rtl',left:10,right:20},
+    {start:1,end:2,direction:'rtl',left:20,right:30},
+    {start:3,end:4,direction:'ltr',left:30,right:40},
+   ];
+   const entry={text:'aאבb',bidiLayout:{},rows:[{clusters,line:{text:'aאבb'}}]};
+   state.view.inlineIndex={};
+   self.bidiContext={entry,surface:{selection:backward?{anchor:3,head:1}:{anchor:1,head:3}}};
+   focusMappedPdfPoint=point=>{self.movedBidiCaret=point;return true};
+  }`)(backward);
+  const event={key,preventDefault(){this.prevented=true}};
+  assert.equal(t.run('event=>handlePdfRangeKey(event,self.bidiContext)')(event),true);
+  assert.equal(event.prevented,true);
+  assert.deepEqual(Array.from(t.run('[self.movedBidiCaret.offset,self.movedBidiCaret.affinity,self.movedBidiCaret.x]')),[offset,affinity,x]);
+ });
+}
+
+for(const shiftKey of [false,true])test(`${shiftKey?'Shift+':'plain '}Arrow stays on the mapped caret when no visual position can be proven`,async()=>{
+ const t=await setup();
+ t.run(`{
+  const row={clusters:[{start:0,end:1,direction:'rtl',left:10,right:20}],line:{text:'א'}};
+  const entry={text:'א',bidiLayout:{},rows:[row]};
+  state.view.inlineIndex={};
+  self.bidiContext={entry,surface:{selection:{anchor:1,head:1},affinity:'trailing',affinityAt:offset=>offset===1?'trailing':null,rowAt:()=>row}};
+  pdfArrowPoint=()=>null;
+  focusMappedPdfPoint=()=>{throw Error('A boundary had no proven destination')};
+ }`);
+ const event={key:'ArrowLeft',shiftKey,preventDefault(){this.prevented=true}};
+ assert.equal(t.run('event=>handlePdfRangeKey(event,self.bidiContext)')(event),true);
+ assert.equal(event.prevented,true);
+});
+
+for(const [key,selected,expected] of [
+ ['ArrowLeft',[2,4],[3,'trailing',10]],
+ ['ArrowRight',[0,2],[1,'leading',30]],
+]){
+ for(const backward of [false,true]){
+  for(const overlay of [false,true])test(`${key} uses the outer selected glyph for a ${backward?'backward':'forward'} ${overlay?'overlay':'inline'} range`,async()=>{
+   const t=await setup();
+   t.run(`({selected,backward,overlay})=>{
+    const clusters=[
+     {start:0,end:1,direction:'ltr',left:0,right:10},
+     {start:2,end:3,direction:'rtl',left:10,right:20},
+     {start:1,end:2,direction:'rtl',left:20,right:30},
+     {start:3,end:4,direction:'ltr',left:30,right:40},
+    ];
+    const row={start:0,end:4,clusters,line:{text:'aאבb'}};
+    const laterRow={start:5,end:10,line:{text:'later',page:2}};
+    const entry={text:'aאבb later',bidiLayout:{},rows:[row,laterRow]};
+    const [start,end]=selected;
+    const [anchor,head]=backward?[end,start]:[start,end];
+    const point=offset=>({entry,row,offset});
+    state.view.inlineIndex={};
+    self.bidiEdgeContext={entry,surface:{selection:{anchor,head},rowAt:()=>row}};
+    if(overlay)pdfTextRange={owner:self.bidiEdgeContext,view:state.view,revision:state.revision,
+      anchor:point(anchor),head:point(head),range:{start:point(start),end:point(end)},layers:new Map()};
+    focusMappedPdfPoint=point=>{self.selectedGlyphEdge=point;return true};
+   }`)({selected,backward,overlay});
+   const event={key,preventDefault(){this.prevented=true}};
+   assert.equal(t.run('event=>handlePdfRangeKey(event,self.bidiEdgeContext)')(event),true);
+   assert.equal(event.prevented,true);
+   assert.deepEqual(Array.from(t.run('[self.selectedGlyphEdge.offset,self.selectedGlyphEdge.affinity,self.selectedGlyphEdge.x]')),expected);
+   assert.equal(t.run('pdfTextRange'),null);
+  });
+ }
 }
