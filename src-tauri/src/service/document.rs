@@ -25,6 +25,9 @@ pub(super) struct Pending {
 }
 impl DocumentSlot {
     pub(super) fn revision(&self) -> u64 { self.session.revision().0 }
+    pub(super) fn source(&self, file: &str) -> Option<&str> {
+        self.session.sources().get(file).map(String::as_str)
+    }
     pub(super) fn discard(&mut self, token: &str) {
         self.pending.remove(token);
     }

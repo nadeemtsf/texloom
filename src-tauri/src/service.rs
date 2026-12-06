@@ -615,6 +615,7 @@ impl Backend {
         let (input, line) = synctex::inverse(&output)?;
         let file = synctex::project_input(&build.directory, input)?;
         let _project = self.project_root(&build.project_id)?;
+        self.check_inverse_source(&build, &file, line)?;
         Ok(SourceLocation {
             file,
             line,
