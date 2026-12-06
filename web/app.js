@@ -1806,8 +1806,12 @@ function openInlineEdit(line,page,x,{extend=false,drag=false,word=false,vertical
     surface.initialize(entry,state.view.scale);
     surface.position(page,entry,state.view.scale,surfaceElements.scroller);
     const ownsInput=()=>inlineSessions.has(context)&&document.activeElement===node;
+    let compositionEndNeedsBlur=false,finalCompositionText=null;
+    const matchesFinalCompositionInput=event=>event.isTrusted&&event.inputType==='insertText'&&
+      context.composing&&context.compositionEnd!=null&&finalCompositionText!==null&&
+      event.data===finalCompositionText&&(!compositionEndNeedsBlur||context.compositionBlurred);
     const acceptsInput=event=>ownsInput()||inlineSessions.has(context)&&context.composing&&
-      event.isTrusted&&(event.isComposing||event.inputType==='insertFromComposition');
+      event.isTrusted&&(event.isComposing||event.inputType==='insertFromComposition'||matchesFinalCompositionInput(event));
     const releaseInput=()=>{
       // Moving focus to a PDF hit can leave the browser selection in this
       // draft. Keep its DOM for Save and reopening, but disable native edits.
@@ -1839,8 +1843,9 @@ function openInlineEdit(line,page,x,{extend=false,drag=false,word=false,vertical
     };
     node.oninput=event=>{
       if(!acceptsInput(event))return;
+      if(matchesFinalCompositionInput(event))finalCompositionText=null;
       if(context.composing&&event.isTrusted&&event.isComposing&&event.inputType==='insertCompositionText')
-        context.trustedEmptyCompositionInput=event.data===null||event.data==='';
+        context.trustedCompositionInput=event.data??'';
       const captured=context.selectionInput;
       context.selectionInput=null;
       if(pdfTextRange?.owner===context||context.virtualComposition){
@@ -1878,7 +1883,9 @@ function openInlineEdit(line,page,x,{extend=false,drag=false,word=false,vertical
     };
     context.onCompositionStart=event=>{
       if(event?.isTrusted===false||!ownsInput())return;
-      context.trustedEmptyCompositionInput=false;
+      context.trustedCompositionInput=null;
+      context.compositionBlurred=false;
+      finalCompositionText=null;
       context.selectionInput=null;
       capturePdfDraftSelection(context);
       clearTimeout(context.compositionEnd);context.compositionEnd=null;
@@ -1894,18 +1901,28 @@ function openInlineEdit(line,page,x,{extend=false,drag=false,word=false,vertical
       updateControls();
     };
     context.onCompositionEnd=event=>{
-      // WebView2 can report an untrusted empty end after a trusted deletion
-      // of the preedit. Only the browser's composing input corroborates it.
-      const emptyEnd=event?.data==='';
-      if(emptyEnd&&event.isTrusted===false&&!context.trustedEmptyCompositionInput)return;
-      const cancelled=emptyEnd&&(event.isTrusted||context.trustedEmptyCompositionInput);
+      if(!context.composing)return;
+      const data=event?.data,cancelled=data==='';
+      const corroboratedCancellation=cancelled&&context.trustedCompositionInput==='';
+      const requiresBlur=!event?.isTrusted&&!corroboratedCancellation;
+      // WebView2 can end a nonempty preedit just before trusted focus loss,
+      // with an untrusted event that repeats the browser's last preedit input.
+      if(requiresBlur&&(!data||data!==context.trustedCompositionInput||
+          context.compositionEnd!=null&&!compositionEndNeedsBlur))return;
       // Chromium can send the final input event after compositionend.
       clearTimeout(context.compositionEnd);
+      compositionEndNeedsBlur=requiresBlur;
+      // The final trusted insertion can reach this host after focus has moved.
+      // Match it to the pending completion rather than accepting later input here.
+      finalCompositionText=data||null;
       context.compositionEnd=setTimeout(()=>{
         context.compositionEnd=null;
+        finalCompositionText=null;
         if(!inlineSessions.has(context))return;
+        if(requiresBlur&&(!context.compositionBlurred||ownsInput()||data!==context.trustedCompositionInput))return;
         context.composing=false;
-        context.trustedEmptyCompositionInput=false;
+        context.trustedCompositionInput=null;
+        context.compositionBlurred=false;
         if(!ownsInput())releaseInput();
         const request=context.compileAfterComposition;
         context.compileAfterComposition=null;
@@ -1946,10 +1963,12 @@ function openInlineEdit(line,page,x,{extend=false,drag=false,word=false,vertical
     node.addEventListener('compositionstart',context.onCompositionStart);
     node.addEventListener('compositionend',context.onCompositionEnd);
     node.onfocus=()=>{
+      context.compositionBlurred=false;
       if(!selectionOnly)node.contentEditable='plaintext-only';
       inlineEditContext=context;updateControls();
     };
-    node.onblur=()=>{
+    node.onblur=event=>{
+      if(context.composing&&event?.isTrusted)context.compositionBlurred=true;
       context.selectionInput=null;
       if(pdfTextRange?.owner===context)clearPdfTextRange();
       context.lastSelection=surface.selection||context.lastSelection;

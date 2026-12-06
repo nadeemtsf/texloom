@@ -2762,6 +2762,69 @@ test('a completely erased PDF paragraph commits the exact deletion and reopens a
  assert.equal(t.run('self.focused'),true);
 });
 
+async function browserCompositionHandoff(){
+ const f=await clipboardPDFDraft();
+ const context=f.t.run('inlineEditContext');
+ f.t.elements.get('auto').checked=false;
+ f.input.onfocus();
+ f.select(15,9);
+ f.input.listeners.get('compositionstart')(f.event());
+ const preedit=text=>{
+   f.input.value='Original '+text;
+   f.select(f.input.value.length,f.input.value.length);
+   f.input.oninput(f.event({isComposing:true,inputType:'insertCompositionText',data:text}));
+ };
+ const end=(data,trust=false)=>f.input.listeners.get('compositionend')(f.event({isTrusted:trust,data}));
+ const blur=trust=>{
+   f.t.run('document.activeElement={className:"line-hit"}');
+   f.input.onblur({isTrusted:trust});
+ };
+ preedit('café');
+ return {f,context,preedit,end,blur};
+}
+
+for(const blurFirst of [false,true])
+test(`a corroborated nonempty PDF composition ends with trusted blur ${blurFirst?'before':'after'} the end event`,async()=>{
+ const {f,context,end,blur}=await browserCompositionHandoff();
+ if(blurFirst)blur(true);
+ end('café');
+ if(!blurFirst)blur(true);
+ assert.equal(context.composing,true);
+ assert.ok(context.compositionEnd);
+ await context.compositionEnd.fn();
+ assert.equal(context.composing,false);
+ assert.equal(f.input.contentEditable,'false');
+ assert.equal(f.input.value,'Original café');
+ assert.equal(context.pendingReplacement.change.selection.content,'source');
+ assert.equal(f.t.native.history.length,0);
+ await f.t.elements.get('compile').onclick();
+ assert.equal(f.t.native.sources['main.tex'],'Original café');
+ assert.equal(f.t.native.history.length,1);
+});
+
+for(const missing of ['still focused','synthetic blur','mismatched preedit','changed preedit'])
+test(`an untrusted nonempty PDF composition end with ${missing} remains provisional`,async()=>{
+ const {f,context,preedit,end,blur}=await browserCompositionHandoff();
+ end(missing==='mismatched preedit'?'other':'café');
+ if(missing!=='still focused')blur(missing!=='synthetic blur');
+ if(missing==='changed preedit')preedit('cafés');
+ await context.compositionEnd?.fn();
+ assert.equal(context.composing,true);
+ assert.equal(f.t.native.history.length,0);
+ assert.equal(f.input.value,'Original '+(missing==='changed preedit'?'cafés':'café'));
+});
+
+test('an untrusted PDF composition end cannot supersede a queued trusted completion',async()=>{
+ const {f,context,end}=await browserCompositionHandoff();
+ end('café',true);
+ const trusted=context.compositionEnd;
+ end('café');
+ assert.equal(context.compositionEnd,trusted);
+ await trusted.fn();
+ assert.equal(context.composing,false);
+ assert.equal(f.input.value,'Original café');
+});
+
 test('PDF composition settles late input once and keeps the original range for Undo',async()=>{
  const f=await clipboardPDFDraft(),calls=[];
  const context=f.t.run('inlineEditContext');
@@ -2775,6 +2838,9 @@ test('PDF composition settles late input once and keeps the original range for U
  f.input.value='First מרSecond';
  f.input.oninput({isComposing:true});
  assert.equal(context.pendingReplacement,undefined);
+ f.input.listeners.get('compositionend')({isTrusted:false,data:'מר'});
+ assert.equal(context.composing,true);
+ assert.equal(f.t.run('self.timers.some(timer=>timer.delay===0&&!timer.canceled)'),false);
  assert.equal(await f.t.run('flushInlineEdit')(context),false);
  f.input.listeners.get('compositionend')(f.event({data:'מְר'}));
  f.input.value='First מְרSecond';
@@ -2782,6 +2848,9 @@ test('PDF composition settles late input once and keeps the original range for U
  assert.equal(context.composing,true);
  f.t.run('self.timers.find(timer=>timer.delay===0&&!timer.canceled).fn()');
  assert.equal(context.composing,false);
+ const settledTimers=f.t.run('self.timers.length');
+ f.input.listeners.get('compositionend')(f.event({data:'מְר'}));
+ assert.equal(f.t.run('self.timers.length'),settledTimers);
  assert.deepEqual(calls,[]);
  assert.equal(await f.t.run('flushInlineEdit')(context),false);
  assert.equal(calls.length,1);
@@ -3749,6 +3818,54 @@ for(const keepFirst of [false,true])test(`recovery keeps same-file and included 
  assert.deepEqual(t.native.sources,committed);
  await t.elements.get('undo').onclick();
  assert.deepEqual(t.native.sources,original);
+});
+
+for(const mode of ['trusted completion','corroborated completion','composition input','wrong data','untrusted input','no pending end'])
+test(`blurred PDF composition final input enforces ${mode}`,async()=>{
+ const {f,context,preedit,end,blur}=await browserCompositionHandoff();
+ const isTrustedCompletion=mode!=='corroborated completion';
+ if(isTrustedCompletion)preedit('caf');
+ if(mode!=='no pending end')end('café',isTrustedCompletion);
+ blur(true);
+ const destination=f.t.run('document.activeElement');
+ const isAllowed=['trusted completion','corroborated completion','composition input'].includes(mode);
+ const options={isTrusted:mode!=='untrusted input',isComposing:false,
+  inputType:mode==='composition input'?'insertFromComposition':'insertText',data:mode==='wrong data'?'X':'café'};
+ const event=f.event(options);
+ f.input.onbeforeinput(event);
+ assert.equal(!!event.prevented,!isAllowed);
+ assert.equal(f.t.run('document.activeElement'),destination);
+ assert.equal(f.t.native.history.length,0);
+ if(!isAllowed)return;
+
+ f.input.value='Original café';f.select(13,13);f.input.oninput(f.event(options));
+ if(mode!=='composition input'){
+  const duplicate=f.event(options);
+  f.input.onbeforeinput(duplicate);
+  assert.equal(!!duplicate.prevented,true,'the allowance is consumed by the first actual input');
+ }
+ await context.compositionEnd.fn();
+ assert.equal(context.composing,false);
+ assert.equal(f.input.contentEditable,'false');
+ assert.equal(context.pendingReplacement.change.selection.content,'source');
+ assert.equal(context.pendingReplacement.change.replacement,'café');
+ assert.equal(f.t.run('document.activeElement'),destination);
+ const late=f.event(options);f.input.onbeforeinput(late);
+ assert.equal(!!late.prevented,true,'the settled host cannot accept a later insertion');
+ const invoke=f.t.native.invoke.bind(f.t.native);
+ const saves=[];
+ f.t.native.invoke=async(name,args)=>{
+  if(name!=='save_document')return invoke(name,args);
+  const snapshot=f.t.native.snapshot();
+  saves.push(snapshot.sources['main.tex']);
+  return {revision:snapshot.revision,recovery:snapshot.recovery};
+ };
+ await f.t.elements.get('save').onclick();
+ assert.deepEqual(saves,['Original café']);
+ assert.equal(f.t.native.history.length,1);
+ assert.equal(f.t.run('document.activeElement'),destination);
+ await f.t.elements.get('undo').onclick();
+ assert.equal(f.t.native.sources['main.tex'],'Original source');
 });
 
 for(const mode of ['text index','dispose throws','destroy rejects','missing draft mapping'])
