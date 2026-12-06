@@ -182,6 +182,7 @@ impl Backend {
             pending: HashMap::new(),
             protection: Default::default(),
             source_intents: Default::default(),
+            last_visual_commit: None,
         };
         slot.start_typing_recovery(&self.root, &recovered.disk);
         let (recoveries, recovery_error) = match if source_only {

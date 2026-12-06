@@ -62,6 +62,7 @@ async function setup({tracing=false,presentation=false}={}){
  let script=source.replace(/^import .*;\r?$/gm,'');
  script=script.replace(/\nvoid launchApp\(\);\s*$/,'\n');vm.runInContext(script,context);
  const run=s=>vm.runInContext(s,context);
+ run('self.realPublishPrepared=publishPrepared');
  run("state.project={id:'test',main:'main.tex'};state.compileApproved=true;state.sources={'main.tex':'Original source','custom.sty':'Style source'};state.saved=structuredClone(state.sources);state.file='main.tex';state.revision=0;state.compiled=0;state.result={build_id:'last-good'};state.view={pageCount:1,pages:[],scale:1,prepareSelectionProof:async()=>{}};syncEditor=()=>{};publishPrepared=(prepared,result)=>{state.pdf=prepared.pdf;state.result=result;state.compiled=state.revision};");
  run("state.client=new DocumentClient(invoke,'test',initialSnapshot,{changed:acceptDocument,failed:syncFailed});projectSessions.remember(state.project,state.client);");
  return {run,control,native,model,composition,elements};
@@ -195,11 +196,146 @@ test('a native commit followed by publication failure remains a commit and prese
  assert.equal(t.run('state.busy||state.mutating'),false);assert.equal(destroyed,0);
 });
 
-test('a lost acknowledgement after native commit stops replica writes instead of retrying or declaring refusal',async()=>{
- const t=await setup(),original=t.native.invoke.bind(t.native);let commits=0;
- t.native.invoke=async(name,args)=>{const result=await original(name,args);if(name==='document_commit'){commits++;throw Error('Synthetic acknowledgement loss')}return result};
+for(const duringBinding of [false,true])test(duringBinding
+ ?'a failed canvas bind restores the previous reading view after native commit'
+ :'a failed replacement mount preserves the previous reading view after native commit',async()=>{
+ const t=await setup();
+ let candidateDestroyed=0;
+ t.control.prepare=async result=>({result,pdf:{destroy:async()=>{candidateDestroyed++}},
+   pageCount:1,objects:new Map(),unclosed:new Set()});
+ t.run(`duringBinding=>{
+   publishPrepared=self.realPublishPrepared;
+   self.previousView=state.view;
+   self.previousPdf=state.pdf={destroy(){self.previousPdfDestroyed=true}};
+   state.view.dispose=()=>{self.previousViewDisposed=true};
+   globalThis.publishPDFView=()=>{
+     if(!duringBinding)throw Error('Synthetic viewport mount failure');
+     self.candidateMounted=true;
+   };
+   globalThis.returnPDFView=view=>{self.restoredView=view};
+   canvas.bind=view=>{
+     if(view!==self.previousView)throw Error('Synthetic canvas binding failure');
+     self.restoredBinding=view;
+   };
+ }`)(duringBinding);
+ await assert.rejects(t.run("commitSources({...state.sources,'main.tex':'Changed source'})"),{name:'CommittedPresentationFailure'});
+ assert.equal(t.run('state.view===self.previousView&&state.pdf===self.previousPdf'),true);
+ assert.equal(t.run('self.restoredView===self.previousView'),true);
+ assert.equal(t.run('self.candidateMounted===true'),duringBinding);
+ assert.equal(t.run('self.restoredBinding===self.previousView'),duringBinding);
+ assert.equal(t.run('self.previousViewDisposed||self.previousPdfDestroyed'),undefined);
+ assert.equal(t.run('state.result.build_id'),'last-good');
+ assert.equal(t.run('fresh()'),false);
+ assert.equal(candidateDestroyed,1);
+ assert.equal(t.native.history.length,1);
+ assert.equal(t.native.sources['main.tex'],'Changed source');
+});
+
+for(const duringBinding of [false,true])test(duringBinding
+ ?'a failed first canvas bind resets the uncompiled preview'
+ :'a failed first mount resets the uncompiled preview',async()=>{
+ const t=await setup();
+ let disposed=0,destroyed=0;
+ t.control.prepare=async result=>({result,pageCount:1,pages:[],scale:1,dispose(){disposed++},
+   pdf:{destroy:async()=>{destroyed++}}});
+ t.run(`duringBinding=>{
+   state.view=state.pdf=state.result=null;
+   state.compiled=-1;
+   publishPrepared=self.realPublishPrepared;
+   $('pages').replaceChildren=(...nodes)=>{self.pageNodes=nodes.length};
+   $('empty').classList.add=()=>{self.placeholderHidden=true};
+   $('empty').classList.remove=()=>{self.placeholderHidden=false};
+   globalThis.publishPDFView=(view,{pages,count,empty})=>{
+     pages.replaceChildren('candidate page');count.textContent='1 page';
+     empty.classList.add('hidden');
+     if(!duringBinding)throw Error('Synthetic first mount failure');
+   };
+   canvas.bind=view=>{
+     if(view)throw Error('Synthetic first canvas bind failure');
+     self.canvasReset=true;
+   };
+ }`)(duringBinding);
+ await t.run('compile()');
+ assert.equal(t.run('state.view'),null);
+ assert.equal(t.run('state.pdf'),null);
+ assert.equal(t.run('state.compiled'),-1);
+ assert.equal(t.run('self.pageNodes'),0);
+ assert.equal(t.run('self.placeholderHidden'),false);
+ assert.equal(t.run('self.canvasReset===true'),duringBinding);
+ assert.equal(t.elements.get('page-count').textContent,'Not compiled');
+ assert.equal(disposed,1);
+ assert.equal(destroyed,1);
+ assert.equal(t.native.history.length,0);
+});
+
+test('a post-mount UI failure retires the old PDF and retains the pinned new reading view',async()=>{
+ const t=await setup();
+ let candidateDestroyed=0;
+ const pdf={destroy:async()=>{candidateDestroyed++}};
+ t.control.prepare=async result=>({result,pdf,pageCount:1,objects:new Map(),unclosed:new Set()});
+ t.run(`{
+   publishPrepared=self.realPublishPrepared;
+   self.oldPdfDestroyCount=0;
+   self.oldViewDisposeCount=0;
+   state.pdf={destroy(){self.oldPdfDestroyCount++}};
+   state.view.dispose=()=>{self.oldViewDisposeCount++};
+   globalThis.publishPDFView=view=>{self.mountedView=view};
+   canvas.bind=()=>{};
+   state.client.pin=async build=>{self.pinnedBuild=build};
+   pdfSearch.reset=()=>{throw Error('Synthetic search UI update failure')};
+ }`);
+ await assert.rejects(t.run("commitSources({...state.sources,'main.tex':'Changed source'})"),{name:'CommittedPresentationFailure'});
+ assert.equal(t.run('state.view===self.mountedView'),true);
+ assert.equal(t.run('state.pdf'),pdf);
+ assert.equal(t.run('self.pinnedBuild===state.result.build_id'),true);
+ assert.equal(t.run('self.oldPdfDestroyCount'),1);
+ assert.equal(t.run('self.oldViewDisposeCount'),1);
+ assert.equal(t.run('fresh()'),false);
+ assert.equal(candidateDestroyed,0);
+ assert.equal(t.native.history.length,1);
+});
+
+test('an exact native receipt recovers a lost visual commit acknowledgement without replaying the edit',async()=>{
+ const t=await setup(),original=t.native.invoke.bind(t.native),operations=[];
+ t.native.invoke=async(name,args)=>{
+  if(name==='document_commit_status'){
+   operations.push({name,...args});
+   return {status:'committed',token:args.token,build_id:args.buildId,from_revision:0,revision:1,snapshot:t.native.snapshot()};
+  }
+  const result=await original(name,args);
+  if(name==='document_commit'){operations.push({name,...args});throw Error('Synthetic acknowledgement loss')}
+  return result;
+ };
+ assert.equal(await t.run("commitSources({...state.sources,'main.tex':'Changed source'},{historySelection:{file:'main.tex',anchor:8,head:0}})"),true);
+ assert.deepEqual(operations.map(op=>op.name),['document_commit','document_commit_status']);
+ const [commit,lookup]=operations;
+ assert.deepEqual(structuredClone(commit.historySelection.before),{file:'main.tex',anchor:8,head:0,secondary:[]});
+ assert.deepEqual(lookup,{name:'document_commit_status',projectId:commit.projectId,token:commit.token,buildId:commit.buildId});
+ assert.equal(t.native.history.length,1);
+ assert.equal(t.run("state.sources['main.tex']"),'Changed source');
+ assert.equal(t.run('state.client.error'),null);
+ await t.run('undo()');
+ assert.equal(t.native.sources['main.tex'],'Original source');
+ assert.deepEqual(t.native.snapshot().selection,{file:'main.tex',anchor:8,head:0,secondary:[]});
+});
+
+for(const status of ['unknown','wrong-build','newer-source'])test(`a lost visual commit acknowledgement stops writes when lookup returns ${status}`,async()=>{
+ const t=await setup(),original=t.native.invoke.bind(t.native);let commits=0,lookups=0;
+ t.native.invoke=async(name,args)=>{
+  if(name==='document_commit_status'){
+   lookups++;
+   if(status==='unknown')return {status:'unknown'};
+   const snapshot=t.native.snapshot();
+   if(status==='newer-source')snapshot.revision++;
+   return {status:'committed',token:args.token,build_id:status==='wrong-build'?'other':args.buildId,from_revision:0,revision:1,snapshot};
+  }
+  const result=await original(name,args);
+  if(name==='document_commit'){commits++;throw Error('Synthetic acknowledgement loss')}
+  return result;
+ };
  await assert.rejects(t.run("commitSources({...state.sources,'main.tex':'Changed source'})"),{name:'CommitStatusUnknown'});
- assert.equal(commits,1);assert.equal(t.native.history.length,1);assert.equal(t.native.sources['main.tex'],'Changed source');
+ assert.equal(commits,1);assert.equal(lookups,1);assert.equal(t.native.history.length,1);assert.equal(t.native.sources['main.tex'],'Changed source');
+ assert.equal(t.run("state.sources['main.tex']"),'Original source');
  assert.equal(t.run('state.client.error.name'),'CommitStatusUnknown');assert.equal(t.run('state.busy||state.mutating'),false);
  await assert.rejects(t.run("state.client.edit('main.tex',[{offset:0,length:0,text:'Must not apply'}])"));
  assert.equal(t.native.sources['main.tex'],'Changed source');
@@ -212,6 +348,164 @@ test('an ordinary compile waiting for an old client never compiles a newly opene
  const pending=t.run('compile()');
  t.run("state.client={error:null,compile(){throw Error('New unapproved client was compiled')}};state.compileApproved=false;self.releaseCompileFlush()");
  await pending;assert.equal(calls,0);assert.equal(t.run('state.busy'),false);
+});
+
+test('a manual preview that returns during source composition resumes after the composition settles',async()=>{
+ const t=await setup();
+ t.run("$('auto').checked=false");
+ let start,release,calls=0;
+ const building=new Promise(resolve=>{start=resolve});
+ t.control.compile=async()=>{
+  calls++;
+  if(calls===1){
+   await new Promise(resolve=>{release=resolve;start()});
+   return {ok:true,build_id:'during-source-composition'};
+  }
+  return {ok:true,build_id:'after-source-composition'};
+ };
+ const compiling=t.run("compile('manual')");
+ await building;
+ t.composition.compositionstart();
+ release();
+ await compiling;
+ assert.equal(t.run('state.result.build_id'),'last-good');
+ assert.equal(t.run('state.composing'),true);
+ assert.equal(t.run('fresh()'),false);
+ assert.equal(t.run('state.pending'),'manual');
+ assert.equal(calls,1);
+ t.composition.compositionend();
+ for(let i=0;i<25&&t.run('state.result.build_id')!=='after-source-composition';i++)
+  await new Promise(resolve=>setTimeout(resolve,4));
+ assert.equal(t.run('state.result.build_id'),'after-source-composition');
+ assert.equal(t.run('state.busy||state.composing||!!state.pending'),false);
+ assert.equal(calls,2);
+ assert.equal(t.native.history.length,0);
+});
+
+test('source composition that starts during a manual compile flush defers work until it settles',async()=>{
+ const t=await setup();
+ t.run("$('auto').checked=false");
+ t.run(`
+  const originalFlush=state.client.flush.bind(state.client);
+  state.client.flush=()=>new Promise(resolve=>{
+    self.releaseSourceFlush=()=>{state.client.flush=originalFlush;resolve()};
+  });
+ `);
+ let calls=0;
+ t.control.compile=async()=>{
+  calls++;
+  return {ok:true,build_id:'after-deferred-flush'};
+ };
+ const compiling=t.run("compile('manual')");
+ t.composition.compositionstart();
+ t.run('self.releaseSourceFlush()');
+ await compiling;
+ assert.equal(calls,0);
+ assert.equal(t.run('state.pending'),'manual');
+ t.composition.compositionend();
+ for(let i=0;i<25&&t.run('state.result.build_id')!=='after-deferred-flush';i++)
+  await new Promise(resolve=>setTimeout(resolve,4));
+ assert.equal(t.run('state.result.build_id'),'after-deferred-flush');
+ assert.equal(calls,1);
+});
+
+test('manual Compile pressed during source composition builds the settled source once with Auto compile off',async()=>{
+ const t=await setup(),requests=[];
+ t.run("$('auto').checked=false;state.compileApproved=false");
+ t.control.compile=async request=>{
+  requests.push(request);
+  return {ok:true,build_id:'settled-source'};
+ };
+ t.composition.compositionstart();
+ assert.equal(t.elements.get('compile').disabled,false);
+ await t.elements.get('compile').onclick();
+ await t.elements.get('compile').onclick();
+ assert.equal(t.run('state.pending'),'manual');
+ assert.equal(t.elements.get('cancel-compile').disabled,false);
+ assert.equal(t.elements.get('compile-state').textContent,'Compile queued');
+ assert.equal(t.run('state.compileApproved'),false);
+ assert.equal(t.run('state.result.build_id'),'last-good');
+ assert.equal(t.run('fresh()'),false);
+ assert.equal(requests.length,0);
+
+ t.composition.compositionend();
+ t.control.onEdit({changes:[{rangeOffset:0,rangeLength:0,text:'Committed '}]});
+ for(let i=0;i<25&&t.run('state.result.build_id')!=='settled-source';i++)
+  await new Promise(resolve=>setTimeout(resolve,4));
+ assert.equal(t.run('state.result.build_id'),'settled-source');
+ assert.equal(t.run('state.compiled'),1);
+ assert.equal(t.run('state.busy||state.composing||!!state.pending'),false);
+ assert.equal(t.elements.get('cancel-compile').disabled,true);
+ assert.deepEqual(requests.map(({sources,revision})=>[sources['main.tex'],revision]),[['Committed Original source',1]]);
+});
+
+for(const beforeSettlement of [false,true])test(beforeSettlement
+ ?'Cancel compile removes a queued source request without interrupting composition'
+ :'Cancel compile remains available before a settled source callback runs',async()=>{
+ const t=await setup(),cancel=t.elements.get('cancel-compile');
+ let calls=0;
+ t.run(`$('auto').checked=false;
+   state.client.cancel=async()=>{self.cancelledNative=true};updateControls()`);
+ assert.equal(cancel.disabled,true);
+ t.control.compile=async()=>{calls++;return {ok:true,build_id:'retried-request'}};
+ t.composition.compositionstart();
+ await t.elements.get('compile').onclick();
+ assert.equal(t.run('state.pending'),'manual');
+ if(!beforeSettlement)t.composition.compositionend();
+ assert.equal(cancel.disabled,false);
+ await cancel.onclick();
+ assert.equal(cancel.disabled,true);
+ assert.equal(t.run('state.composing'),beforeSettlement);
+ if(beforeSettlement)t.composition.compositionend();
+ t.control.onEdit({changes:[{rangeOffset:0,rangeLength:0,text:'Committed '}]});
+ await new Promise(resolve=>setTimeout(resolve,4));
+ assert.equal(calls,0);
+ assert.equal(t.run('self.cancelledNative'),undefined);
+ assert.equal(t.run('state.pending'),false);
+ assert.equal(t.run('state.result.build_id'),'last-good');
+ assert.equal(t.run('state.sources["main.tex"]'),'Committed Original source');
+ await t.elements.get('compile').onclick();
+ assert.equal(calls,1);
+ assert.equal(t.run('state.result.build_id'),'retried-request');
+});
+
+for(const malformedAcknowledgement of [false,true])test(malformedAcknowledgement
+ ?'a preview cannot publish after a newer edit fails source synchronization'
+ :'a preview cannot publish while a newer source write still awaits acknowledgement',async()=>{
+ const t=await setup();
+ t.run("$('auto').checked=false");
+ let startVerify,finishVerify,finishEdit;
+ const verifying=new Promise(resolve=>{startVerify=resolve});
+ const waitingForEdit=new Promise(resolve=>{finishEdit=resolve});
+ t.control.verify=async()=>{
+  startVerify();
+  await new Promise(resolve=>{finishVerify=resolve});
+ };
+ const nativeInvoke=t.native.invoke.bind(t.native);
+ t.native.invoke=async(name,args)=>{
+  if(name==='document_edit'){
+   if(malformedAcknowledgement)return {revision:99};
+   await waitingForEdit;
+  }
+  return nativeInvoke(name,args);
+ };
+ const compiling=t.run("compile('manual')");
+ await verifying;
+ const editing=t.run("state.client.edit('main.tex',[{offset:0,length:0,text:'New '}])");
+ if(malformedAcknowledgement)await assert.rejects(editing);
+ else assert.equal(t.run('state.client.pending'),1);
+ finishVerify();
+ await compiling;
+ assert.equal(t.run('state.result.build_id'),'last-good');
+ assert.equal(t.run('state.busy'),false);
+ if(malformedAcknowledgement){
+  assert.equal(t.run('state.client.error.name'),'DocumentProtocolError');
+  assert.match(t.elements.get('banner').textContent,/Source synchronization paused/);
+ }else{
+  finishEdit();
+  await editing;
+  assert.equal(t.run("state.sources['main.tex']"),'New Original source');
+ }
 });
 
 test('clean close marks the cache and canceling a dirty close keeps the editor open',async()=>{
@@ -364,8 +658,11 @@ test('primary and secondary Monaco cursors reach the ordered native metadata pro
 
 test('composition pauses canvas actions, compilation and history until it ends',async()=>{
  const t=await setup();let builds=0;t.control.compile=async()=>{builds++;throw new Error('Not expected');};
+ t.run("$('auto').checked=true");
  t.composition.compositionstart();assert.equal(t.run('fresh()'),false);
- await t.run('compile()');await t.model.undo();assert.equal(builds,0);
+ await t.run("compile('auto')");await t.model.undo();assert.equal(builds,0);
+ assert.equal(t.run('state.pending'),false);
+ t.run("$('auto').checked=false");
  t.composition.compositionend();assert.equal(t.run('state.composing'),false);
 });
 
@@ -1341,6 +1638,91 @@ async function pausedPDFDraft(){
  return {t,input,auto,edit,timers,nextInlineTimer,builds:()=>builds,original};
 }
 
+for(const firstFile of ['main.tex','notes.tex'])
+test(`a committed ${firstFile} preview failure preserves and rebinds the unchanged sibling draft`,async()=>{
+ const t=await probeSetup();
+ const compile=t.elements.get('compile');
+ const firstPassages={'main.tex':'Main passage.','notes.tex':'Included passage.'};
+ const secondFile=firstFile==='main.tex'?'notes.tex':'main.tex';
+ t.native.sources={...firstPassages,'custom.sty':'Style source'};
+ const inlineFlow=text=>({range:[0,text.length],text,expected:text});
+ const {buildInlineIndex}=await import('../web/core/inline-text.js');
+ const shell={getBoundingClientRect:()=>({left:0,top:0,width:550,height:700})};
+ const pageFor=(sources,file,number)=>({number,shell,lines:[
+   {text:sources[file],page:number,x:20,y:32,width:190,height:12,baseline:42,runs:[{size:12}]},
+ ]});
+ const pagesFor=sources=>[pageFor(sources,firstFile,1),pageFor(sources,secondFile,2)];
+ const groupsFor=sources=>[firstFile,secondFile].map(file=>inlineGroup(inlineFlow(sources[file]),file));
+ const initial=t.run('state.view');
+ initial.pages=pagesFor(t.native.sources);
+ initial.inlineIndex=buildInlineIndex(initial,groupsFor(t.native.sources),t.native.sources);
+ t.run(`snapshot=>{
+   state.sources=snapshot.sources;state.saved=structuredClone(snapshot.sources);
+   state.client=new DocumentClient(invoke,'test',snapshot,{changed:acceptDocument,failed:syncFailed});
+   projectSessions.active.client=state.client;
+   $('auto').checked=false;
+   const template=$('inline-text');
+   template.hidden=true;
+   template.cloneNode=()=>Object.assign($('sibling-editor'),{removeAttribute(){},remove(){}});
+   self.publishWorking=publishPrepared=(prepared,result)=>{
+     state.pdf=prepared.pdf;state.result=result;state.view=prepared;state.compiled=state.revision;
+   };
+   publishPrepared=()=>{throw Error('Synthetic presentation failure')};
+ }`)(t.native.snapshot());
+ const plans=[];
+ let builds=0,preparedSources=t.native.sources,omit=false;
+ const invoke=t.native.invoke.bind(t.native);
+ t.native.invoke=async(name,args)=>name==='inline_flows'?
+   groupsFor(args.sources).filter(({file})=>!omit||file!==secondFile):invoke(name,args);
+ t.control.plan=async request=>{
+   plans.push(request.file);
+   return {file:request.file,sources:{...request.sources,[request.file]:request.content}};
+ };
+ t.control.compile=async({sources})=>{preparedSources=sources;return {ok:true,build_id:'draft-'+ ++builds}};
+ t.control.prepare=async result=>({result,pdf:{destroy:async()=>{}},dispose(){},
+   scale:1,pageCount:2,pages:pagesFor(preparedSources)});
+ const edit=t.run(`(page,text)=>{
+   openInlineEdit(page.lines[0],page,50);
+   const context=inlineEditContext,input=context.surface.element;
+   document.activeElement=input;
+   input.value=text;input.oninput({});
+   return context;
+ }`);
+ const first=edit(initial.pages[0],'First committed edit.');
+ const sibling=edit(initial.pages[1],'Second pending edit.');
+ await compile.onclick();
+ assert.deepEqual(plans,[firstFile]);
+ assert.equal(t.native.history.length,1);
+ assert.equal(t.native.sources[firstFile],'First committed edit.');
+ assert.equal(t.native.sources[secondFile],firstPassages[secondFile]);
+ assert.equal(t.run('state.view'),initial);
+ assert.equal(t.run('context=>inlineSessions.has(context)')(first),false);
+ assert.equal(t.run('inlineEditContext'),sibling);
+ assert.equal(sibling.surface.value,'Second pending edit.');
+
+ t.run('publishPrepared=self.publishWorking');
+ omit=true;
+ await compile.onclick();
+ assert.equal(builds,2);
+ assert.equal(t.run('state.view'),initial);
+ assert.match(t.elements.get('banner').textContent,/could not match this passage/);
+ assert.equal(sibling.surface.value,'Second pending edit.');
+ assert.deepEqual(plans,[firstFile]);
+ omit=false;
+ await compile.onclick();
+ assert.equal(t.run('state.result.build_id'),'draft-3');
+ assert.equal(sibling.entry.file,secondFile);
+ assert.equal(sibling.previewRecovery,null);
+ assert.equal(sibling.surface.value,'Second pending edit.');
+ assert.equal(t.native.history.length,1);
+ assert.deepEqual(plans,[firstFile]);
+ await compile.onclick();
+ assert.deepEqual(plans,[firstFile,secondFile]);
+ assert.equal(t.native.history.length,2);
+ assert.equal(t.native.sources[firstFile],'First committed edit.');
+ assert.equal(t.native.sources[secondFile],'Second pending edit.');
+});
+
 test('Auto compile off keeps PDF typing and blur local until Compile',async()=>{
  const f=await pausedPDFDraft();
  f.auto.checked=false;
@@ -1412,6 +1794,191 @@ test('a selection-only PDF passage resets a recycled editable host',async()=>{
  assert.equal(f.input.contentEditable,'false');
  assert.equal(f.input.value,f.original);
  assert.equal(f.t.native.history.length,0);
+});
+
+test('Compile refreshes a PDF whose inline edit was committed before publication failed',async()=>{
+ const f=await pausedPDFDraft(),compile=f.t.elements.get('compile');
+ f.auto.checked=false;
+ f.t.run(`self.publishWorking=publishPrepared;
+   publishPrepared=()=>{throw Error('Synthetic presentation failure')}`);
+ f.edit('Updated source');
+ await compile.onclick();
+ assert.equal(f.t.native.sources['main.tex'],'Updated source');
+ assert.equal(f.t.native.history.length,1);
+ assert.equal(f.t.run('state.result.build_id'),'last-good');
+ assert.equal(f.t.run('fresh()'),false);
+ assert.equal(f.t.run('hasInlineDrafts()'),false);
+ assert.equal(f.input.hidden,true);
+ assert.match(f.t.elements.get('banner').textContent,/applied to the source/);
+
+ f.t.run('publishPrepared=self.publishWorking');
+ await compile.onclick();
+ assert.equal(f.t.run('state.result.build_id'),'draft-2');
+ assert.equal(f.t.run('fresh()'),true);
+ assert.equal(f.t.native.history.length,1);
+});
+
+for(const candidate of ['exact passage','missing passage','ineligible compiler output'])
+test(`recovery refresh with ${candidate} preserves the newer draft until explicit Compile`,async()=>{
+ const f=await pausedPDFDraft(),compile=f.t.elements.get('compile');
+ f.auto.checked=false;
+ const oldView=f.t.run('state.view');
+ f.t.run(`self.publishWorking=publishPrepared;
+   publishPrepared=()=>{throw Error('Synthetic presentation failure')}`);
+ let started,release;
+ const building=new Promise(resolve=>{started=resolve});
+ f.t.control.holdInline=()=>new Promise(resolve=>{release=resolve;started()});
+ f.edit('Updated source');
+ const pending=compile.onclick();
+ await building;
+ const latest=f.original;
+ f.edit(latest);
+ release();
+ await pending;
+ assert.equal(f.t.native.sources['main.tex'],'Updated source');
+ assert.equal(f.t.native.history.length,1);
+ assert.equal(f.t.run('state.result.build_id'),'last-good');
+ assert.equal(f.input.value,latest);
+ assert.equal(f.t.run('hasInlineDrafts()'),true);
+ assert.match(f.t.run('inlineEditContext.error'),/applied to the source/);
+
+ f.t.control.holdInline=null;
+ const {flows,compile:build,prepare}=f.t.control;
+ let prepared=0,disposed=0,destroyed=0,published=0;
+ f.t.control.prepare=async result=>{
+   prepared++;
+   const view=await prepare(result);
+   view.dispose=()=>{disposed++};
+   view.pdf.destroy=async()=>{destroyed++};
+   return view;
+ };
+ if(candidate==='missing passage')f.t.control.flows=()=>[];
+ if(candidate==='ineligible compiler output')
+   f.t.control.compile=async()=>({...await build(),verification_eligible:false});
+ f.t.run('publishPrepared=self.publishWorking');
+ f.t.run('publish=>{publishPrepared=(...args)=>{publish(args);self.publishWorking(...args)}}')(args=>{
+   published++;
+   assert.equal(args[2]?.preserveAnchor,true);
+ });
+ await compile.onclick();
+ assert.equal(f.t.native.sources['main.tex'],'Updated source');
+ assert.equal(f.t.native.history.length,1);
+ assert.equal(f.input.value,latest);
+ assert.equal(f.t.run('hasInlineDrafts()'),true);
+
+ if(candidate!=='exact passage'){
+   assert.equal(published,0);
+   assert.equal(f.t.run('state.result.build_id'),'last-good');
+   assert.equal(f.t.run('state.view'),oldView);
+   assert.equal(f.t.run('document.activeElement'),f.input);
+   assert.ok(f.t.run('inlineEditContext.previewRecovery'));
+   if(candidate==='missing passage'){
+     assert.match(f.t.elements.get('banner').textContent,/could not match this passage/);
+     assert.deepEqual([prepared,disposed,destroyed],[1,1,1]);
+   }else{
+     assert.deepEqual([prepared,disposed,destroyed],[0,0,0]);
+   }
+   f.t.control.flows=flows;
+   f.t.control.compile=build;
+   await compile.onclick();
+ }
+ assert.equal(published,1);
+ assert.equal(f.t.run('state.result.build_id'),candidate==='exact passage'?'draft-2':'draft-3');
+ assert.equal(f.t.native.history.length,1);
+ assert.equal(f.input.value,latest);
+ assert.equal(f.t.run('inlineEditContext.entry.text'),'Updated source');
+ assert.equal(f.t.run('inlineEditContext.previewRecovery'),null);
+ f.t.run('publishPrepared=self.publishWorking');
+ await compile.onclick();
+ assert.equal(f.builds(),candidate==='exact passage'?3:4);
+ assert.equal(f.t.native.sources['main.tex'],latest);
+ assert.equal(f.t.native.history.length,2);
+});
+
+for(const cancel of [false,true])
+test(`a held PDF composition ${cancel?'with Cancel retains the draft':'resumes recovery only after composition settles'}`,async()=>{
+ const f=await pausedPDFDraft(),compile=f.t.elements.get('compile');
+ const oldView=f.t.run('state.view');
+ f.auto.checked=false;
+ f.t.run(`self.publishWorking=publishPrepared;
+   publishPrepared=()=>{throw Error('Synthetic presentation failure')}`);
+ let onCommitBuild,finishCommitBuild;
+ const commitBuilding=new Promise(resolve=>{onCommitBuild=resolve});
+ f.t.control.holdInline=()=>new Promise(resolve=>{finishCommitBuild=resolve;onCommitBuild()});
+ f.edit('Updated source');
+ const commit=compile.onclick();
+ await commitBuilding;
+ f.edit('Updated source with a newer draft');
+ finishCommitBuild();
+ await commit;
+ assert.equal(f.t.native.history.length,1);
+ assert.equal(f.t.native.sources['main.tex'],'Updated source');
+ assert.ok(f.t.run('inlineEditContext.previewRecovery'));
+
+ f.t.control.holdInline=null;
+ f.t.run('publishPrepared=self.publishWorking');
+ const prepare=f.t.control.prepare;
+ let onRefreshPrepare,finishRefreshPrepare;
+ const refreshPreparing=new Promise(resolve=>{onRefreshPrepare=resolve});
+ f.t.control.prepare=async result=>{
+   const view=await prepare(result);
+   await new Promise(resolve=>{finishRefreshPrepare=resolve;onRefreshPrepare()});
+   return view;
+ };
+ const refresh=compile.onclick();
+ await refreshPreparing;
+ const preedit='Updated source with a newer draft é';
+ f.input.listeners.get('compositionstart')({isTrusted:true});
+ f.input.value=preedit;
+ f.input.oninput({isComposing:true});
+ if(cancel)await f.t.elements.get('cancel-compile').onclick();
+ f.t.control.prepare=prepare;
+ finishRefreshPrepare();
+ await refresh;
+
+ assert.equal(f.t.run('state.view'),oldView);
+ assert.equal(f.t.run('state.result.build_id'),'last-good');
+ assert.equal(f.t.run('document.activeElement'),f.input);
+ assert.equal(f.t.run('inlineEditContext.composing'),true);
+ assert.equal(!!f.t.run('inlineEditContext.compileAfterComposition'),!cancel);
+ assert.equal(f.input.value,preedit);
+ assert.equal(f.t.native.history.length,1);
+
+ f.input.listeners.get('compositionend')({isTrusted:true,data:'é'});
+ await f.t.run('inlineEditContext.compositionEnd.fn()');
+ assert.equal(f.t.run('inlineEditContext.composing'),false);
+ assert.equal(f.input.value,preedit);
+ assert.equal(f.t.native.sources['main.tex'],'Updated source');
+ assert.equal(f.t.native.history.length,1);
+ if(cancel){
+   assert.equal(f.builds(),2);
+   assert.equal(f.t.run('state.view'),oldView);
+   await compile.onclick();
+ }
+ assert.equal(f.builds(),3);
+ assert.equal(f.t.run('state.result.build_id'),'draft-3');
+ assert.equal(f.t.run('inlineEditContext.previewRecovery'),null);
+ assert.equal(f.t.native.history.length,1);
+});
+
+test('inline typing with an unknown commit status keeps its draft and blocks writes',async()=>{
+ const f=await pausedPDFDraft(),compile=f.t.elements.get('compile');
+ f.auto.checked=false;
+ const invoke=f.t.native.invoke.bind(f.t.native);
+ f.t.native.invoke=async(name,args)=>{
+  const result=await invoke(name,args);
+  if(name==='document_commit')throw Error('Synthetic acknowledgement loss');
+  return result;
+ };
+ f.edit('Updated source');
+ await compile.onclick();
+ assert.equal(f.t.native.history.length,1);
+ assert.equal(f.t.run('state.client.error.name'),'CommitStatusUnknown');
+ assert.equal(f.t.run('state.result.build_id'),'last-good');
+ assert.equal(f.t.run('hasInlineDrafts()'),true);
+ assert.equal(f.input.value,'Updated source');
+ assert.equal(compile.disabled,true);
+ assert.match(f.t.run('inlineEditContext.error'),/could not confirm/);
 });
 
 test('toggling Auto compile retires queued PDF edit callbacks and resumes the draft when enabled',async()=>{
@@ -1561,6 +2128,78 @@ async function clipboardPDFDraft(){
  const select=(anchor,head)=>{f.input.range=[anchor,head]};
  const event=(data={})=>({isTrusted:true,preventDefault(){this.prevented=true},...data});
  return {...f,surface,clipboard,select,event};
+}
+
+for (const operation of ['insert', 'replace', 'delete']) {
+ test(`exact ${operation} refreshes after a committed PDF presentation failure`, async () => {
+   const f = await clipboardPDFDraft();
+   const compile = f.t.elements.get('compile');
+   const context = f.t.run('inlineEditContext');
+   f.t.elements.get('auto').checked = false;
+   f.surface.insert = text => {
+     const {anchor, head} = f.surface.selection;
+     const start = Math.min(anchor, head);
+     const end = Math.max(anchor, head);
+     f.select(start + text.length, start + text.length);
+     f.edit(f.input.value.slice(0, start) + text + f.input.value.slice(end));
+     return true;
+   };
+   const requests = [];
+   const plan = f.t.control.plan;
+   f.t.control.plan = async request => {
+     requests.push(request);
+     return plan(request);
+   };
+   let startBuild, releaseBuild;
+   const building = new Promise(resolve => { startBuild = resolve });
+   const build = f.t.control.compile;
+   f.t.control.compile = async () => {
+     const result = await build();
+     if (f.builds() === 1) {
+       await new Promise(resolve => { releaseBuild = resolve; startBuild() });
+     }
+     return result;
+   };
+   f.t.run("self.publishWorking=publishPrepared;publishPrepared=()=>{throw Error('Synthetic presentation failure')}");
+   const insertion = operation === 'insert';
+   if (operation === 'delete') f.select(8, 3);
+   else f.select(insertion ? 9 : 15, 9);
+   if (operation === 'delete') {
+     f.t.run('inlineKeydown')({key: 'Delete', preventDefault() {}}, context);
+   } else {
+     f.input.onpaste(f.event({clipboardData: {getData: () => 'marked'}}));
+   }
+   const accepted = operation === 'delete' ? 'Ori source' :
+     insertion ? 'Original markedsource' : 'Original marked';
+   assert.equal(f.input.value, accepted);
+   const committing = compile.onclick();
+   await Promise.race([building, committing.then(() => assert.fail('Exact edit did not reach the build'))]);
+   const latest = 'Z' + accepted;
+   f.edit(latest);
+   releaseBuild();
+   await committing;
+   assert.equal(requests.length, 1);
+   assert.equal(requests[0].action, operation === 'delete' ? 'delete_plain_range' : 'replace_plain_range');
+   assert.equal(requests[0].expected, operation === 'delete' ? 'ginal' : insertion ? '' : 'source');
+   assert.equal(f.t.native.sources['main.tex'], accepted);
+   assert.equal(f.t.native.history.length, 1);
+   assert.equal(f.t.run('state.result.build_id'), 'last-good');
+   assert.equal(f.input.value, latest);
+
+   f.t.run('publishPrepared=self.publishWorking');
+   await compile.onclick();
+   assert.equal(f.t.run('state.result.build_id'), 'draft-2');
+   assert.equal(f.t.run('inlineEditContext.entry.text'), accepted);
+   assert.equal(f.input.value, latest);
+   assert.equal(requests.length, 1);
+   assert.equal(f.t.native.history.length, 1);
+   assert.equal(f.t.run('hasInlineDrafts()'), true);
+
+   await compile.onclick();
+   assert.equal(requests.length, 2);
+   assert.equal(f.t.native.sources['main.tex'], latest);
+   assert.equal(f.t.native.history.length, 2);
+ });
 }
 
 test('PDF clipboard Copy emits logical plain text from a backward selection',async()=>{
@@ -1975,10 +2614,12 @@ test('keyboard selection crosses a natural page break and paints only mounted pa
  assert.equal(t.native.history.length,0);
 });
 
-test('a PDF delete across two mapped pages waits for Compile with Auto compile off',async()=>{
+for(const presentationFailed of [false,true])test(presentationFailed
+ ?'a committed PDF deletion across pages releases its draft after publication fails'
+ :'a PDF delete across two mapped pages waits for Compile with Auto compile off',async()=>{
  const t=await setup();
  const raw='Left tail\r\n\r\nhead right.';
- const {context,event}=t.run(`raw=>{
+ const {context,event}=t.run(`(raw,presentationFailed)=>{
    const make=(text,start,page)=>({kind:'source',file:'main.tex',start,end:start+text.length,
      text,content:text,expected_source:raw,page,rows:[{start:0,line:{page}}]});
    const first=make('Left tail',0,1),second=make('head right.',first.end+2,2);
@@ -1991,23 +2632,28 @@ test('a PDF delete across two mapped pages waits for Compile with Auto compile o
    state.mode='inline';$('auto').checked=false;
    const anchor={entry:second,offset:5},head={entry:first,offset:5};
    pdfTextRange={owner,anchor,head,view:state.view,revision:state.revision,range:inlineRangeParts(index,anchor,head),layers:new Map()};
-   textOperation=async(selection,options)=>{globalThis.deleteAttempt={selection,options};return true};
+   textOperation=async(selection,options)=>{
+     globalThis.deleteAttempt={selection,options};
+     if(presentationFailed)throw new CommittedPresentationFailure(Error('Synthetic presentation failure'));
+     return true;
+   };
    closeInlineEdit=item=>{inlineSessions.delete(item);if(inlineEditContext===item)inlineEditContext=null};
    const event={key:'Delete',preventDefault(){this.prevented=true}};
    return {context:owner,event};
- }`)(raw);
+ }`)(raw,presentationFailed);
  t.run('inlineKeydown')(event,context);
  assert.equal(event.prevented,true);
  assert.equal(t.run('globalThis.deleteAttempt'),undefined);
  assert.equal(t.run('hasInlineDrafts()'),true);
  assert.equal(await t.run('flushInlineEdit')(context,null,{automatic:true}),false);
  assert.equal(t.run('globalThis.deleteAttempt'),undefined);
- assert.equal(await t.run('flushInlineEdit')(context),true);
+ assert.equal(await t.run('flushInlineEdit')(context),!presentationFailed);
  const {selection,options}=t.run('deleteAttempt');
  assert.equal(selection.content,'tail\r\n\r\nhead ');
  assert.equal(options.content,'Left right.');
  assert.equal(options.inlinePolicy.deleteEndPage,2);
  assert.deepEqual({...options.historySelection},{file:'main.tex',anchor:16,head:5});
+ assert.equal(context.pendingAdjacentDelete,null);
  assert.equal(t.run('hasInlineDrafts()'),false);
 });
 
@@ -2163,6 +2809,58 @@ test('PDF composition cancellation restores any selected text removed provisiona
  assert.equal(context.pendingReplacement,undefined);
  assert.equal(f.t.run('hasInlineDrafts()'),false);
  assert.equal(f.builds(),0);
+});
+
+for(const canceled of [false,true])test(canceled
+ ?'canceling Compile during PDF composition leaves the settled draft available'
+ :'manual Compile during PDF composition submits the settled draft once with Auto compile off',async()=>{
+ const f=await clipboardPDFDraft(),requests=[];
+ const context=f.t.run('inlineEditContext');
+ f.t.run(`requests=>{
+   $('auto').checked=false;
+   state.client.cancel=async()=>{self.cancelledNative=true};
+   textOperation=async(selection,options)=>{requests.push({selection,options});return false};
+ }`)(requests);
+ f.select(9,9);
+ f.input.listeners.get('compositionstart')(f.event());
+ f.input.value=f.original.slice(0,9)+'e'+f.original.slice(9);
+ f.input.oninput({isComposing:true});
+ await f.t.elements.get('compile').onclick();
+ await f.t.elements.get('compile').onclick();
+ const cancel=f.t.elements.get('cancel-compile');
+ assert.equal(cancel.disabled,false);
+ assert.equal(f.t.elements.get('compile-state').textContent,'Compile queued');
+ assert.equal(requests.length,0);
+ assert.equal(f.t.run('state.result.build_id'),'last-good');
+
+ if(canceled){
+  await cancel.onclick();
+  assert.equal(cancel.disabled,true);
+  assert.equal(context.composing,true);
+  assert.equal(f.t.run('self.cancelledNative'),undefined);
+ }
+ f.input.listeners.get('compositionend')(f.event({data:'é'}));
+ const final=f.original.slice(0,9)+'é'+f.original.slice(9);
+ f.input.value=final;
+ f.input.oninput({isComposing:false});
+ assert.equal(requests.length,0);
+ await f.t.run('self.timers.find(timer=>timer.delay===0&&!timer.canceled).fn()');
+ assert.equal(requests.length,canceled?0:1);
+ assert.equal(cancel.disabled,true);
+ if(canceled){
+  assert.equal(context.pendingReplacement.change.text,final);
+  await f.t.elements.get('compile').onclick();
+  assert.equal(requests.length,1);
+ }
+ assert.equal(requests[0].selection.start,9);
+ assert.equal(requests[0].selection.end,9);
+ assert.equal(requests[0].options.content,final);
+ assert.equal(requests[0].options.inlinePolicy.exactReplacement,true);
+ assert.equal(context.composing,false);
+ assert.equal(context.pendingReplacement.change.text,final);
+ assert.equal(f.input.value,final);
+ assert.equal(f.t.run('state.result.build_id'),'last-good');
+ assert.equal(f.t.native.history.length,0);
 });
 
 test('WebView cancellation restores the backward selection after trusted empty composing input',async()=>{
@@ -2739,6 +3437,147 @@ test('source IME updates keep one typing group even after a long pause',async()=
  assert.notEqual(groups[1],groups[2]);
 });
 
+for (const [placement, replacement] of [
+ ['above', 'The edited first passage became longer.'],
+ ['above', 'Short.'],
+ ['below', 'The edited second passage became longer.'],
+ ['below', 'Short.'],
+ ['changed exterior', 'The edited first passage became longer.'],
+]) {
+ test(`same-file recovery after a committed edit ${placement} (${replacement})`, async () => {
+  const t=await probeSetup();
+  const file='main.tex', style='Style source';
+  const upper='Original first passage.', lower='Original second passage.';
+  const prefix='\uFEFF% Before 😀\r\n\r\n', separation='\r\n\r\n', suffix='\r\n\r\n% Exterior marker\r\n';
+  const original=prefix+upper+separation+lower+suffix;
+  const editedIndex=placement==='below'?1:0;
+  const heldIndex=1-editedIndex;
+  const passages=[upper,lower];
+  const draft='The other passage keeps its pending draft.';
+  const rawEdited=original.replace(passages[editedIndex],replacement);
+  const committed=placement==='changed exterior'?rawEdited.replace('Exterior marker','Altered outside the passages'):rawEdited;
+  const final=committed.replace(passages[heldIndex],draft);
+  const fileSources=source=>({[file]:source,'custom.sty':style});
+  function paragraphs(source){
+   return source.replace(/^\uFEFF/u,'').replace(/\r\n?/gu,'\n').split('\n\n').slice(1,3);
+  }
+  function flows(source){
+   const normalized=source.replace(/^\uFEFF/u,'').replace(/\r\n?/gu,'\n');
+   return paragraphs(source).map(text=>{
+    const start=normalized.indexOf(text);
+    return inlineGroup({range:[start,start+text.length],text,expected:text});
+   });
+  }
+  const shell={getBoundingClientRect:()=>({left:0,top:0,width:550,height:700})};
+  const pagesFor=source=>paragraphs(source).map((text,index)=>({number:index+1,shell,lines:[
+   {text,page:index+1,x:20,y:32,width:190,height:12,baseline:42,runs:[{size:12}]},
+  ]}));
+  const {buildInlineIndex}=await import('../web/core/inline-text.js');
+  t.native.sources=fileSources(original);
+  const initial=t.run('state.view');
+  initial.pages=pagesFor(original);
+  initial.inlineIndex=buildInlineIndex(initial,flows(original),t.native.sources);
+  t.run(`snapshot=>{
+   state.sources=snapshot.sources;state.saved=structuredClone(snapshot.sources);
+   state.client=new DocumentClient(invoke,'test',snapshot,{changed:acceptDocument,failed:syncFailed});
+   projectSessions.active.client=state.client;
+   $('auto').checked=false;
+   const template=$('inline-text');
+   template.hidden=true;
+   template.cloneNode=()=>Object.assign($('same-file-editor'),{removeAttribute(){},remove(){}});
+   self.publishWorking=(prepared,result)=>{
+    state.pdf=prepared.pdf;state.result=result;state.view=prepared;state.compiled=state.revision;
+   };
+   publishPrepared=()=>{throw Error('Synthetic presentation failure')};
+  }`)(t.native.snapshot());
+  const plans=[], saves=[];
+  let builds=0, preparedSource=original, omitHeld=false;
+  const invoke=t.native.invoke.bind(t.native);
+  t.native.invoke=async(name,args)=>{
+   if(name==='inline_flows')return flows(args.sources[file]).filter((_,index)=>!omitHeld||index!==heldIndex);
+   if(name==='save_document'){
+    const snapshot=t.native.snapshot();
+    assert.equal(args.revision,snapshot.revision);
+    saves.push(snapshot.sources);
+    return {revision:snapshot.revision,recovery:snapshot.recovery};
+   }
+   return invoke(name,args);
+  };
+  t.control.plan=async request=>{
+   const content=plans.length===0?replacement:draft;
+   const expected=plans.length===0?original:committed;
+   assert.equal(request.file,file);
+   assert.equal(request.sources[file],expected);
+   assert.equal(request.content,content);
+   plans.push(content);
+   return {file,sources:fileSources(plans.length===1?committed:final)};
+  };
+  t.control.compile=async({sources})=>{
+   preparedSource=sources[file];
+   return {ok:true,build_id:'same-file-'+ ++builds};
+  };
+  t.control.prepare=async result=>({result,pdf:{destroy:async()=>{}},dispose(){},scale:1,
+   pageCount:2,pages:pagesFor(preparedSource)});
+  const edit=t.run(`(page,text)=>{
+   openInlineEdit(page.lines[0],page,50);
+   const context=inlineEditContext,input=context.surface.element;
+   document.activeElement=input;
+   input.value=text;input.oninput({});
+   return context;
+  }`);
+  const order=editedIndex===0?[0,1]:[1,0];
+  const contexts=[];
+  for(const index of order)contexts[index]=edit(initial.pages[index],index===editedIndex?replacement:draft);
+  const held=contexts[heldIndex];
+  // Submit the first captured draft explicitly while retaining the other editor.
+  const first=contexts[editedIndex];
+  t.run('context=>{document.activeElement=context.surface.element}')(first);
+  await t.run('context=>flushInlineEdit(context)')(first);
+  assert.deepEqual(plans,[replacement],first.error||t.elements.get('banner').textContent);
+  assert.equal(t.native.history.length,1);
+  assert.deepEqual(t.native.sources,fileSources(committed));
+  assert.equal(t.run('state.view'),initial);
+  assert.equal(t.run('context=>inlineSessions.has(context)')(first),false);
+  assert.equal(t.run('inlineEditContext'),held);
+  assert.equal(held.surface.value,draft);
+  if(placement==='changed exterior'){
+   assert.equal(held.previewRecovery,undefined);
+   return;
+  }
+
+  const expectedStart=flows(committed)[heldIndex].primary.range[0];
+  assert.equal(held.previewRecovery?.start,expectedStart,'retained prospective UTF-16 passage start');
+  assert.equal(held.previewRecovery?.source,committed);
+  t.run('publishPrepared=self.publishWorking');
+  const compile=t.elements.get('compile');
+  omitHeld=true;
+  await compile.onclick();
+  assert.equal(t.run('state.view'),initial);
+  assert.match(t.elements.get('banner').textContent,/could not match this passage/);
+  assert.equal(held.surface.value,draft);
+  assert.deepEqual(plans,[replacement]);
+  omitHeld=false;
+  await compile.onclick();
+  assert.equal(t.run('state.result.build_id'),'same-file-3');
+  assert.equal(held.entry.start,expectedStart);
+  assert.equal(held.previewRecovery,null);
+  assert.equal(held.surface.value,draft);
+  assert.equal(t.native.history.length,1);
+  assert.deepEqual(plans,[replacement]);
+
+  await t.elements.get('save').onclick();
+  assert.deepEqual(plans,[replacement,draft]);
+  assert.equal(t.native.history.length,2);
+  assert.deepEqual(saves,[fileSources(final)]);
+  assert.equal(t.run('state.client.error'),null);
+  assert.deepEqual(t.native.sources,fileSources(final));
+  await t.elements.get('undo').onclick();
+  assert.deepEqual(t.native.sources,fileSources(committed));
+  await t.elements.get('undo').onclick();
+  assert.deepEqual(t.native.sources,fileSources(original));
+ });
+}
+
 for(const submit of ['compile','save'])test(`ordinary PDF typing prepares a typed inline flow through ${submit}`,async()=>{
  const f=await pausedPDFDraft();
  const {t}=f;
@@ -2784,3 +3623,230 @@ for(const submit of ['compile','save'])test(`ordinary PDF typing prepares a type
  await t.elements.get('undo').onclick();
  assert.equal(t.native.sources['main.tex'],f.original);
 });
+
+for(const keepFirst of [false,true])test(`recovery keeps same-file and included drafts ${keepFirst?'with':'after'} a newer draft in the committed passage`,async()=>{
+ const t=await probeSetup();
+ const descriptions=[
+  {file:'main.tex',original:'First authored passage.',pending:'First edit commits before its preview fails.'},
+  {file:'main.tex',original:'Second authored passage.',pending:'Second still has an independent draft.'},
+  {file:'notes.tex',original:'Included authors keep this passage.',pending:'Included draft remains pending.'},
+ ];
+ const prefix='\uFEFF% Original heading 😀\r\n\r\n';
+ const original={'main.tex':prefix+descriptions[0].original+'\r\n\r\n'+descriptions[1].original+'\r\n',
+  'notes.tex':'% Included comment\r\n\r\n'+descriptions[2].original+'\r\n','custom.sty':'Unchanged style'};
+ const firstDraft=descriptions[0].pending;
+ const newerDraft=firstDraft+' Additional typing stays on the page.';
+ function passages(sources){
+  const text=source=>source.replace(/^\uFEFF/u,'').replace(/\r\n?/gu,'\n');
+  const main=text(sources['main.tex']),notes=text(sources['notes.tex']);
+  const [upper,lower]=main.split('\n\n').slice(1).map(line=>line.trimEnd());
+  const included=notes.split('\n\n')[1].trimEnd();
+  return [upper,lower,included].map((text,index)=>({text,file:descriptions[index].file,
+   start:(index===2?notes:main).indexOf(text)}));
+ }
+ const flows=sources=>passages(sources).map(({file,text,start})=>(
+  inlineGroup({range:[start,start+text.length],text,expected:text},file)));
+ const shell={getBoundingClientRect:()=>({left:0,top:0,width:550,height:700})};
+ const pagesFor=sources=>passages(sources).map(({text},index)=>({number:index+1,shell,lines:[
+  {text,page:index+1,x:20,y:32,width:190,height:12,baseline:42,runs:[{size:12}]},
+ ]}));
+ const {buildInlineIndex}=await import('../web/core/inline-text.js');
+ t.native.sources=structuredClone(original);
+ const view=t.run('state.view');
+ view.pages=pagesFor(original);
+ view.inlineIndex=buildInlineIndex(view,flows(original),original);
+ t.run(`snapshot=>{
+  state.sources=snapshot.sources;state.saved=structuredClone(snapshot.sources);
+  state.client=new DocumentClient(invoke,'test',snapshot,{changed:acceptDocument,failed:syncFailed});
+  projectSessions.active.client=state.client;
+  $('auto').checked=false;
+  const template=$('inline-text');template.hidden=true;
+  let serial=0;
+  template.cloneNode=()=>Object.assign($('recovery-editor-'+ ++serial),{removeAttribute(){},remove(){}});
+  self.publishWorking=(prepared,result)=>{
+   state.pdf=prepared.pdf;state.result=result;state.view=prepared;state.compiled=state.revision;
+  };
+  publishPrepared=()=>{throw Error('Synthetic presentation failure')};
+ }`)(t.native.snapshot());
+ const plans=[],saves=[];
+ let release,signal,preparedSources=original,builds=0,omit=null;
+ const started=new Promise(resolve=>{signal=resolve});
+ const invoke=t.native.invoke.bind(t.native);
+ t.native.invoke=async(name,args)=>{
+  if(name==='inline_flows')return flows(args.sources).filter((_,index)=>index!==omit);
+  if(name==='save_document'){
+   const snapshot=t.native.snapshot();saves.push(snapshot.sources);
+   return {revision:snapshot.revision,recovery:snapshot.recovery};
+  }
+  return invoke(name,args);
+ };
+ t.control.plan=async request=>{
+  const current=passages(request.sources).find(item=>item.file===request.file&&item.start===request.selection[0]);
+  assert.equal(request.expected,current?.text);
+  plans.push([request.file,request.content]);
+  return {file:request.file,sources:{...request.sources,
+   [request.file]:request.sources[request.file].replace(current.text,request.content)}};
+ };
+ t.control.compile=async({sources})=>{
+  preparedSources=sources;
+  const build=++builds;
+  if(build===1)await new Promise(resolve=>{release=resolve;signal()});
+  return {ok:true,build_id:'recovery-'+build};
+ };
+ t.control.prepare=async result=>({result,pdf:{destroy:async()=>{}},dispose(){},scale:1,
+  pageCount:3,pages:pagesFor(preparedSources)});
+ const edit=t.run(`(page,text)=>{
+  openInlineEdit(page.lines[0],page,50);
+  const context=inlineEditContext,input=context.surface.element;
+  document.activeElement=input;
+  input.value=text;input.oninput({});
+  return context;
+ }`);
+ const contexts=descriptions.map(({pending},index)=>edit(view.pages[index],pending));
+ const first=t.run('context=>flushInlineEdit(context)')(contexts[0]);
+ await started;
+ if(keepFirst)t.run(`(context,text)=>{
+  document.activeElement=context.surface.element;
+  context.surface.element.value=text;context.surface.element.oninput({});
+ }`)(contexts[0],newerDraft);
+ release();
+ await first;
+ const committed=structuredClone(t.native.sources);
+ assert.equal(t.native.history.length,1);
+ assert.deepEqual(plans,[['main.tex',firstDraft]]);
+ assert.equal(t.run('state.view'),view);
+ const held=contexts.slice(keepFirst?0:1);
+ for(const context of held)assert.ok(context.previewRecovery,'Each surviving draft must have an independent proof');
+ assert.deepEqual(held.map(context=>context.previewRecovery.start),passages(committed).slice(keepFirst?0:1).map(p=>p.start));
+ const values=held.map(context=>context.surface.value);
+ assert.deepEqual(values,keepFirst?[newerDraft,...descriptions.slice(1).map(p=>p.pending)]:descriptions.slice(1).map(p=>p.pending));
+
+ t.run('publishPrepared=self.publishWorking');
+ const compile=t.elements.get('compile');
+ omit=2;
+ await compile.onclick();
+ assert.equal(t.run('state.view'),view);
+ assert.match(t.elements.get('banner').textContent,/could not match this passage/);
+ assert.deepEqual(held.map(context=>context.surface.value),values);
+ assert.equal(t.native.history.length,1);
+ assert.equal(plans.length,1);
+ omit=null;
+ await compile.onclick();
+ assert.equal(t.run('state.result.build_id'),'recovery-3');
+ assert.ok(held.every(context=>context.previewRecovery===null));
+ assert.deepEqual(held.map(context=>context.surface.value),values);
+ assert.equal(t.native.history.length,1);
+ assert.equal(plans.length,1);
+
+ await t.elements.get('save').onclick();
+ assert.equal(t.run('state.client.error'),null);
+ assert.equal(t.native.history.length,held.length+1);
+ assert.deepEqual(plans.map(([,text])=>text),[firstDraft,...values]);
+ assert.deepEqual(saves,[t.native.sources]);
+ assert.equal(passages(saves[0])[0].text,keepFirst?newerDraft:firstDraft);
+ assert.deepEqual(passages(saves[0]).slice(1).map(p=>p.text),descriptions.slice(1).map(p=>p.pending));
+ for(let i=0;i<held.length;i++)await t.elements.get('undo').onclick();
+ assert.deepEqual(t.native.sources,committed);
+ await t.elements.get('undo').onclick();
+ assert.deepEqual(t.native.sources,original);
+});
+
+for(const mode of ['text index','dispose throws','destroy rejects','missing draft mapping'])
+test(`failed preview preparation cleans both candidate resources when ${mode}`,async()=>{
+ const f=mode==='missing draft mapping'?await clipboardPDFDraft():null;
+ const t=f?.t??await setup();
+ const oldView=t.run('state.view');
+ const oldPdf=t.run('state.pdf');
+ const initial=structuredClone(t.native.sources);
+ const oldResult=t.run('state.result');
+ const cleanups=[];
+ if(f){
+  f.input.value=f.original+' still pending';
+  t.run("$('auto').checked=false;state.compiled=-1;rememberDraftRecovery(inlineEditContext,inlineEditContext.entry.text)");
+  t.control.flows=()=>[];
+ }
+ const error=mode==='missing draft mapping'?/could not match this passage/:/Synthetic text index failure/;
+ const failedPdf={destroy:async()=>{
+  cleanups.push('destroy');
+  if(mode==='destroy rejects')throw Error('Synthetic destruction error');
+ }};
+ const failed={
+  pageCount:1,pdf:failedPdf,
+  get pages(){
+   if(!f)throw Error('Synthetic text index failure');
+   return [];
+  },
+  dispose(){
+   cleanups.push('dispose');
+   if(mode==='dispose throws'||f)throw Error('Synthetic disposal error');
+  },
+ };
+ t.control.prepare=async()=>failed;
+ await t.elements.get('compile').onclick();
+ assert.deepEqual(cleanups,['dispose','destroy']);
+ assert.match(t.elements.get('banner').textContent,error);
+ assert.equal(t.run('state.view'),oldView);
+ assert.equal(t.run('state.pdf'),oldPdf);
+ assert.equal(t.run('state.result'),oldResult);
+ assert.deepEqual(t.native.sources,initial);
+ assert.equal(t.native.revision,0);
+ assert.equal(t.native.history.length,0);
+ if(f){
+  assert.equal(f.input.value,f.original+' still pending');
+  assert.ok(t.run('inlineEditContext.previewRecovery'));
+  return;
+ }
+
+ const freshPdf={destroy:async()=>{cleanups.push('destroy adopted PDF')}};
+ t.control.prepare=async result=>({result,pdf:freshPdf,pages:[],pageCount:1,dispose(){cleanups.push('dispose adopted PDF')}});
+ t.control.compile=async()=>({ok:true,build_id:'healthy-retry'});
+ await t.elements.get('compile').onclick();
+ assert.equal(t.run('state.result.build_id'),'healthy-retry');
+ assert.equal(t.run('state.pdf'),freshPdf);
+ assert.deepEqual(cleanups,['dispose','destroy']);
+ assert.deepEqual(t.native.sources,initial);
+ assert.equal(t.native.history.length,0);
+});
+
+for (const change of ['active composition', 'settled composition', 'pending source write']) {
+ test(`visual candidate yields to ${change} before source changes are acknowledged`, async()=>{
+  const t=await setup();
+  let releaseVerification,destroyed=0,commits=0,statusLookups=0;
+  const native=t.native.invoke.bind(t.native);
+  let releaseEdit;
+  const editHold=new Promise(resolve=>{releaseEdit=resolve});
+  t.native.invoke=async(name,args)=>{
+   if(name==='document_commit')commits++;
+   if(name==='document_commit_status')statusLookups++;
+   if(name==='document_edit')await editHold;
+   return native(name,args);
+  };
+  const verifying=new Promise(resolve=>{
+   t.control.verify=()=>new Promise(release=>{releaseVerification=release;resolve()});
+  });
+  t.control.prepare=async()=>({pageCount:1,pdf:{destroy:async()=>{destroyed++}}});
+  const candidate=t.run("commitSources({...state.sources,'main.tex':'Visual candidate'})");
+  await verifying;
+  let sourceWrite;
+  if(change==='pending source write'){
+   sourceWrite=t.run("state.client.edit('main.tex',[{offset:0,length:15,text:'Original source'}])");
+   assert.equal(t.run('state.client.pending'),1);
+  }else{
+   t.composition.compositionstart();
+   if(change==='settled composition')t.composition.compositionend();
+  }
+  assert.equal(t.run('state.revision'),0,'native revision is still the baseline');
+  releaseVerification();
+  await new Promise(setImmediate);
+  releaseEdit();
+  if(sourceWrite)await sourceWrite;
+  assert.equal(await candidate,false,'a visual candidate loses ownership');
+  assert.equal(commits,0);
+  assert.equal(statusLookups,0);
+  assert.equal(t.native.history.length,0);
+  assert.equal(t.native.pending.size,0);
+  assert.equal(destroyed,1);
+  assert.equal(t.native.sources['main.tex'],'Original source');
+  assert.equal(t.run('state.result.build_id'),'last-good');
+ });
+}

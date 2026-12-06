@@ -129,6 +129,16 @@ export function preparedReply(value, base) {
     require(typeof value.token === 'string' && value.token.length > 0, 'Invalid prepared candidate token');
     return { token: value.token, revision: value.revision };
 }
+export function committedSnapshot(value, request, previous, expected) {
+    record(value, ['status', 'token', 'build_id', 'from_revision', 'revision', 'snapshot']);
+    require(value.status === 'committed' && value.token === request.token && value.build_id === request.buildId &&
+        value.from_revision === previous.revision && value.revision === expected.revision &&
+        expected.revision === previous.revision + 1, 'Invalid visual commit receipt');
+    assertSnapshot(value.snapshot);
+    require(value.snapshot.revision === expected.revision && value.snapshot.main === previous.main &&
+        value.snapshot.engine === previous.engine && sameSources(value.snapshot.sources, expected.sources), 'The visual commit receipt does not describe the current candidate');
+    return value.snapshot;
+}
 const sourceId = (value) => typeof value === 'string' && /^[0-9a-f]{32}$/u.test(value);
 const sourceRefusalReasons = new Set(['revision_changed', 'target_unavailable', 'unsupported_target', 'empty_literal',
     'paragraph_break', 'control_character', 'literal_too_large', 'paragraphs_not_adjacent', 'source_guard_rejected']);

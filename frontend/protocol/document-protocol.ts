@@ -6,7 +6,7 @@ import type {
 
 export type Sources = Record<string, string>;
 export type Snapshot = DocumentSnapshot & { sources: Sources };
-export type Command = keyof DocumentRequests;
+export type Command = Exclude<keyof DocumentRequests, 'document_commit_status'>;
 export type NativeInvoke = (name: string, args: Record<string, unknown>) => Promise<unknown>;
 
 export class DocumentProtocolError extends Error {
@@ -121,6 +121,22 @@ export function preparedReply(value: unknown, base: number): PreparedReply {
   record(value, ['token', 'revision']); assertRevision(value.revision); nextRevision(base, value.revision);
   require(typeof value.token === 'string' && value.token.length > 0, 'Invalid prepared candidate token');
   return { token: value.token, revision: value.revision };
+}
+
+export function committedSnapshot(
+  value: unknown,
+  request: Record<string, unknown>,
+  previous: Snapshot,
+  expected: { revision: number; sources: Sources },
+): Snapshot {
+  record(value, ['status', 'token', 'build_id', 'from_revision', 'revision', 'snapshot']);
+  require(value.status === 'committed' && value.token === request.token && value.build_id === request.buildId &&
+    value.from_revision === previous.revision && value.revision === expected.revision &&
+    expected.revision === previous.revision + 1, 'Invalid visual commit receipt');
+  assertSnapshot(value.snapshot);
+  require(value.snapshot.revision === expected.revision && value.snapshot.main === previous.main &&
+    value.snapshot.engine === previous.engine && sameSources(value.snapshot.sources, expected.sources), 'The visual commit receipt does not describe the current candidate');
+  return value.snapshot;
 }
 
 const sourceId = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{32}$/u.test(value);

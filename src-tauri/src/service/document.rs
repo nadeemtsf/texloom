@@ -17,6 +17,7 @@ pub(super) struct DocumentSlot {
     pub(super) pending: HashMap<String, Pending>,
     protection: typing_recovery::Protection,
     source_intents: source_intent::IntentState,
+    last_visual_commit: Option<VisualCommitReceipt>,
 }
 pub(super) struct Pending {
     candidate: core::Prepared,
@@ -47,6 +48,7 @@ impl DocumentSlot {
             pending: HashMap::new(),
             protection: Default::default(),
             source_intents: Default::default(),
+            last_visual_commit: None,
         })
     }
     fn snapshot(&self) -> DocumentSnapshot {
@@ -113,6 +115,30 @@ pub struct DocumentSnapshot {
     pub selection: Option<EditorSelection>,
     pub recovery: RecoveryStatus,
 }
+
+struct VisualCommitReceipt {
+    token: String,
+    build_id: String,
+    from_revision: u64,
+    revision: u64,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+#[cfg_attr(feature = "typegen", derive(ts_rs::TS))]
+pub enum VisualCommitStatus {
+    Committed {
+        token: String,
+        build_id: String,
+        #[cfg_attr(feature = "typegen", ts(type = "number"))]
+        from_revision: u64,
+        #[cfg_attr(feature = "typegen", ts(type = "number"))]
+        revision: u64,
+        snapshot: DocumentSnapshot,
+    },
+    Unknown,
+}
+
 /// A source edit cannot create/delete files or change the project profile.
 /// Send only its changed file; opening, history and visual commits send full snapshots.
 #[derive(Clone, Serialize)]
@@ -665,7 +691,7 @@ impl Backend {
             patch: pending.candidate.recovery_patch(), origin: Origin::Canvas, group: None,
             visual_selection: history.clone(),
         });
-        match history {
+        let revision = match history {
             Some(selection) => slot.session.commit_visual(pending.candidate, selection),
             None => slot.session.commit(pending.candidate, Origin::Canvas, None),
         }.map_err(fail)?;
@@ -673,8 +699,41 @@ impl Backend {
             approval.retain_inline_probe();
         }
         if let Some(mutation) = mutation { self.record_typing_recovery(id, slot, base, mutation); }
+        slot.last_visual_commit = Some(VisualCommitReceipt {
+            token: token.into(),
+            build_id: build_id.into(),
+            from_revision: base,
+            revision: revision.0,
+        });
         Ok(slot.snapshot())
     }
+
+    /// Resolve the latest visual acknowledgement for this open session.
+    /// A missing or superseded receipt gives no evidence of nonexecution.
+    pub fn document_commit_status(
+        &self,
+        id: &str,
+        token: &str,
+        build_id: &str,
+    ) -> Result<VisualCommitStatus> {
+        let docs = self.documents.lock().map_err(fail)?;
+        let Some(slot) = docs.get(id) else {
+            return Ok(VisualCommitStatus::Unknown);
+        };
+        let Some(receipt) = slot.last_visual_commit.as_ref().filter(|receipt| {
+            receipt.token == token && receipt.build_id == build_id
+        }) else {
+            return Ok(VisualCommitStatus::Unknown);
+        };
+        Ok(VisualCommitStatus::Committed {
+            token: receipt.token.clone(),
+            build_id: receipt.build_id.clone(),
+            from_revision: receipt.from_revision,
+            revision: receipt.revision,
+            snapshot: slot.snapshot(),
+        })
+    }
+
     pub fn document_discard(&self, id: &str, token: &str) -> Result<()> {
         if let Some(slot) = self.documents.lock().map_err(fail)?.get_mut(id) {
             slot.pending.remove(token);

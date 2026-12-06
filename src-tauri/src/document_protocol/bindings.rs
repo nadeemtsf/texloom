@@ -6,7 +6,7 @@ use crate::service::{InlineGlyph, InlineGlyphPage, InlineGlyphRequest};
 use crate::service::{Project,ProjectProfile,RecentProject,ImportedProject,ImportedImage,EncodingIssue,EncodingReview,EncodingChoice,AdapterRequest,AdapterControl,AdapterParameter,AdapterPlan,ObjectEditRequest,ObjectPlan,LiteralEditRequest,LiteralRunView,SpacingEditRequest,SpacingView,TextEditModel,VisualOperation,InlineFormat,InlineOrigin,InlineFlowView,InlineProjectRequest,InlineRangeView};
 use crate::service::{
     CloseReply, DocumentSnapshot, EditorSelection, PreparedReply, RecoveryReply, RecoveryStatus,
-    SelectionReply, SourceEditReply, CompileResult, MappedTextObject,
+    SelectionReply, SourceEditReply, CompileResult, MappedTextObject, VisualCommitStatus,
     SourceLocation, SourceRectangle, SelectionPoint, ResolvedSelection,
     DraftParagraphPosition, DraftSourceIntent, SourceDraftOutcome, SourceDraftRefusalReason, SourceDraftReply, SourceTarget, SourceTargetsReply,
 };
@@ -36,7 +36,9 @@ pub fn declarations() -> String {
         ProfileRequest,
         HistoryRequest,
         CommitRequest,
+        CommitStatusRequest,
         VisualSelectionRequest,
+        VisualCommitStatus,
         DraftParagraphPosition, DraftSourceIntent, SourceDraftOutcome, SourceDraftRefusalReason, SourceDraftReply, SourceTarget, SourceTargetsReply,
         SourceTargetsRequest, SourceIntentRequest, SourceIntentStatusRequest,
         SourceTargetsCommand, SourceIntentCommand, SourceIntentStatusCommand,
@@ -80,6 +82,7 @@ pub fn declarations() -> String {
         document_profile: ProfileRequest => DocumentSnapshot,
         document_history: HistoryRequest => DocumentSnapshot,
         document_commit: CommitRequest => DocumentSnapshot,
+        document_commit_status: CommitStatusRequest => VisualCommitStatus,
         save_document: RevisionRequest => RecoveryReply,
         retry_typing_recovery: RevisionRequest => RecoveryReply,
     );
