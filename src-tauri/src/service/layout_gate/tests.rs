@@ -281,6 +281,58 @@ fn selection_probes_cannot_commit_even_with_an_eligible_compiled_pdf() {
 }
 
 #[test]
+fn typed_adapter_style_replans_canonical_source_and_rejects_unrelated_intents() {
+    use texloom_core::document::Profile;
+
+    let source = "\\documentclass{article}\n\\begin{document}\nQuiet text.\n\\end{document}\n";
+    let f = Fixture::new(source);
+    let before = f.backend.document_snapshot("project").unwrap().sources;
+    let (_, baseline) = f.build(&before, 0, b"PDF", None);
+    let session = Session::new(before.clone(), Profile {
+        main: "main.tex".into(),
+        engine: "auto".into(),
+    }).unwrap();
+    let start = source.find("Quiet").unwrap();
+    let end = start + "Quiet".len();
+    let wire = json!({
+        "kind": "edit_adapter", "file": "main.tex", "expected_source": source,
+        "intent": {"kind": "style", "selection": [start, end], "value": "bold"},
+    });
+    let planned = super::super::adapters::plan_with_policy(super::super::AdapterRequest {
+        sources: before.clone(), main: "main.tex".into(), file: "main.tex".into(),
+        expected_source: source.into(), control: None, selection: Some([start, end]),
+        key: "style".into(), value: "bold".into(),
+    }).unwrap().0.sources;
+    assert_eq!(planned["main.tex"], source.replace("Quiet", "\\textbf{Quiet\n}"));
+    let (plan, _) = Plan::prepare(
+        baseline.clone(), &session, &planned, serde_json::from_value(wire.clone()).unwrap(),
+    ).unwrap();
+    assert!(matches!(plan.policy, Policy::Semantic));
+
+    let mut mixed = wire.clone();
+    mixed["intent"]["control"] = json!(0);
+    assert!(serde_json::from_value::<VisualOperation>(mixed).is_err());
+
+    for (field, value) in [
+        ("expected_source", json!("Stale source")),
+        ("file", json!("foreign.tex")),
+        ("intent", json!({"kind": "style", "selection": [end, start], "value": "bold"})),
+        ("intent", json!({"kind": "parameter", "control": 0, "key": "style", "value": "bold"})),
+    ] {
+        let mut bad = wire.clone();
+        bad[field] = value;
+        assert!(Plan::prepare(
+            baseline.clone(), &session, &planned, serde_json::from_value(bad).unwrap(),
+        ).is_err(), "{field}");
+    }
+    let mut collateral = planned;
+    collateral.insert("unrelated.tex".into(), "Unexpected source".into());
+    assert!(Plan::prepare(
+        baseline, &session, &collateral, serde_json::from_value(wire).unwrap(),
+    ).is_err());
+}
+
+#[test]
 fn a_private_selection_wrapper_cannot_be_planned_as_a_saved_visual_move() {
     let source = "\\documentclass{article}\n\\begin{document}\nFirst\n\\end{document}";
     let f = Fixture::new(source);

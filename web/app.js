@@ -146,7 +146,9 @@ const projectControls=new ProjectControls({document,invoke,getState:()=>state,fl
   cursor:()=>{const selection=editor.getSelection();return selection?{file:state.file,source:state.sources[state.file],selection:[model.getOffsetAt(selection.getEndPosition()),model.getOffsetAt(selection.getEndPosition())]}:null},
   insertImage:async(context,asset)=>{const request={sources:clone(state.sources),main:state.project.main,file:context.file,expected_source:context.source,control:null,selection:context.selection,key:'insert_image',value:asset};
     const identity=sessionIdentity(state),plan=await invoke('plan_adapter',{request});if(identity!==sessionIdentity(state))throw new StaleCandidate();
-    if(!await commitSources(plan.sources,{file:context.file,operation:{kind:'adapter',request},expectedIdentity:identity}))toast('The image file is available at '+asset+'. Its source insertion was not accepted.');}});
+    if(!await commitSources(plan.sources,{file:context.file,operation:{kind:'edit_adapter',file:context.file,
+      expected_source:context.source,intent:{kind:'insert_image',cursor:context.selection[1],asset}},
+      expectedIdentity:identity}))toast('The image file is available at '+asset+'. Its source insertion was not accepted.');}});
 
 const homeLauncher=new HomeLauncher({
   home:$('home-page'),editor:$('workspace-editor'),toolbar:$('workspace-toolbar'),
@@ -357,7 +359,13 @@ async function applyLayoutControl(context,edit){
     if(context!==layoutContext||!dialog.open)return;
     if(context.identity!==sessionIdentity(state))throw new StaleCandidate();
     if(sameSources(plan.sources,context.sources)){layoutFeedback('No change.');return}
-    const accepted=await commitSources(plan.sources,{file:context.file,operation:{kind:'adapter',request},expectedIdentity:context.identity});
+    const {control,selection,key,value}=edit;
+    let intent;
+    if(key==='style')intent={kind:'style',selection,value};
+    else if(key==='remove_image_reference')intent={kind:'remove_image_reference',control};
+    else intent={kind:'parameter',control,key,value};
+    const operation={kind:'edit_adapter',file:context.file,expected_source:context.source,intent};
+    const accepted=await commitSources(plan.sources,{file:context.file,operation,expectedIdentity:context.identity});
     if(context!==layoutContext)return;
     if(accepted){
       layoutContext=null;
@@ -1331,9 +1339,20 @@ async function textOperation(selection,{dx,dy,content,literalEdits,spacingEdits,
         policy.unchangedRuns=state.view.pages.flatMap(page=>page.runs).filter(run=>!selectedRuns.has(run));
       }
     }
-    let operation={kind:'text',request};
+    let operation;
     if(action==='move'){
       operation={kind:'move_positioned_object',file:request.file,id,dx:request.dx,dy:request.dy};
+    }else if(action==='move_source'){
+      operation={kind:'move_source_text',file:request.file,selection:request.selection,expected:request.expected,
+        dx:request.dx,dy:request.dy};
+    }else if(action==='detach'){
+      operation={kind:'detach_positioned_object',file:request.file,id};
+    }else if(action==='replace_source'||action==='edit'){
+      const target=direct?{kind:'source',selection:request.selection}:{kind:'positioned',id};
+      const change=literalEdits||spacingEdits
+        ? {kind:'parameters',literal_edits:literalEdits??[],spacing_edits:spacingEdits??[]}
+        : {kind:'replacement',content:request.content,plain:request.plain};
+      operation={kind:'edit_text',file:request.file,expected:request.expected,target,change};
     }else if(inlineFormat){
       operation={
         kind:'format_inline',file:request.file,selection:request.selection,expected:request.expected,
@@ -1346,6 +1365,13 @@ async function textOperation(selection,{dx,dy,content,literalEdits,spacingEdits,
         kind:'edit_inline_flow',file:request.file,selection:request.selection,expected:request.expected,
         content:request.content,page,x,y,literal_punctuation:literal_punctuation===true,
       };
+    }else if(action==='split_bullet_item'||action==='join_bullet_items'||
+        action==='insert_inline_soft_break'||action==='insert_inline_continuation'){
+      const {page,x,y,literal_punctuation}=request.inline_origin;
+      operation={
+        kind:'edit_inline_structure',action,file:request.file,selection:request.selection,expected:request.expected,
+        content:request.content,page,x,y,literal_punctuation:literal_punctuation===true,
+      };
     }else if(action==='delete_plain_range'||action==='replace_plain_range'||action==='split_plain_paragraph'){
       const {page,x,y,literal_punctuation,delete_end_page}=request.inline_origin;
       operation={
@@ -1353,6 +1379,8 @@ async function textOperation(selection,{dx,dy,content,literalEdits,spacingEdits,
         content:request.content,page,x,y,literal_punctuation:literal_punctuation===true,
         ...(delete_end_page===undefined?{}:{delete_end_page}),
       };
+    }else{
+      throw Error('This PDF text edit has no native visual operation.');
     }
     const ok=await commitSources(plan.sources,{file:plan.file,expectedIdentity:identity,
       operation,trace,policy,historySelection,historyDestination});
@@ -1388,7 +1416,9 @@ async function reorderText(selection,{line,before,wholeParagraph=false}){
       neighbor:[neighbor.start,neighbor.end],before_neighbor:before};
     const plan=await invoke('plan_text_object',{request});
     const historySelection={file:selection.file,anchor:selection.start,head:selection.end};
-    await commitSources(plan.sources,{file:plan.file,operation:{kind:'text',request},expectedIdentity:identity,historySelection});
+    const operation={kind:'reorder_paragraph',file:request.file,selection:request.selection,expected:request.expected,
+      neighbor:request.neighbor,expected_neighbor:neighbor.content,before_neighbor:request.before_neighbor};
+    await commitSources(plan.sources,{file:plan.file,operation,expectedIdentity:identity,historySelection});
   }catch(error){toast(message(error))}
 }
 function moveText(selection,dx,dy,trace=diagnostics.begin('text-move')){
@@ -1585,7 +1615,7 @@ async function appendParagraph(context,content){
   const request={sources:clone(state.sources),main:file,file,action:'append_paragraph',id,content,plain:true};
   try{
     const plan=await invoke('plan_text_object',{request});
-    await commitSources(plan.sources,{file,operation:{kind:'text',request},expectedIdentity:context.identity});
+    await commitSources(plan.sources,{file,operation:{kind:'append_paragraph',content},expectedIdentity:context.identity});
   }catch(error){toast(message(error))}
 }
 function positionTextEditor(){

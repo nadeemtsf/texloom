@@ -46,6 +46,12 @@ pub struct InlineGlyphPage {
 #[cfg_attr(feature="typegen",derive(ts_rs::TS))]
 pub enum VisualOperation {
     Adapter { request: super::AdapterRequest },
+    EditAdapter {
+        file: String,
+        expected_source: String,
+        #[cfg_attr(feature = "typegen", ts(type = "{ kind: 'parameter', control: number, key: string, value: string } | { kind: 'remove_image_reference', control: number } | { kind: 'insert_image', cursor: number, asset: string } | { kind: 'style', selection: [number, number], value: string }"))]
+        intent: AdapterIntent,
+    },
     Text {
         request: ObjectEditRequest,
     },
@@ -54,6 +60,36 @@ pub enum VisualOperation {
         id: String,
         dx: f64,
         dy: f64,
+    },
+    MoveSourceText {
+        file: String,
+        selection: [usize; 2],
+        expected: String,
+        dx: f64,
+        dy: f64,
+    },
+    DetachPositionedObject {
+        file: String,
+        id: String,
+    },
+    EditText {
+        file: String,
+        expected: String,
+        #[cfg_attr(feature = "typegen", ts(type = "{ kind: 'source', selection: [number, number] } | { kind: 'positioned', id: string }"))]
+        target: TextEditTarget,
+        #[cfg_attr(feature = "typegen", ts(type = "{ kind: 'replacement', content: string, plain: boolean } | { kind: 'parameters', literal_edits: Array<LiteralEditRequest>, spacing_edits: Array<SpacingEditRequest> }"))]
+        change: TextEditChange,
+    },
+    AppendParagraph {
+        content: String,
+    },
+    ReorderParagraph {
+        file: String,
+        selection: [usize; 2],
+        expected: String,
+        neighbor: [usize; 2],
+        expected_neighbor: String,
+        before_neighbor: bool,
     },
     FormatInline {
         file: String,
@@ -66,6 +102,18 @@ pub enum VisualOperation {
         literal_punctuation: bool,
     },
     EditInlineFlow {
+        file: String,
+        selection: [usize; 2],
+        expected: String,
+        content: String,
+        page: usize,
+        x: f64,
+        y: f64,
+        literal_punctuation: bool,
+    },
+    EditInlineStructure {
+        #[cfg_attr(feature = "typegen", ts(type = "'split_bullet_item' | 'join_bullet_items' | 'insert_inline_soft_break' | 'insert_inline_continuation'"))]
+        action: InlineStructureAction,
         file: String,
         selection: [usize; 2],
         expected: String,
@@ -90,6 +138,52 @@ pub enum VisualOperation {
         #[cfg_attr(feature = "typegen", ts(optional))]
         delete_end_page: Option<usize>,
     },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum AdapterIntent {
+    Parameter { control: usize, key: String, value: String },
+    RemoveImageReference { control: usize },
+    InsertImage { cursor: usize, asset: String },
+    Style { selection: [usize; 2], value: String },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TextEditTarget {
+    Source { selection: [usize; 2] },
+    Positioned { id: String },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TextEditChange {
+    Replacement { content: String, plain: bool },
+    Parameters {
+        literal_edits: Vec<visual::LiteralEditRequest>,
+        spacing_edits: Vec<visual::SpacingEditRequest>,
+    },
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InlineStructureAction {
+    SplitBulletItem,
+    JoinBulletItems,
+    InsertInlineSoftBreak,
+    InsertInlineContinuation,
+}
+
+impl InlineStructureAction {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::SplitBulletItem => "split_bullet_item",
+            Self::JoinBulletItems => "join_bullet_items",
+            Self::InsertInlineSoftBreak => "insert_inline_soft_break",
+            Self::InsertInlineContinuation => "insert_inline_continuation",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -252,6 +346,19 @@ fn matching_probe_artifact(baseline: &Build, probe: &Build, sources: &Sources, m
         && probe.receipt.verify().is_ok()
 }
 
+fn adapter_approval(request: super::AdapterRequest) -> Result<(Sources, Policy)> {
+    let removes_image = request.key == "remove_image_reference";
+    let (plan, paragraph_spacing) = super::adapters::plan_with_policy(request)?;
+    let policy = if paragraph_spacing {
+        Policy::ParagraphSpacing
+    } else if removes_image {
+        Policy::RemoveImageReference
+    } else {
+        Policy::Semantic
+    };
+    Ok((plan.sources, policy))
+}
+
 impl Plan {
     pub(super) fn prepare(
         baseline: Arc<Build>,
@@ -284,18 +391,39 @@ impl Plan {
             }
             VisualOperation::Adapter { request } => {
                 if request.sources != *before || request.main != main { return Err("The adapter request does not match the current document".into()); }
-                let removes_image = request.key == "remove_image_reference";
-                let (plan, paragraph_spacing) = super::adapters::plan_with_policy(request)?;
-                let policy = if paragraph_spacing {
-                    Policy::ParagraphSpacing
-                } else if removes_image {
-                    Policy::RemoveImageReference
-                } else {
-                    Policy::Semantic
+                adapter_approval(request)?
+            }
+            VisualOperation::EditAdapter { file, expected_source, intent } => {
+                let (control, selection, key, value) = match intent {
+                    AdapterIntent::Parameter { control, key, value } => {
+                        if matches!(key.as_str(), "remove_image_reference" | "insert_image" | "style") {
+                            return Err("Use the dedicated layout action.".into());
+                        }
+                        (Some(control), None, key, value)
+                    }
+                    AdapterIntent::RemoveImageReference { control } => {
+                        (Some(control), None, "remove_image_reference".into(), String::new())
+                    }
+                    AdapterIntent::InsertImage { cursor, asset } => {
+                        (None, Some([cursor, cursor]), "insert_image".into(), asset)
+                    }
+                    AdapterIntent::Style { selection, value } => {
+                        if selection[0] >= selection[1] {
+                            return Err("Select the source text to style.".into());
+                        }
+                        (None, Some(selection), "style".into(), value)
+                    }
                 };
-                (plan.sources, policy)
+                adapter_approval(super::AdapterRequest {
+                    sources: before.clone(), main: main.into(), file, expected_source,
+                    control, selection, key, value,
+                })?
             }
             operation => {
+                let flow_action = match &operation {
+                    VisualOperation::EditInlineStructure { action, .. } => action.as_str(),
+                    _ => "edit_plain_flow",
+                };
                 let mut request = match operation {
                     VisualOperation::Text { request } => {
                         if request.sources != *before || request.main != main {
@@ -308,6 +436,81 @@ impl Plan {
                             return Err("Use the dedicated inline format operation".into());
                         }
                         request
+                    }
+                    VisualOperation::MoveSourceText { file, selection, expected, dx, dy } => {
+                        if selection[0] >= selection[1] || !dx.is_finite() || !dy.is_finite() {
+                            return Err("Select current source text and provide a finite move.".into());
+                        }
+                        ObjectEditRequest {
+                            sources: before.clone(), main: main.into(), file, action: "move_source".into(),
+                            id: format!("move-{}", Uuid::new_v4().simple()), selection: Some(selection),
+                            expected: Some(expected), dx: Some(dx), dy: Some(dy), content: None, plain: false,
+                            literal_edits: None, spacing_edits: None, neighbor: None, before_neighbor: false,
+                            inline_origin: None, inline_format: None,
+                        }
+                    }
+                    VisualOperation::DetachPositionedObject { file, id } => ObjectEditRequest {
+                        sources: before.clone(), main: main.into(), file, action: "detach".into(),
+                        id, selection: None, expected: None, dx: None, dy: None, content: None,
+                        plain: false, literal_edits: None, spacing_edits: None, neighbor: None,
+                        before_neighbor: false, inline_origin: None, inline_format: None,
+                    },
+                    VisualOperation::EditText { file, expected, target, change } => {
+                        let (action, id, selection) = match target {
+                            TextEditTarget::Source { selection } => {
+                                if selection[0] >= selection[1] {
+                                    return Err("Select current source text before editing.".into());
+                                }
+                                ("replace_source", format!("edit-{}", Uuid::new_v4().simple()), Some(selection))
+                            }
+                            TextEditTarget::Positioned { id } => {
+                                if object(before, &file, &id)?.content != expected {
+                                    return Err("The selected object's text changed. Select it again.".into());
+                                }
+                                ("edit", id, None)
+                            }
+                        };
+                        let (content, plain, literal_edits, spacing_edits) = match change {
+                            TextEditChange::Replacement { content, plain } => (Some(content), plain, None, None),
+                            TextEditChange::Parameters { literal_edits, spacing_edits } => {
+                                if literal_edits.is_empty() && spacing_edits.is_empty() {
+                                    return Err("Choose at least one text or spacing change.".into());
+                                }
+                                (None, false, Some(literal_edits), Some(spacing_edits))
+                            }
+                        };
+                        ObjectEditRequest {
+                            sources: before.clone(), main: main.into(), file, action: action.into(), id,
+                            selection, expected: Some(expected), dx: None, dy: None, content, plain,
+                            literal_edits, spacing_edits, neighbor: None, before_neighbor: false,
+                            inline_origin: None, inline_format: None,
+                        }
+                    }
+                    VisualOperation::AppendParagraph { content } => ObjectEditRequest {
+                        sources: before.clone(), main: main.into(), file: main.into(),
+                        action: "append_paragraph".into(), id: format!("append-{}", Uuid::new_v4().simple()),
+                        selection: None, expected: None, dx: None, dy: None, content: Some(content),
+                        plain: true, literal_edits: None, spacing_edits: None, neighbor: None,
+                        before_neighbor: false, inline_origin: None, inline_format: None,
+                    },
+                    VisualOperation::ReorderParagraph { file, selection, expected, neighbor, expected_neighbor, before_neighbor } => {
+                        if file != main || selection[0] >= selection[1] || neighbor[0] >= neighbor[1] {
+                            return Err("Select two complete paragraphs in the main LaTeX file.".into());
+                        }
+                        let source = before.get(&file).ok_or("The main document is missing.")?;
+                        let editor = EditorProjection::new(source);
+                        let start = editor.source_offset(neighbor[0]).map_err(fail)?;
+                        let end = editor.source_offset(neighbor[1]).map_err(fail)?;
+                        if source.get(start..end) != Some(expected_neighbor.as_str()) {
+                            return Err("The destination paragraph changed. Select it again.".into());
+                        }
+                        ObjectEditRequest {
+                            sources: before.clone(), main: main.into(), file, action: "reorder_paragraph".into(),
+                            id: format!("reorder-{}", Uuid::new_v4().simple()), selection: Some(selection),
+                            expected: Some(expected), dx: None, dy: None, content: None, plain: false,
+                            literal_edits: None, spacing_edits: None, neighbor: Some(neighbor), before_neighbor,
+                            inline_origin: None, inline_format: None,
+                        }
                     }
                     VisualOperation::FormatInline { file, selection, expected, format, page, x, y, literal_punctuation } => {
                         if page == 0 || !x.is_finite() || !y.is_finite() || selection[0] >= selection[1] {
@@ -324,12 +527,13 @@ impl Plan {
                             inline_format: Some(format),
                         }
                     }
-                    VisualOperation::EditInlineFlow { file, selection, expected, content, page, x, y, literal_punctuation } => {
+                    VisualOperation::EditInlineFlow { file, selection, expected, content, page, x, y, literal_punctuation } |
+                    VisualOperation::EditInlineStructure { file, selection, expected, content, page, x, y, literal_punctuation, .. } => {
                         if page == 0 || !x.is_finite() || !y.is_finite() || selection[0] >= selection[1] {
                             return Err("Select a current passage in the displayed PDF before typing.".into());
                         }
                         ObjectEditRequest {
-                            sources: before.clone(), main: main.into(), file, action: "edit_plain_flow".into(),
+                            sources: before.clone(), main: main.into(), file, action: flow_action.into(),
                             id: String::new(), selection: Some(selection), expected: Some(expected),
                             dx: None, dy: None, content: Some(content), plain: true, literal_edits: None,
                             spacing_edits: None, neighbor: None, before_neighbor: false,
