@@ -3347,7 +3347,7 @@ fn paragraph_spacing_real_engine_workflow_keeps_rendered_content_and_exact_sourc
 
 #[test]
 #[ignore = "requires installed pdfLaTeX and the pinned Windows verifier"]
-fn later_text_reflow_keeps_the_raster_on_an_earlier_physical_page() {
+fn later_text_reflow_real_engine_workflow_keeps_the_raster_on_an_earlier_physical_page() {
     let selected = "Short target paragraph.";
     let replacement = "Longer replacement text wraps in this column and pushes the final labelled paragraph to a later page.";
     for conditional_paint in [false, true] {
