@@ -3344,3 +3344,61 @@ fn paragraph_spacing_real_engine_workflow_keeps_rendered_content_and_exact_sourc
     backend.save_document(id, undone.revision).unwrap();
     assert_eq!(fs::read(&included_path).unwrap(), SIGNATURE.as_bytes());
 }
+
+#[test]
+#[ignore = "requires installed pdfLaTeX and the pinned Windows verifier"]
+fn later_text_reflow_keeps_the_raster_on_an_earlier_physical_page() {
+    let selected = "Short target paragraph.";
+    let replacement = "Longer replacement text wraps in this column and pushes the final labelled paragraph to a later page.";
+    for conditional_paint in [false, true] {
+        let paint = if conditional_paint {
+            "\\ifnum\\getpagerefnumber{late}>2 \\color{blue}\\else\\color{red}\\fi"
+        } else {
+            "\\color{red}"
+        };
+        let source = format!(
+            "\\documentclass{{article}}\n\\usepackage{{xcolor,refcount}}\n\\usepackage[textheight=60pt,textwidth=190pt]{{geometry}}\n\
+            \\pagestyle{{empty}}\n\\begin{{document}}\n{{{paint}\\rule{{20pt}}{{8pt}}}}\n\\newpage\n\
+            {selected}\n\n\\vspace{{26pt}}\nFinal anchor.\\label{{late}}\n\\end{{document}}\n"
+        );
+        let mut f = Fixture::new(&source);
+        prepare_test_verifier(&mut f);
+        let path = f.root.join("project/main.tex").to_string_lossy().into_owned();
+        let project = f.backend.open_project_with_profile(Some(path.clone()), Some(ProjectProfile {
+            schema: 1, main: "main.tex".into(), engine: "pdflatex".into(),
+        })).unwrap();
+        let id = &project.id;
+        let baseline = f.backend.compile_document(id, 0, None, None, 1).unwrap();
+        assert!(baseline.ok && baseline.verification_eligible, "{}", baseline.log);
+        let start = source.find(selected).unwrap();
+        let request: ObjectEditRequest = serde_json::from_value(json!({
+            "sources":project.sources,"main":"main.tex","file":"main.tex","id":"later-reflow",
+            "action":"replace_source","selection":[start,start+selected.len()],"expected":selected,
+            "literal_edits":[{"id":0,"text":replacement}],
+        })).unwrap();
+        let planned = visual::plan_object_edit(request.clone()).unwrap();
+        let expected = source.replace(selected, replacement);
+        assert_eq!(planned.sources, sources(&expected));
+        let prepared = f.backend.document_prepare_visual(
+            id, 0, planned.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
+        ).unwrap();
+        let compiled = f.backend.compile_document(id, 0, Some(&prepared.token), None, 2);
+        assert_eq!(fs::read_to_string(&path).unwrap(), source);
+        if conditional_paint {
+            let error = match compiled {
+                Err(error) => error.to_string(),
+                Ok(result) => panic!("expected an earlier-page raster refusal, got {}", result.log),
+            };
+            assert!(error.contains("changed raster appearance on an earlier page"), "{error}");
+            let unchanged = f.backend.document_snapshot(id).unwrap();
+            assert_eq!(unchanged.revision, 0);
+            assert_eq!(unchanged.sources, sources(&source));
+        } else {
+            let compiled = compiled.unwrap();
+            assert!(compiled.ok && compiled.verification_eligible, "{}", compiled.log);
+            let committed = f.backend.document_commit(id, &prepared.token, &compiled.build_id).unwrap();
+            assert_eq!(committed.sources, sources(&expected));
+            assert_eq!(f.backend.document_history(id, committed.revision, false).unwrap().sources, sources(&source));
+        }
+    }
+}
