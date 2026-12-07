@@ -42,6 +42,18 @@ impl<'a> EditorProjection<'a> {
             boundaries,
         }
     }
+    /// Count projected lines without allocating an editor buffer or offset map.
+    pub fn line_count(source: &str) -> usize {
+        let bytes = source.as_bytes();
+        1 + bytes
+            .iter()
+            .enumerate()
+            .filter(|(index, byte)| {
+                **byte == b'\n' || **byte == b'\r' && bytes.get(index + 1) != Some(&b'\n')
+            })
+            .count()
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }
