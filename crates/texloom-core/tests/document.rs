@@ -484,3 +484,16 @@ fn a_visual_history_entry_keeps_its_own_caret_and_does_not_relabel_the_previous_
     assert!(session.redo().unwrap());
     assert_eq!(session.selection(), Some(&after));
 }
+#[test]
+fn allocation_free_line_count_matches_the_editor_projection() {
+    for (input, expected) in [
+        ("", 1), ("\u{feff}", 1), ("Some text", 1),
+        ("First\nSecond", 2), ("First\r\nSecond", 2), ("First\rSecond", 2),
+        ("\u{feff}😀\rFirst\r\nSecond\nThird\rLast", 5),
+        ("\r\r\n\n", 4), ("Trailing\r", 2), ("Trailing\r\n", 2), ("Trailing\n", 2),
+    ] {
+        let projected = EditorProjection::new(input);
+        assert_eq!(projected.text().split('\n').count(), expected, "{input:?}");
+        assert_eq!(EditorProjection::line_count(input), expected, "{input:?}");
+    }
+}

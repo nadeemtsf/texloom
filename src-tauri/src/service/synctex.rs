@@ -40,7 +40,7 @@ impl Backend {
         if build.receipt.inputs.get(file) != Some(&Fingerprint::bytes(source.as_bytes())) {
             return Err("The mapped source does not match the displayed build".into());
         }
-        if line == 0 || line > source.split('\n').count() {
+        if line == 0 || line > EditorProjection::line_count(source) {
             return Err("The source line is outside the mapped file".into());
         }
         Ok(())
@@ -266,6 +266,50 @@ mod tests {
             format!("{framed}\n{framed}"),
         ] {
             assert!(result_block(&incomplete).and_then(forward).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires installed pdfLaTeX, XeLaTeX, LuaLaTeX and SyncTeX"]
+    fn non_lf_source_real_engine_workflow_maps_a_later_line_without_modifying_source() {
+        let main_source = "\\documentclass{article}\r\n\\begin{document}\rOpening page.\r\n\r\n\\clearpage\n\\input{chapters/notes}\r\\end{document}\r\n";
+        let included_source = "% First source line\r% Second source line\r\\noindent Later included passage.\r";
+        for engine in ["pdflatex", "xelatex", "lualatex"] {
+            let root = std::env::temp_dir().join(format!("texloom-non-lf-mapping-{}", Uuid::new_v4()));
+            let directory = root.join("project");
+            fs::create_dir_all(directory.join("chapters")).unwrap();
+            let main = directory.join("main.tex");
+            let included = directory.join("chapters/notes.tex");
+            fs::write(&main, main_source).unwrap();
+            fs::write(&included, included_source).unwrap();
+            let backend = Backend::new(root.join("app"));
+            let project = backend.open_project_with_profile(
+                Some(main.to_string_lossy().into_owned()),
+                Some(ProjectProfile { schema: 1, main: "main.tex".into(), engine: engine.into() }),
+            ).unwrap();
+            let build = backend.compile_document(&project.id, 0, None, None, 1).unwrap();
+            assert!(build.ok, "{engine} failed to compile the fixture: {}", build.log);
+            let main_line = backend.forward(&build.build_id, "main.tex", 3)
+                .unwrap_or_else(|error| panic!("{engine} did not map the mixed-ending main file: {error}"));
+            assert_eq!(main_line.page, 1, "{engine}");
+            let mapped = backend.forward(&build.build_id, "chapters/notes.tex", 3)
+                .unwrap_or_else(|error| panic!("{engine} did not map the CR-only included file: {error}"));
+            assert_eq!(mapped.page, 2, "{engine}");
+            assert!(mapped.width > 0.0 && mapped.height > 0.0);
+            let inverse = backend.inverse(&build.build_id, mapped.page,
+                mapped.x + mapped.width * 0.1, mapped.y + mapped.height * 0.8).unwrap();
+            assert_eq!((inverse.file.as_str(), inverse.line), ("chapters/notes.tex", 3), "{engine}");
+            for (file, line) in [("chapters/notes.tex", 0), ("chapters/notes.tex", 5), ("missing.tex", 1)] {
+                assert!(backend.forward(&build.build_id, file, line).is_err(), "{engine}: {file}:{line}");
+            }
+            let snapshot = backend.document_snapshot(&project.id).unwrap();
+            assert_eq!(snapshot.sources, project.sources);
+            assert_eq!(snapshot.revision, 0);
+            assert!(!snapshot.can_undo);
+            assert_eq!(fs::read(&main).unwrap(), main_source.as_bytes());
+            assert_eq!(fs::read(&included).unwrap(), included_source.as_bytes());
+            drop(backend);
+            fs::remove_dir_all(root).unwrap();
         }
     }
 
