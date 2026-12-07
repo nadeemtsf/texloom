@@ -394,6 +394,31 @@ fn isolated(w: Window, page: usize, raster: &Raster, a: &Inspection, b: &Inspect
 pub fn compare(a: &Inspection, b: &Inspection, operation: Operation) -> Result<Verified> {
     compare_impl(a,b,operation,None)
 }
+
+/// Preserve physical pages before both independently marked edit positions.
+pub fn compare_before_text_reflow(a: &Inspection, b: &Inspection) -> Result<()> {
+    let first_target_page = |view: &Inspection| {
+        view.glyphs.iter().filter(|glyph| glyph.target).map(|glyph| glyph.page).min()
+    };
+    let (Some(old_page), Some(new_page)) = (first_target_page(a), first_target_page(b)) else {
+        return Ok(());
+    };
+    let prefix = old_page.min(new_page);
+    if prefix == 0 {
+        return Ok(());
+    }
+    validate(a)?;
+    validate(b)?;
+    for (old, new) in a.rasters[..prefix].iter().zip(&b.rasters[..prefix]) {
+        let row_bytes = old.width * old.channels;
+        require(
+            old.same_format(new) && old.pixels.chunks_exact(old.stride).zip(new.pixels.chunks_exact(new.stride))
+                .all(|(old_row, new_row)| old_row[..row_bytes] == new_row[..row_bytes]),
+            "Text reflow changed raster appearance on an earlier page",
+        )?;
+    }
+    Ok(())
+}
 /// The inline caller compares sealed link evidence before the usual
 /// geometry and visible-raster digest comparison of the same page window.
 pub fn compare_inline_probe(a: &Inspection<RasterDigest>, b: &Inspection<RasterDigest>) -> Result<Verified> {

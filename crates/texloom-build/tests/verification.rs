@@ -267,3 +267,42 @@ fn missing_targets_and_changed_graphics_are_refused() {
     b.graphics[0].bounds.width += 1.0;
     assert!(compare(&a, &b, Operation::Identity).is_err());
 }
+
+fn three_reflow_pages(target_page: usize) -> Inspection {
+    let mut view = baseline();
+    view.pages.resize(3, view.pages[0].clone());
+    let mut raster = view.rasters[0].clone();
+    raster.stride += 8;
+    raster.pixels.resize(raster.stride * raster.height, 255);
+    view.rasters = vec![raster; 3];
+    view.glyphs[0].page = target_page;
+    paint(&mut view);
+    view
+}
+
+#[test]
+fn marked_text_reflow_preserves_visible_earlier_page_pixels() {
+    let before = three_reflow_pages(2);
+    let mut after = three_reflow_pages(1);
+    let padding = after.rasters[0].width * after.rasters[0].channels;
+    after.rasters[0].pixels[padding] = 0;
+    after.rasters[1].pixels[0] = 0;
+    assert!(compare_before_text_reflow(&before, &after).is_ok());
+
+    after.rasters[0].pixels[0] = 0;
+    let forward = compare_before_text_reflow(&before, &after).unwrap_err();
+    let backward = compare_before_text_reflow(&after, &before).unwrap_err();
+    assert!(forward.to_string().contains("earlier page"));
+    assert!(backward.to_string().contains("earlier page"));
+}
+
+#[test]
+fn the_earlier_page_rule_requires_two_markers_and_a_nonempty_prefix() {
+    let before = three_reflow_pages(2);
+    let mut after = three_reflow_pages(0);
+    after.rasters[0].pixels[0] = 0;
+    assert!(compare_before_text_reflow(&before, &after).is_ok());
+
+    after.glyphs[0].target = false;
+    assert!(compare_before_text_reflow(&before, &after).is_ok());
+}

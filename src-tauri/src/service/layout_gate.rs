@@ -1920,6 +1920,7 @@ impl Backend {
                         .map_err(fail)?;
                 } else {
                     verify_text_reflow(&before.view, &after.view, after_probe.is_some())?;
+                    verification::compare_before_text_reflow(&before.view, &after.view).map_err(fail)?;
                 }
             }
             Policy::Move { marker, .. } | Policy::Reflow { marker } => {
@@ -1936,7 +1937,10 @@ impl Backend {
                         )
                         .map_err(fail)?;
                     }
-                    Policy::Reflow { .. } => reflow(&old.view, &next.view)?,
+                    Policy::Reflow { .. } => {
+                        reflow(&old.view, &next.view)?;
+                        verification::compare_before_text_reflow(&old.view, &next.view).map_err(fail)?;
+                    }
                     _ => unreachable!(),
                 }
             }
