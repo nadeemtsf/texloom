@@ -8,26 +8,68 @@ function replacement(before,after) {
   return {start,oldEnd,text:after.slice(start,end)};
 }
 
-function prepareDraftCanvas(canvas,context,page,line,leftEdge,right,scale,direction){
-  const left=Math.max(0,leftEdge-0.5), top=Math.max(0,line.y-0.5);
-  const bottom=line.y+line.height+0.5, edge=Number(page.shell.dataset.pdfWidth);
-  const width=right+0.5-left, height=bottom-top;
-  const overlaps=other=>other!==line&&other!==line.originalLine&&other.x<right+0.5&&other.x+other.width>left&&
-    other.y<bottom&&other.y+other.height>top;
-  if(!Number.isFinite(edge)||leftEdge<0||right+0.5>edge||page.lines.some(overlaps))return null;
+function prepareDraftCanvas(
+  canvas,
+  context,
+  page,
+  line,
+  leftEdge,
+  rightEdge,
+  scale,
+  direction,
+) {
+  const pageWidth = Number(page.shell.dataset.pdfWidth);
+  const ratio = globalThis.devicePixelRatio || 1;
+  const pixelsPerPoint = ratio * scale;
+  if (
+    !Number.isFinite(pageWidth) ||
+    leftEdge < 0 ||
+    rightEdge + 0.5 > pageWidth ||
+    !Number.isFinite(pixelsPerPoint) ||
+    pixelsPerPoint <= 0
+  ) {
+    return null;
+  }
 
-  const ratio=globalThis.devicePixelRatio||1;
-  const pixelsPerPoint=ratio*scale;
-  canvas.width=Math.ceil(width*pixelsPerPoint);
-  canvas.height=Math.ceil(height*pixelsPerPoint);
-  Object.assign(canvas.style,{left:left*scale+'px',top:top*scale+'px',width:width*scale+'px',height:height*scale+'px'});
-  context.setTransform(pixelsPerPoint,0,0,pixelsPerPoint,-left*pixelsPerPoint,-top*pixelsPerPoint);
-  context.fillStyle='#fff';
-  context.fillRect(left,top,width,height);
-  context.fillStyle='#111';
-  context.textBaseline='alphabetic';
-  context.direction=direction;
-  context.textAlign='left';
+  // Size and place the bitmap on the same page-relative pixel grid. Keeping a
+  // fractional CSS width after rounding the bitmap would resample the text.
+  const left = Math.floor(Math.max(0, leftEdge - 0.5) * pixelsPerPoint);
+  const top = Math.floor(Math.max(0, line.y - 0.5) * pixelsPerPoint);
+  const right = Math.ceil((rightEdge + 0.5) * pixelsPerPoint);
+  const bottom = Math.ceil((line.y + line.height + 0.5) * pixelsPerPoint);
+  const width = right - left;
+  const height = bottom - top;
+  if (
+    width <= 0 ||
+    height <= 0 ||
+    page.lines.some(
+      (other) =>
+        other !== line &&
+        other !== line.originalLine &&
+        other.x < right / pixelsPerPoint &&
+        other.x + other.width > left / pixelsPerPoint &&
+        other.y < bottom / pixelsPerPoint &&
+        other.y + other.height > top / pixelsPerPoint,
+    )
+  ) {
+    return null;
+  }
+
+  canvas.width = width;
+  canvas.height = height;
+  Object.assign(canvas.style, {
+    left: `${left / ratio}px`,
+    top: `${top / ratio}px`,
+    width: `${width / ratio}px`,
+    height: `${height / ratio}px`,
+  });
+  context.fillStyle = '#fff';
+  context.fillRect(0, 0, width, height);
+  context.setTransform(pixelsPerPoint, 0, 0, pixelsPerPoint, -left, -top);
+  context.fillStyle = '#111';
+  context.textBaseline = 'alphabetic';
+  context.direction = direction;
+  context.textAlign = 'left';
   return true;
 }
 
