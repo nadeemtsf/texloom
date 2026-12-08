@@ -251,6 +251,7 @@ enum Policy {
         retained_markers: Vec<String>,
         before_probe: Option<Sources>,
         after_probe: Option<Sources>,
+        appended: bool,
         displacement: Option<(f64, f64)>,
         origin: Option<visual::InlineOrigin>,
         list_item: bool,
@@ -304,6 +305,23 @@ impl Approval {
         }
         self.cancel.check()
     }
+}
+
+fn verify_earlier_page_links(
+    original: &[Vec<String>],
+    candidate: &[Vec<String>],
+    prefix: usize,
+) -> Result<()> {
+    let original = original
+        .get(..prefix)
+        .ok_or("Missing original earlier-page link evidence.")?;
+    let candidate = candidate
+        .get(..prefix)
+        .ok_or("Missing candidate earlier-page link evidence.")?;
+    if original != candidate {
+        return Err("The text edit changed links on an earlier PDF page.".into());
+    }
+    Ok(())
 }
 
 fn object(sources: &Sources, file: &str, id: &str) -> Result<texloom_core::TextObject> {
@@ -617,6 +635,7 @@ impl Plan {
                         retained_markers,
                         before_probe: plan.before_probe,
                         after_probe: plan.after_probe,
+                        appended: request.action == "append_paragraph",
                         displacement: plan.displacement,
                         origin,
                         list_item: plan.list_item,
@@ -995,9 +1014,15 @@ struct InlineEvidence {
     targets: usize,
     origin: Option<InlineOriginEvidence>,
     target_page_raster: Option<(usize, verification::RasterDigest)>,
+    earlier_pages: Vec<InlinePrefixPage>,
     heading_format: Option<bool>,
     heading_proof: Vec<Fingerprint>,
     bullet_body: Option<(usize, String)>,
+}
+
+struct InlinePrefixPage {
+    raster: (usize, usize, verification::RasterDigest),
+    links: [u8; 32],
 }
 fn record_outside_text(
     outside: &mut BTreeMap<String, usize>, order: &mut Option<Sha256>, text: String,
@@ -1034,6 +1059,53 @@ fn heading_window_fingerprint(
 }
 
 impl InlineEvidence {
+    fn record_prefix_pages(
+        &mut self,
+        start: usize,
+        rasters: &[verification::Raster<verification::RasterDigest>],
+        links: &[Vec<String>],
+    ) -> Result<()> {
+        if rasters.len() != links.len() {
+            return Err("Missing earlier-page link evidence.".into());
+        }
+        let count = self.target_pages.first()
+            .map_or(rasters.len(), |page| page.saturating_sub(start + 1));
+        if count > 0 && self.earlier_pages.len() != start {
+            return Err("Earlier PDF page evidence is not contiguous.".into());
+        }
+        self.earlier_pages.extend(rasters.iter().zip(links).take(count).map(|(page, links)| {
+            let mut signature = Sha256::new();
+            for link in links {
+                signature.update((link.len() as u64).to_le_bytes());
+                signature.update(link.as_bytes());
+            }
+            InlinePrefixPage {
+                raster: (page.width, page.height, page.pixels.clone()),
+                links: signature.finalize().into(),
+            }
+        }));
+        Ok(())
+    }
+
+    fn verify_prefix(&self, after: &Self) -> Result<()> {
+        let before_page = *self.target_pages.first().ok_or("Missing original text edit page")?;
+        // A complete deletion has no new mark. The independently verified
+        // original target still bounds which preceding pages must survive.
+        let after_page = after.target_pages.first().copied().unwrap_or(before_page);
+        let prefix = before_page.min(after_page).checked_sub(1).ok_or("Invalid text edit page")?;
+        let old = self.earlier_pages.get(..prefix).ok_or("Missing original earlier-page proof")?;
+        let new = after.earlier_pages.get(..prefix).ok_or("Missing candidate earlier-page proof")?;
+        for (old, new) in old.iter().zip(new) {
+            if old.raster != new.raster {
+                return Err("The text edit changed the appearance of an earlier PDF page.".into());
+            }
+            if old.links != new.links {
+                return Err("The text edit changed links on an earlier PDF page.".into());
+            }
+        }
+        Ok(())
+    }
+
     fn verify_origin(&self, origin: &visual::InlineOrigin) -> Result<()> {
         self.origin.as_ref().ok_or("The edit did not match the clicked text in the compiled PDF")?.verify(origin)
     }
@@ -1042,6 +1114,7 @@ impl InlineEvidence {
         // Preserve the reusable TeX artifact for large documents even when
         // their inspection summary is too large to keep between edits.
         self.origin.as_ref().is_some_and(|origin| origin.overlapping.len() <= 128)
+            && self.earlier_pages.len() <= 128
             && self.protected_graphics.len() <= 128
             && self.outside.len() <= 2048
             && self.outside.keys().map(String::len).sum::<usize>() <= 16 * 1024
@@ -1243,6 +1316,67 @@ impl Backend {
         }
     }
 
+    fn verify_reflow_prefix_links(
+        &self,
+        original: &Build,
+        candidate: &Build,
+        prefix: usize,
+        cancel: &Cancellation,
+    ) -> Result<()> {
+        if prefix == 0 {
+            return Ok(());
+        }
+
+        let verifier = self
+            .verifier
+            .as_ref()
+            .ok_or("Layout verification is unavailable in this build")?
+            .as_ref()
+            .map_err(Clone::clone)?;
+        let pdf_output = ".out/preview.pdf";
+        original.receipt.verify()?;
+        candidate.receipt.verify()?;
+        let original_sha = &original
+            .receipt
+            .outputs
+            .get(pdf_output)
+            .ok_or("Original PDF receipt is missing")?
+            .sha256;
+        let candidate_sha = &candidate
+            .receipt
+            .outputs
+            .get(pdf_output)
+            .ok_or("Candidate PDF receipt is missing")?
+            .sha256;
+        let original_pdf = original.directory.join(pdf_output);
+        let candidate_pdf = candidate.directory.join(pdf_output);
+
+        // Full raster inspections omit link signatures. Read sealed, per-page
+        // evidence from the actual PDFs in bounded windows over the same prefix.
+        const WINDOW_PAGES: usize = 4;
+        for start in (0..prefix).step_by(WINDOW_PAGES) {
+            let count = (prefix - start).min(WINDOW_PAGES);
+            let before = verifier.inspect_digest_window(
+                &original_pdf,
+                original_sha,
+                None,
+                start,
+                count,
+                cancel,
+            )?;
+            let after = verifier.inspect_digest_window(
+                &candidate_pdf,
+                candidate_sha,
+                None,
+                start,
+                count,
+                cancel,
+            )?;
+            verify_earlier_page_links(&before.links, &after.links, count)?;
+        }
+        Ok(())
+    }
+
     fn inspect_layout(
         &self,
         build: &Build,
@@ -1396,6 +1530,7 @@ impl Backend {
                 }
             }
             evidence.graphics += plain.view.graphics.len();
+            evidence.record_prefix_pages(start, &plain.view.rasters, &plain.links)?;
             start += plain.view.pages.len();
             if Some(start) == total {break}
         }
@@ -1512,6 +1647,7 @@ impl Backend {
                     record_outside_text(&mut evidence.outside, &mut outside_order, glyph.text);
                 }
             }
+            evidence.record_prefix_pages(start, &ordinary.view.rasters, &ordinary.links)?;
             start+=count;
             if Some(start)==total {break}
         }
@@ -1891,11 +2027,16 @@ impl Backend {
                 if before.heading_proof != after.heading_proof {
                     return Err("The heading style changed surrounding layout or PDF bookmarks".into());
                 }
-                if *style_change && (before.target_page_raster.is_none()
-                    || after.target_page_raster.is_none()
-                    || before.target_page_raster == after.target_page_raster)
-                {
-                    return Err("This style did not change the appearance of the selected text.".into());
+                before.verify_prefix(&after)?;
+                if *style_change {
+                    let (Some(old_target), Some(new_target)) =
+                        (&before.target_page_raster, &after.target_page_raster)
+                    else {
+                        return Err("The formatted passage has no target page raster.".into());
+                    };
+                    if old_target == new_target {
+                        return Err("This style did not change the appearance of the selected text.".into());
+                    }
                 }
                 inline_probe = next.filter(|_| paired_after_markers.is_none()).map(|build| RetainedInlineProbe {
                     build,
@@ -1904,9 +2045,10 @@ impl Backend {
                     underline_reference: None,
                 });
             }
-            Policy::DirectText { marker, before_probe, after_probe, displacement, origin:None, .. } => {
+            Policy::DirectText { marker, before_probe, after_probe, displacement, appended, origin:None, .. } => {
                 let baseline = if let Some(sources) = before_probe {
-                    let probe = self.equivalent_text_probe(request, sources, &plan.baseline, lease)?;
+                    let probe =
+                        self.equivalent_text_probe(request, sources, &plan.baseline, lease)?;
                     private_builds.push(probe.clone());
                     probe
                 } else {
@@ -1928,8 +2070,21 @@ impl Backend {
                     verification::compare_prediction(&before.view, &after.view, *dx, *dy, &prediction.view)
                         .map_err(fail)?;
                 } else {
-                    verify_text_reflow(&before.view, &after.view, after_probe.is_some())?;
-                    verification::compare_before_text_reflow(&before.view, &after.view).map_err(fail)?;
+                    verify_text_reflow(&before.view, &after.view, true)?;
+                    let prefix = if *appended {
+                        // Add Paragraph has no original passage to mark.
+                        verification::compare_before_appended_text(&before.view, &after.view)
+                    } else {
+                        verification::compare_before_text_reflow(&before.view, &after.view)
+                    }
+                    .map_err(fail)?;
+
+                    self.verify_reflow_prefix_links(
+                        &plan.baseline,
+                        &build,
+                        prefix,
+                        &lease.cancel,
+                    )?;
                 }
             }
             Policy::Move { marker, .. } | Policy::Reflow { marker } => {
@@ -1948,7 +2103,14 @@ impl Backend {
                     }
                     Policy::Reflow { .. } => {
                         reflow(&old.view, &next.view)?;
-                        verification::compare_before_text_reflow(&old.view, &next.view).map_err(fail)?;
+                        let prefix = verification::compare_before_text_reflow(&old.view, &next.view)
+                            .map_err(fail)?;
+                        self.verify_reflow_prefix_links(
+                            tagged,
+                            &build,
+                            prefix,
+                            &lease.cancel,
+                        )?;
                     }
                     _ => unreachable!(),
                 }
