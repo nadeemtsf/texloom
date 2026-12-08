@@ -735,10 +735,22 @@ test('cancellation after the compiler finishes still prevents PDF/source publica
  assert.equal(t.run('state.pending'),false);assert.equal(t.run('state.result.build_id'),'last-good');
 });
 
-test('dismissing export dialog cannot finish a different compile job',async()=>{
- const t=await setup();let close;t.control.save=()=>new Promise(r=>close=r);
- const exporting=t.run("$('export').onclick()");await new Promise(setImmediate);
- t.run('state.busy=true');close(null);await exporting;assert.equal(t.run('state.busy'),true);
+test("dismissing export dialog cannot finish a different compile job", async () => {
+  const t = await setup();
+  assert.equal(t.run("homeLauncher.showEditor()"), true);
+  const picker = Promise.withResolvers();
+  let opened = false;
+  t.control.save = () => {
+    opened = true;
+    return picker.promise;
+  };
+  const exporting = t.run("$('export').onclick()");
+  await new Promise(setImmediate);
+  assert.equal(opened, true);
+  t.run("state.busy = true");
+  picker.resolve(null);
+  await exporting;
+  assert.equal(t.run("state.busy"), true);
 });
 
 test('superseded auto builds wait for idle typing instead of restarting on each edit',async()=>{

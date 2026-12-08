@@ -1101,6 +1101,11 @@ async function compile(reason = 'manual') {
   if (reason === 'manual') state.compileApproved = true;
   if (state.busy) { if (reason === 'manual' || !state.pending) state.pending = reason; return }
   const client = state.client, epoch = state.buildEpoch;
+  const ownsStartup = () =>
+    !closingTabs &&
+    !state.opening &&
+    state.client === client &&
+    state.buildEpoch === epoch;
   const recovering = recoveringDrafts.length > 0;
   const ownsDrafts = () => recovering ? canRefreshInlineDrafts(recoveringDrafts) : !inlineEditContext;
   const recoveringComposition = () => recoveringDrafts.find(context => inlineSessions.has(context) && context.composing);
@@ -1120,12 +1125,15 @@ async function compile(reason = 'manual') {
   let session = null;
   try {
     try { await client.flush(); trace?.mark('sync-flushed') } catch (error) {
-      if (state.client !== client) { trace?.finish('superseded'); return }
+      if (!ownsStartup()) {
+        trace?.finish('superseded');
+        return;
+      }
       trace?.finish(performanceOutcome(error)); return syncFailed(error);
     }
     // Flushing yields to project/trust, cancellation, history and save actions.
     // A request made for the old client must never compile the newly opened one.
-    if (state.client !== client || state.buildEpoch !== epoch || state.opening || state.saving || state.mutating ||
+    if (!ownsStartup() || state.saving || state.mutating ||
       !ownsDrafts() ||
       !state.compileApproved || reason === 'auto' && !$('auto').checked) { trace?.finish('superseded'); return }
     const composingDraft = recoveringComposition();
@@ -3377,40 +3385,103 @@ $('edit-latex').onclick = async () => {
 $('compile').onclick = () => compile(); $('save').onclick = saveProject; $('save-copy').onclick = saveProjectCopy; $('recover-save').onclick = showSaveRecovery; $('undo').onclick = () => undo(); $('redo').onclick = () => undo(true); $('show-pdf').onclick = showCurrentSourceInPDF;
 $('cancel-compile').onclick = cancelCompile;
 $('open').onclick = async () => { try { const path = await open({ multiple: false, filters: [{ name: 'LaTeX document', extensions: ['tex'] }] }); if (typeof path === 'string') await openProject(path) } catch (error) { toast(message(error)) } };
-$('export').onclick = async () => {
-  const client = state.client;
+$("export").onclick = async () => {
+  const { client, revision } = state;
+  const identity = sessionIdentity(state);
+  const generation = homeLauncher.generation;
+  const ownsWorkspace = () =>
+    state.client === client &&
+    !homeLauncher.onHome &&
+    homeLauncher.generation === generation;
+  const getIdentity = () =>
+    ownsWorkspace() && !hasInlineDrafts() ? sessionIdentity(state) : null;
   const ready = () => {
-    if (state.client !== client) { toast('The project changed. Choose Export again.'); return false }
-    if (!canExport()) { toast('Wait for the current operation before exporting.'); return false }
+    if (!ownsWorkspace()) {
+      return false;
+    }
+    if (sessionIdentity(state) !== identity) {
+      toast("The source changed. Choose Export again.");
+      return false;
+    }
+    if (!canExport() || hasInlineDrafts()) {
+      toast("Wait for the current operation before exporting.");
+      return false;
+    }
     return true;
   };
-  if (!ready()) return;
-  let prepared = null, ownsJob = false;
+  if (!ready()) {
+    return;
+  }
+
+  let prepared = null;
+  let ownsJob = false;
   try {
-    const path = await save({ defaultPath: 'document.pdf', filters: [{ name: 'PDF document', extensions: ['pdf'] }] });
-    if (!path || !ready()) return;
-    await client.flush(); if (!ready()) return;
-    state.busy = true; state.cancelRequested = false; ownsJob = true; clearTimeout(state.compileTimer); updateControls();
-    const identity = sessionIdentity(state), revision = state.revision;
+    const path = await save({
+      defaultPath: "document.pdf",
+      filters: [{ name: "PDF document", extensions: ["pdf"] }],
+    });
+    if (!path || !ready()) {
+      return;
+    }
+    await client.flush();
+    if (!ready()) {
+      return;
+    }
+
+    state.busy = true;
+    state.cancelRequested = false;
+    ownsJob = true;
+    clearTimeout(state.compileTimer);
+    updateControls();
     const candidate = await stageCandidate({
-      revision, identity, getIdentity: () => sessionIdentity(state),
-      compile: () => client.compile(null, 'export'), prepare: prepareResult, policy: null, requireVerified: true, verify: result => client.verify(result.build_id)
+      revision,
+      identity,
+      getIdentity,
+      compile: () => client.compile(null, "export"),
+      prepare: prepareResult,
+      policy: null,
+      requireVerified: true,
+      verify: (result) => client.verify(result.build_id),
     });
     prepared = candidate.prepared;
-    if (sessionIdentity(state) !== identity) throw new StaleCandidate();
-    state.mutating = true; editorReadOnly(); updateControls();
+    if (getIdentity() !== identity) {
+      throw new StaleCandidate();
+    }
+
+    state.mutating = true;
+    editorReadOnly();
+    updateControls();
     await client.exportBuild(candidate.result.build_id, path);
-    toast('PDF exported from a clean build of this source revision.');
+    if (ownsWorkspace()) {
+      toast("PDF exported from a clean build of this source revision.");
+    }
   } catch (error) {
-    if (state.client === client) showFailure(error);
-    else toast('The project changed. Choose Export again.');
+    if (ownsWorkspace()) {
+      showFailure(error);
+    }
   } finally {
     try {
-      try { prepared?.dispose?.() } catch { }
-      try { if (prepared?.pdf) await prepared.pdf.destroy() } catch { }
-    } finally { if (ownsJob) { state.mutating = false; try { editorReadOnly() } finally { finishJob() } } }
+      try {
+        prepared?.dispose?.();
+      } catch {}
+      try {
+        if (prepared?.pdf) {
+          await prepared.pdf.destroy();
+        }
+      } catch {}
+    } finally {
+      if (ownsJob && state.client === client) {
+        state.mutating = false;
+        try {
+          editorReadOnly();
+        } finally {
+          finishJob();
+        }
+      }
+    }
   }
 };
+
 function changeBuildProfile(main, engine) {
   if (!canChangeBuildProfile()) {
     $('main-file').value = state.project?.main ?? '';
