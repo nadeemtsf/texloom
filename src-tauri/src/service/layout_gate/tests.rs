@@ -3402,3 +3402,94 @@ fn later_text_reflow_real_engine_workflow_keeps_the_raster_on_an_earlier_physica
         }
     }
 }
+
+#[test]
+fn native_followup_reorder_keeps_explicit_selection_or_records_invalidation() {
+    use crate::document_protocol::VisualSelectionRequest;
+    use crate::service::document::EditorSelection;
+    let repeated = "A repeat.";
+    let after_last = "Untouched tail.";
+    let source = "\\documentclass{article}\n\\begin{document}\nA repeat.\n\nThe middle is longer.\n\nA repeat.\n\nUntouched tail.\n\\end{document}\n";
+    let repeated_last = source.rfind(repeated).unwrap();
+    let tail = source.find(after_last).unwrap();
+    for explicit in [false, true] {
+        let f = Fixture::new(source);
+        let (baseline_id, baseline) = f.build(&sources(source), 0, b"baseline PDF fixture", None);
+        let mut request = reorder_request(source, repeated, repeated, false);
+        request.neighbor = Some([repeated_last, repeated_last + repeated.len()]);
+        let proposed = visual::plan_object_edit(request.clone()).unwrap().sources;
+        assert_eq!(proposed["main.tex"].rfind(repeated), Some(repeated_last));
+        let prepared = f
+            .backend
+            .document_prepare_visual(
+                "project",
+                0,
+                proposed.clone(),
+                &baseline_id,
+                Some(VisualOperation::Text { request }),
+            )
+            .unwrap();
+        let (build_id, build) = f.build(&proposed, 1, b"candidate PDF fixture", None);
+        // This test isolates the native commit boundary after approval.
+        f.backend
+            .documents
+            .lock()
+            .unwrap()
+            .get_mut("project")
+            .unwrap()
+            .pending
+            .get_mut(&prepared.token)
+            .unwrap()
+            .approval = Some(Approval {
+            build_id: build_id.clone(),
+            build,
+            baseline,
+            private_builds: Vec::new(),
+            inline_probe: None,
+            cancel: Cancellation::default(),
+        });
+        let caret = |anchor, head| EditorSelection {
+            file: "main.tex".into(),
+            anchor,
+            head,
+            secondary: Vec::new(),
+        };
+        let before = caret(tail + 1, repeated_last + 1);
+        let after = explicit.then(|| caret(repeated_last + 2, repeated_last + 2));
+        let expected_after = after
+            .as_ref()
+            .map(|selection| (selection.anchor, selection.head));
+        let committed = f
+            .backend
+            .document_commit_with_selection(
+                "project",
+                &prepared.token,
+                &build_id,
+                Some(VisualSelectionRequest {
+                    before: Some(before.clone()),
+                    after,
+                }),
+            )
+            .unwrap();
+        let coordinates = |selection: Option<EditorSelection>| {
+            selection.map(|selection| (selection.anchor, selection.head))
+        };
+        assert_eq!(committed.sources, proposed);
+        assert_eq!(coordinates(committed.selection), expected_after);
+        let undone = f
+            .backend
+            .document_history("project", committed.revision, false)
+            .unwrap();
+        assert_eq!(undone.sources, sources(source));
+        assert_eq!(
+            coordinates(undone.selection),
+            Some((before.anchor, before.head))
+        );
+        let redone = f
+            .backend
+            .document_history("project", undone.revision, true)
+            .unwrap();
+        assert_eq!(redone.sources, proposed);
+        assert_eq!(coordinates(redone.selection), expected_after);
+    }
+}

@@ -4,7 +4,7 @@
 use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
-use texloom_core::document::{Patch, Session};
+use texloom_core::document::{intent::IntentPlan, Patch, Session};
 use texloom_build::{
     inspection_worker::{CheckedInspection, Worker},
     scheduler::{Cancellation, Lease},
@@ -229,6 +229,7 @@ enum Policy {
         zero: Sources,
     },
     Reorder {
+        intent: Box<IntentPlan>,
         original_order: Vec<String>,
         new_order: Vec<usize>,
         before_probe: Sources,
@@ -360,6 +361,13 @@ fn adapter_approval(request: super::AdapterRequest) -> Result<(Sources, Policy)>
 }
 
 impl Plan {
+    pub(super) fn reorder_intent(&self) -> Option<&IntentPlan> {
+        let Policy::Reorder { intent, .. } = &self.policy else {
+            return None;
+        };
+        Some(intent.as_ref())
+    }
+
     pub(super) fn prepare(
         baseline: Arc<Build>,
         session: &Session,
@@ -577,8 +585,9 @@ impl Plan {
                 let marker = format!("Texloom_{}", request.id);
                 if request.action == "reorder_paragraph" {
                     let plan = visual::plan_paragraph_reorder_with_session(&request, session)?;
-                    source_patch = Some(plan.source_patch);
+                    source_patch = Some(plan.intent.source_patch());
                     (plan.sources, Policy::Reorder {
+                        intent: Box::new(plan.intent),
                         original_order: plan.original_order, new_order: plan.new_order,
                         before_probe: plan.before_probe, after_probe: plan.after_probe,
                     })
@@ -1730,7 +1739,7 @@ impl Backend {
                     return Err("Removing the image would change other document content or could not be verified.".into());
                 }
             }
-            Policy::Reorder { original_order, new_order, before_probe, after_probe } => {
+            Policy::Reorder { original_order, new_order, before_probe, after_probe, .. } => {
                 let before = self.equivalent_text_probe(request, before_probe, &plan.baseline, lease)?;
                 let after = self.equivalent_text_probe(request, after_probe, &build, lease)?;
                 let compare_marker = |marker: &str| -> Result<_> {

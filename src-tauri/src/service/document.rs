@@ -371,7 +371,7 @@ impl Backend {
             .get(file)
             .ok_or("Source file is missing")?;
         let projection = EditorProjection::new(source);
-        let edits = changes
+        let mut edits = changes
             .into_iter()
             .map(|c| {
                 let end = c
@@ -381,6 +381,7 @@ impl Backend {
                 projection.replacement(c.offset, end, &c.text).map_err(fail)
             })
             .collect::<Result<Vec<_>>>()?;
+        projection.preserve_line_break_seams(&mut edits).map_err(fail)?;
         let candidate = plan(&slot.session, Revision(base), file, edits).map_err(fail)?;
         if candidate.changed() {
             self.mark_cache_unclean()?;
@@ -673,12 +674,29 @@ impl Backend {
             return Err("The source revision changed".into());
         }
         approval.check(id, slot.session.revision().0, build_id)?;
-        let history = history.map(|history| -> Result<VisualHistorySelection> {
-            Ok(VisualHistorySelection {
-                before: history.before.map(|selection| selection.to_source(slot.session.sources())).transpose()?,
-                after: history.after.map(|selection| selection.to_source(pending.candidate.sources())).transpose()?,
+        let mut invalidate_reordered_selection = false;
+        let history = history
+            .map(|history| -> Result<VisualHistorySelection> {
+                let before = history
+                    .before
+                    .map(|selection| selection.to_source(slot.session.sources()))
+                    .transpose()?;
+                let mut after = history
+                    .after
+                    .map(|selection| selection.to_source(pending.candidate.sources()))
+                    .transpose()?;
+                let reorder = pending.plan.as_ref().and_then(|plan| plan.reorder_intent());
+                if let (None, Some(intent), Some(selection)) = (&after, reorder, before.as_ref())
+                {
+                    let selection = slot.session.source_selection(selection).map_err(fail)?;
+                    after = intent
+                        .candidate_selection(&slot.session, &selection)
+                        .map_err(fail)?;
+                    invalidate_reordered_selection = after.is_none();
+                }
+                Ok(VisualHistorySelection { before, after })
             })
-        }).transpose()?;
+            .transpose()?;
         if pending.candidate.changed() {
             self.mark_cache_unclean()?;
         }
@@ -687,18 +705,29 @@ impl Backend {
             .remove(token)
             .ok_or("The visual candidate is missing")?;
         let base = slot.session.revision().0;
-        let mutation = pending.candidate.changed().then(|| texloom_build::recovery::Mutation::Patch {
-            patch: pending.candidate.recovery_patch(), origin: Origin::Canvas, group: None,
-            visual_selection: history.clone(),
-        });
+        let mutation = (pending.candidate.changed() && !invalidate_reordered_selection)
+            .then(|| texloom_build::recovery::Mutation::Patch {
+                patch: pending.candidate.recovery_patch(),
+                origin: Origin::Canvas,
+                group: None,
+                visual_selection: history.clone(),
+            });
         let revision = match history {
+            Some(selection) if invalidate_reordered_selection => slot
+                .session
+                .commit_visual_with_resolved_selection(pending.candidate, selection),
             Some(selection) => slot.session.commit_visual(pending.candidate, selection),
             None => slot.session.commit(pending.candidate, Origin::Canvas, None),
         }.map_err(fail)?;
         if let Some(approval) = pending.approval {
             approval.retain_inline_probe();
         }
-        if let Some(mutation) = mutation { self.record_typing_recovery(id, slot, base, mutation); }
+        if invalidate_reordered_selection {
+            // A patch with absent after-coordinates would replay the generic byte map.
+            self.checkpoint_typing_recovery(id, slot);
+        } else if let Some(mutation) = mutation {
+            self.record_typing_recovery(id, slot, base, mutation);
+        }
         slot.last_visual_commit = Some(VisualCommitReceipt {
             token: token.into(),
             build_id: build_id.into(),
