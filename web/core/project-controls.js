@@ -117,16 +117,91 @@ export class ProjectControls {
     await this.switchProject(async()=>{const copy=await this.invoke('convert_encoding',{path:review.root,parent,fingerprint:review.fingerprint,choices});return this.invoke('open_project',{path:copy.path})});
   }
   async image() {
-    this.ready();const initial=this.getState();if(!initial.project)return;
-    if(initial.compileApproved===false)throw Error('Review and compile the project before importing an image.');
-    await this.flush();const context=this.cursor();if(!context)throw Error('Place the source cursor where the image should appear.');
-    const client=initial.client,path=await this.open({multiple:false,title:'Import image',filters:[{name:'Image',extensions:['png','jpg','jpeg','pdf']}]});if(typeof path!=='string')return;
-    this.ready();if(this.getState().client!==client||this.getState().sources[context.file]!==context.source)throw Error('The source changed. Choose the image again.');
-    this.lock();let image;
-    try{await this.flush();image=await this.invoke('import_image',{projectId:initial.project.id,revision:this.getState().revision,path})}finally{this.unlock()}
-    const before=this.getState().result?.build_id;await this.compile();
-    if(this.getState().client!==client||this.getState().result?.build_id===before){this.notify('Image copied to '+image.asset+'. Compile the project before inserting it.');return}
-    if(this.getState().sources[context.file]!==context.source){this.notify('Image copied to '+image.asset+'. The source cursor changed; insert its path in the current source.');return}
-    await this.insertImage(context,image.asset);
+    this.ready();
+    const { client, project, file, buildEpoch, compileApproved } =
+      this.getState();
+    if (!project) {
+      return;
+    }
+    if (compileApproved === false) {
+      throw Error("Review and compile the project before importing an image.");
+    }
+
+    const ownsProject = (current = this.getState()) =>
+      current.client === client &&
+      current.project?.id === project.id &&
+      current.buildEpoch === buildEpoch;
+    await this.flush();
+    if (!ownsProject() || this.getState().file !== file) {
+      return;
+    }
+    const context = this.cursor();
+    if (!context) {
+      throw Error("Place the source cursor where the image should appear.");
+    }
+    const { revision } = this.getState();
+    const ownsSource = () => {
+      const current = this.getState();
+      return (
+        ownsProject(current) &&
+        current.file === file &&
+        current.revision === revision &&
+        current.sources[context.file] === context.source
+      );
+    };
+
+    const path = await this.open({
+      multiple: false,
+      title: "Import image",
+      filters: [{ name: "Image", extensions: ["png", "jpg", "jpeg", "pdf"] }],
+    });
+    if (typeof path !== "string" || !ownsProject()) {
+      return;
+    }
+    this.ready();
+    if (!ownsSource()) {
+      throw Error("The source changed. Choose the image again.");
+    }
+
+    this.lock();
+    let image;
+    try {
+      await this.flush();
+      if (!ownsSource()) {
+        return;
+      }
+      image = await this.invoke("import_image", {
+        projectId: project.id,
+        revision,
+        path,
+      });
+    } finally {
+      this.unlock();
+    }
+
+    const before = this.getState().result?.build_id;
+    if (ownsSource()) {
+      await this.compile();
+    }
+    if (!ownsProject()) {
+      return;
+    }
+    if (!ownsSource()) {
+      this.notify(
+        "Image copied to " +
+          image.asset +
+          ". The source changed. Insert its path in the current source.",
+      );
+      return;
+    }
+    if (this.getState().result?.build_id === before) {
+      this.notify(
+        "Image copied to " +
+          image.asset +
+          ". Compile the project before inserting it.",
+      );
+      return;
+    }
+    await this.insertImage(context, image.asset);
   }
 }

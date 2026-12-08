@@ -67,7 +67,65 @@ async function setup({tracing=false,presentation=false,includedSources={}}={}){
  run('self.realPublishPrepared=publishPrepared');
  run("state.project={id:'test',main:'main.tex'};state.compileApproved=true;state.sources=structuredClone(initialSnapshot.sources);state.saved=structuredClone(state.sources);state.file='main.tex';state.revision=0;state.compiled=0;state.result={build_id:'last-good'};state.view={pageCount:1,pages:[],scale:1,prepareSelectionProof:async()=>{}};syncEditor=()=>{};publishPrepared=(prepared,result)=>{state.pdf=prepared.pdf;state.result=result;state.compiled=state.revision};");
  run("state.client=new DocumentClient(invoke,'test',initialSnapshot,{changed:acceptDocument,failed:syncFailed});projectSessions.remember(state.project,state.client);");
+ run("globalThis.commitCurrentBuild = (sources, options) => commitSources(sources, { baselineBuildId: state.result?.build_id, ...options });");
  return {run,control,native,model,composition,elements};
+}
+
+for (const command of ["image", "layout", "append", "text"]) {
+  test(
+    `a newer PDF build at the same source revision supersedes a pending ${command} plan`,
+    { timeout: 5000 },
+    async () => {
+      const t = await setup();
+      const native = t.native.invoke.bind(t.native);
+      const planning = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      const prepares = [];
+      t.native.invoke = async (name, args) => {
+        if (name === "document_prepare") prepares.push(args);
+        if (name !== "plan_adapter" && name !== "plan_text_object")
+          return native(name, args);
+        const { request } = args;
+        planning.resolve();
+        await release.promise;
+        return {
+          file: request.file,
+          sources: { ...request.sources, [request.file]: "Candidate source" },
+          ...(name === "plan_text_object"
+            ? { object_id: request.id, operation: request.action }
+            : {}),
+        };
+      };
+      const entry = {
+        image:
+          "projectControls.insertImage({ file: 'main.tex', source: state.sources['main.tex'], selection: [0, 0] }, 'images/test.png')",
+        layout: `(() => {
+        layoutContext = { identity: sessionIdentity(state), sources: state.sources, main: state.project.main,
+          file: 'main.tex', source: state.sources['main.tex'], applying: false };
+        $('controls-dialog').showModal();
+        return applyLayoutControl(layoutContext, { control: 'gap', key: 'value', value: '4', selection: null });
+      })()`,
+        append:
+          "appendParagraph({ identity: sessionIdentity(state) }, 'New paragraph.')",
+        text: `textOperation({
+        kind: 'source', file: 'main.tex', expected_source: state.sources['main.tex'],
+        start: 0, end: state.sources['main.tex'].length, content: state.sources['main.tex'],
+      }, { content: 'Replacement' })`,
+      }[command];
+      const revision = t.run("state.revision");
+      const editing = t.run(entry);
+      await planning.promise;
+      t.run("state.result = { ...state.result, build_id: 'newer-pdf' }");
+      release.resolve();
+      await editing;
+      assert.equal(t.run("state.revision"), revision);
+      assert.equal(t.run("state.result.build_id"), "newer-pdf");
+      assert.equal(prepares.length, 0);
+      assert.equal(t.native.pending.size, 0);
+      assert.equal(t.native.history.length, 0);
+      assert.equal(t.native.sources["main.tex"], "Original source");
+    },
+  );
 }
 
 test('a canceled background tab close restores the starting project and Home',async()=>{
@@ -207,7 +265,7 @@ test('a native commit followed by publication failure remains a commit and prese
  const t=await setup({tracing:true});let destroyed=0;
  t.control.prepare=async result=>({result,pdf:{destroy:async()=>{destroyed++}},pageCount:1,objects:new Map(),unclosed:new Set()});
  t.run("publishPrepared=prepared=>{state.pdf=prepared.pdf;throw Error('Synthetic presentation failure')}");
- await assert.rejects(t.run("commitSources({...state.sources,'main.tex':'Changed source'})"),{name:'CommittedPresentationFailure'});
+ await assert.rejects(t.run("commitCurrentBuild({...state.sources,'main.tex':'Changed source'})"),{name:'CommittedPresentationFailure'});
  assert.equal(t.native.history.length,1);assert.equal(t.native.sources['main.tex'],'Changed source');
  assert.equal(t.run("state.sources['main.tex']"),'Changed source');assert.equal(t.run('state.compiled'),-1);
  assert.equal(t.run('state.busy||state.mutating'),false);assert.equal(destroyed,0);
@@ -235,7 +293,7 @@ for(const duringBinding of [false,true])test(duringBinding
      self.restoredBinding=view;
    };
  }`)(duringBinding);
- await assert.rejects(t.run("commitSources({...state.sources,'main.tex':'Changed source'})"),{name:'CommittedPresentationFailure'});
+ await assert.rejects(t.run("commitCurrentBuild({...state.sources,'main.tex':'Changed source'})"),{name:'CommittedPresentationFailure'});
  assert.equal(t.run('state.view===self.previousView&&state.pdf===self.previousPdf'),true);
  assert.equal(t.run('self.restoredView===self.previousView'),true);
  assert.equal(t.run('self.candidateMounted===true'),duringBinding);
@@ -301,7 +359,7 @@ test('a post-mount UI failure retires the old PDF and retains the pinned new rea
    state.client.pin=async build=>{self.pinnedBuild=build};
    pdfSearch.reset=()=>{throw Error('Synthetic search UI update failure')};
  }`);
- await assert.rejects(t.run("commitSources({...state.sources,'main.tex':'Changed source'})"),{name:'CommittedPresentationFailure'});
+ await assert.rejects(t.run("commitCurrentBuild({...state.sources,'main.tex':'Changed source'})"),{name:'CommittedPresentationFailure'});
  assert.equal(t.run('state.view===self.mountedView'),true);
  assert.equal(t.run('state.pdf'),pdf);
  assert.equal(t.run('self.pinnedBuild===state.result.build_id'),true);
@@ -323,7 +381,7 @@ test('an exact native receipt recovers a lost visual commit acknowledgement with
   if(name==='document_commit'){operations.push({name,...args});throw Error('Synthetic acknowledgement loss')}
   return result;
  };
- assert.equal(await t.run("commitSources({...state.sources,'main.tex':'Changed source'},{historySelection:{file:'main.tex',anchor:8,head:0}})"),true);
+ assert.equal(await t.run("commitCurrentBuild({...state.sources,'main.tex':'Changed source'},{historySelection:{file:'main.tex',anchor:8,head:0}})"),true);
  assert.deepEqual(operations.map(op=>op.name),['document_commit','document_commit_status']);
  const [commit,lookup]=operations;
  assert.deepEqual(structuredClone(commit.historySelection.before),{file:'main.tex',anchor:8,head:0,secondary:[]});
@@ -350,7 +408,7 @@ for(const status of ['unknown','wrong-build','newer-source'])test(`a lost visual
   if(name==='document_commit'){commits++;throw Error('Synthetic acknowledgement loss')}
   return result;
  };
- await assert.rejects(t.run("commitSources({...state.sources,'main.tex':'Changed source'})"),{name:'CommitStatusUnknown'});
+ await assert.rejects(t.run("commitCurrentBuild({...state.sources,'main.tex':'Changed source'})"),{name:'CommitStatusUnknown'});
  assert.equal(commits,1);assert.equal(lookups,1);assert.equal(t.native.history.length,1);assert.equal(t.native.sources['main.tex'],'Changed source');
  assert.equal(t.run("state.sources['main.tex']"),'Original source');
  assert.equal(t.run('state.client.error.name'),'CommitStatusUnknown');assert.equal(t.run('state.busy||state.mutating'),false);
@@ -570,13 +628,13 @@ test('an unsynchronized editor cannot close while claiming the latest text is pr
 
 test('compiler failure leaves source, history, revision and last good PDF intact',async()=>{
  const t=await setup();t.control.compile=async()=>({ok:false,log:'main.tex:8: Undefined control sequence.'});
- assert.equal(await t.run("commitSources({...state.sources,'main.tex':'Broken candidate'})"),false);
+ assert.equal(await t.run("commitCurrentBuild({...state.sources,'main.tex':'Broken candidate'})"),false);
  assert.equal(t.run("state.sources['main.tex']"),'Original source');assert.equal(t.run('state.revision'),0);
  assert.equal(t.native.history.length,0);assert.equal(t.run('state.result.build_id'),'last-good');
 });
 test('source commits after PDF preparation and retains other files and undo snapshot',async()=>{
  const t=await setup();let finish;t.control.prepare=()=>new Promise(r=>finish=r);
- const pending=t.run("commitSources({...state.sources,'main.tex':'Moved source'})");await new Promise(setImmediate);
+ const pending=t.run("commitCurrentBuild({...state.sources,'main.tex':'Moved source'})");await new Promise(setImmediate);
  assert.equal(t.run("state.sources['main.tex']"),'Original source');assert.equal(t.native.history.length,0);
  finish({pageCount:1,pdf:{}});assert.equal(await pending,true);
  assert.equal(t.run("state.sources['main.tex']"),'Moved source');assert.equal(t.run("state.sources['custom.sty']"),'Style source');
@@ -586,7 +644,7 @@ test('source commits after PDF preparation and retains other files and undo snap
 test('enabled tracing records a failed visual candidate without publication or history changes',async()=>{
  const t=await setup({tracing:true});t.control.compile=async()=>({ok:false,log:'! Synthetic compilation failure'});
  const before=structuredClone(t.native.sources);
- assert.equal(await t.run("commitSources({'main.tex':'Candidate','custom.sty':'Style source'},{trace:diagnostics.begin('text-move')})"),false);
+ assert.equal(await t.run("commitCurrentBuild({'main.tex':'Candidate','custom.sty':'Style source'},{trace:diagnostics.begin('text-move')})"),false);
  assert.deepEqual(t.native.sources,before);assert.equal(t.native.history.length,0);assert.equal(t.run('state.result.build_id'),'last-good');
  const record=t.run('diagnostics.snapshot().records[0]');assert.equal(record.outcome,'compile-failed');assert.equal(record.frame_proxy_ms,null);
  assert.deepEqual(Array.from(record.phases,p=>p.name),['native-prepared','build-returned']);
@@ -614,30 +672,30 @@ test('a published compile schedules its frame proxy before the busy flag is rele
 });
 test('typing during compile prevents the older candidate from committing',async()=>{
  const t=await setup();let finish;t.control.compile=()=>new Promise(r=>finish=r);
- const pending=t.run("commitSources({...state.sources,'main.tex':'Older move'})");
+ const pending=t.run("commitCurrentBuild({...state.sources,'main.tex':'Older move'})");
  await new Promise(setImmediate);
  t.run("state.sources['main.tex']='Newer typed source';state.revision++");finish({ok:true,build_id:'old-pdf'});await pending;
  assert.equal(t.run("state.sources['main.tex']"),'Newer typed source');assert.equal(t.run('state.result.build_id'),'last-good');
 });
 test('late PDF preparation is destroyed when source changes',async()=>{
  const t=await setup();let finish,destroyed=false;t.control.prepare=()=>new Promise(r=>finish=r);
- const pending=t.run("commitSources({...state.sources,'main.tex':'Older move'})");await new Promise(setImmediate);
+ const pending=t.run("commitCurrentBuild({...state.sources,'main.tex':'Older move'})");await new Promise(setImmediate);
  t.run('state.revision++');finish({pdf:{destroy:async()=>{destroyed=true}}});await pending;
  assert.equal(destroyed,true);assert.equal(t.run('state.result.build_id'),'last-good');assert.equal(t.native.history.length,0);
 });
 test('PDF parse/render failure preserves the entire accepted document',async()=>{
  const t=await setup();t.control.prepare=async()=>{throw new Error('PDF render failed')};
- await t.run("commitSources({...state.sources,'main.tex':'Candidate'})");assert.equal(t.run("state.sources['main.tex']"),'Original source');
+ await t.run("commitCurrentBuild({...state.sources,'main.tex':'Candidate'})");assert.equal(t.run("state.sources['main.tex']"),'Original source');
  assert.equal(t.run('state.compiled'),0);assert.equal(t.run('state.result.build_id'),'last-good');
 });
 test('layout validation rejection destroys prepared PDF and does not add undo history',async()=>{
  const t=await setup();let destroyed=false;
  t.control.prepare=async()=>({pdf:{destroy:async()=>{destroyed=true}},pageCount:2,objects:new Map()});
- await t.run("commitSources({'main.tex':'Candidate'},{policy:{id:'name',kind:'move'}})");
+ await t.run("commitCurrentBuild({'main.tex':'Candidate'},{policy:{id:'name',kind:'move'}})");
  assert.equal(destroyed,true);assert.equal(t.native.history.length,0);assert.equal(t.run('state.revision'),0);
 });
 test('shared undo and redo restore source, main file and engine',async()=>{
- const t=await setup();await t.run("commitSources({...state.sources,'main.tex':'Moved source'})");
+ const t=await setup();await t.run("commitCurrentBuild({...state.sources,'main.tex':'Moved source'})");
  await t.run('undo()');assert.equal(t.run("state.sources['main.tex']"),'Original source');
  await t.run('undo(true)');assert.equal(t.run("state.sources['main.tex']"),'Moved source');
 });
@@ -661,7 +719,7 @@ test('an editor no-op reconciles its optimistic revision without losing unrelate
 
 test('a successful compiler result for the wrong revision cannot publish or commit',async()=>{
  const t=await setup();t.control.compile=async()=>({ok:true,build_id:'wrong-revision',revision:999});
- assert.equal(await t.run("commitSources({...state.sources,'main.tex':'Candidate'})"),false);
+ assert.equal(await t.run("commitCurrentBuild({...state.sources,'main.tex':'Candidate'})"),false);
  assert.equal(t.native.history.length,0);assert.equal(t.run('state.result.build_id'),'last-good');
 });
 
@@ -685,7 +743,7 @@ test('composition pauses canvas actions, compilation and history until it ends',
 
 test('context menu history follows native canvas commits after Monaco resets',async()=>{
  const t=await setup();const undoKey=t.control.contextKeys.get('texloomCanUndo'),redoKey=t.control.contextKeys.get('texloomCanRedo');
- assert.equal(undoKey.value,false);await t.run("commitSources({...state.sources,'main.tex':'Moved source'})");
+ assert.equal(undoKey.value,false);await t.run("commitCurrentBuild({...state.sources,'main.tex':'Moved source'})");
  assert.equal(undoKey.value,true);assert.equal(redoKey.value,false);
  await t.control.actions.find(a=>a.id==='texloom.undo').run();
  assert.equal(t.native.sources['main.tex'],'Original source');assert.equal(undoKey.value,false);assert.equal(redoKey.value,true);
@@ -697,20 +755,20 @@ test('dependencies changing during PDF preparation reject the candidate and dest
  const t=await setup();let destroyed=false;
  t.control.prepare=async()=>({pageCount:1,pdf:{destroy:async()=>{destroyed=true}}});
  t.control.verify=async()=>{throw new Error('Build dependency changed')};
- assert.equal(await t.run("commitSources({...state.sources,'main.tex':'Candidate'})"),false);
+ assert.equal(await t.run("commitCurrentBuild({...state.sources,'main.tex':'Candidate'})"),false);
  assert.equal(destroyed,true);assert.equal(t.native.history.length,0);assert.equal(t.run('state.result.build_id'),'last-good');
 });
 
 test('unresolved compiler diagnostics cannot commit visual source',async()=>{
  const t=await setup();t.control.compile=async()=>({ok:true,build_id:'unresolved',verification_eligible:false,log:'Unresolved references',
   diagnostics:[{code:'unresolved_reference',severity:'error',message:'Reference missing',file:null,line:null}]});
- assert.equal(await t.run("commitSources({...state.sources,'main.tex':'Candidate'})"),false);assert.equal(t.native.history.length,0);
+ assert.equal(await t.run("commitCurrentBuild({...state.sources,'main.tex':'Candidate'})"),false);assert.equal(t.native.history.length,0);
 });
 
 test('a malformed successful compiler reply cannot render, publish or commit and does not block later typing',async()=>{
  const t=await setup();let renders=0;t.control.prepare=async()=>{renders++;throw Error('Must not render malformed bytes')};
  t.control.compile=async()=>({ok:true,build_id:'malformed',pdf:[37,80,68,70,45,256]});
- assert.equal(await t.run("commitSources({...state.sources,'main.tex':'Candidate'})"),false);
+ assert.equal(await t.run("commitCurrentBuild({...state.sources,'main.tex':'Candidate'})"),false);
  assert.equal(renders,0);assert.equal(t.native.history.length,0);assert.equal(t.native.pending.size,0);
  assert.equal(t.run('state.result.build_id'),'last-good');assert.equal(t.run('state.client.error'),null);
  await t.run("state.client.edit('main.tex',[{offset:0,length:15,text:'Later typed text'}])");
@@ -721,7 +779,7 @@ test('a malformed verification acknowledgement destroys the candidate PDF and ca
  const t=await setup();let destroyed=0;
  t.control.verify=async()=>({ok:true});
  t.control.prepare=async()=>({pageCount:1,pdf:{destroy:async()=>{destroyed++}}});
- assert.equal(await t.run("commitSources({...state.sources,'main.tex':'Candidate'})"),false);
+ assert.equal(await t.run("commitCurrentBuild({...state.sources,'main.tex':'Candidate'})"),false);
  assert.equal(destroyed,1);assert.equal(t.native.history.length,0);assert.equal(t.native.pending.size,0);
  assert.equal(t.run("state.sources['main.tex']"),'Original source');assert.equal(t.run('state.result.build_id'),'last-good');
 });
@@ -729,7 +787,7 @@ test('a malformed verification acknowledgement destroys the candidate PDF and ca
 test('cancellation after the compiler finishes still prevents PDF/source publication',async()=>{
  const t=await setup();let finish,destroyed=false;
  t.control.prepare=()=>new Promise(r=>finish=r);
- const pending=t.run("commitSources({...state.sources,'main.tex':'Candidate'})");await new Promise(setImmediate);
+ const pending=t.run("commitCurrentBuild({...state.sources,'main.tex':'Candidate'})");await new Promise(setImmediate);
  await t.run('cancelCompile()');finish({pageCount:1,pdf:{destroy:async()=>{destroyed=true}}});
  assert.equal(await pending,false);assert.equal(destroyed,true);assert.equal(t.native.history.length,0);
  assert.equal(t.run('state.pending'),false);assert.equal(t.run('state.result.build_id'),'last-good');
@@ -2786,7 +2844,7 @@ test(`a verified publication prepares only the eligible directional page when ${
   self.proposed={...state.sources,'custom.sty':'Other file changed'};
   if(condition==='source-changed')self.proposed['main.tex']='Focused file changed';
  }`)(condition);
- assert.equal(await t.run('commitSources(self.proposed)'),true);
+ assert.equal(await t.run('commitCurrentBuild(self.proposed)'),true);
  assert.deepEqual(requested,condition==='current'?[1,3]:[1]);
  assert.equal(t.native.history.length,1);
 });
@@ -4082,7 +4140,7 @@ for (const change of ['active composition', 'settled composition', 'pending sour
    t.control.verify=()=>new Promise(release=>{releaseVerification=release;resolve()});
   });
   t.control.prepare=async()=>({pageCount:1,pdf:{destroy:async()=>{destroyed++}}});
-  const candidate=t.run("commitSources({...state.sources,'main.tex':'Visual candidate'})");
+  const candidate=t.run("commitCurrentBuild({...state.sources,'main.tex':'Visual candidate'})");
   await verifying;
   let sourceWrite;
   if(change==='pending source write'){
