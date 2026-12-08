@@ -2,7 +2,7 @@
 use super::*;
 use std::time::Instant;
 use texloom_core::document::{
-    intent::{append_paragraph_error, RequiredProof, SourceIntent},
+    intent::{append_paragraph_error, IntentPlan, RequiredProof, SourceIntent},
     Patch, Profile, Session,
 };
 
@@ -908,8 +908,8 @@ pub(super) fn plan_direct_text_with_session(
 }
 
 pub(super) struct ReorderPlan {
+    pub(super) intent: IntentPlan,
     pub(super) sources: BTreeMap<String, String>,
-    pub(super) source_patch: Patch,
     pub(super) before_probe: BTreeMap<String, String>,
     pub(super) after_probe: BTreeMap<String, String>,
     pub(super) original_order: Vec<String>,
@@ -961,7 +961,6 @@ pub(super) fn plan_paragraph_reorder_with_session(
         return Err("The paragraphs already have the requested source order or identical text".into());
     }
     let sources = plan.intent.candidate_sources(session).map_err(fail)?;
-    let source_patch = plan.intent.source_patch();
     let names: Vec<_> = (0..plan.original.len()).map(|index| format!("{}-{index}", request.id)).collect();
     let before_ranges: Vec<_> = plan.original.iter().zip(&names).rev()
         .map(|(range, name)| (range.clone(), name.as_str())).collect();
@@ -970,7 +969,8 @@ pub(super) fn plan_paragraph_reorder_with_session(
     let before_probe = mark_text_ranges(request, source, &before_ranges, true)?;
     let after_probe = mark_text_ranges(request, &sources[&request.file], &after_ranges, true)?;
     Ok(ReorderPlan {
-        sources, source_patch, before_probe, after_probe,
+        intent: plan.intent,
+        sources, before_probe, after_probe,
         original_order: names.into_iter().map(|name| format!("Texloom_{name}")).collect(),
         new_order: plan.reordered.into_iter().map(|(index, _)| index).collect(),
     })

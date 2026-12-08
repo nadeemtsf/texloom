@@ -168,13 +168,12 @@ impl IntentPlan {
         let mapped = map_selection_ranges(selection, |anchor, head| {
             let (start, end) = (anchor.min(head), anchor.max(head));
             for (before, after) in &self.moved_ranges {
-                let contained = if start == end {
-                    before.contains(&start)
-                } else {
-                    before.start <= start && end <= before.end
-                };
-                if contained {
-                    return Some((after.start + (anchor - before.start), after.start + (head - before.start)));
+                // A caret at the end of the text belongs to that paragraph, too.
+                if before.start <= start && end <= before.end {
+                    return Some((
+                        after.start + (anchor - before.start),
+                        after.start + (head - before.start),
+                    ));
                 }
                 if before.start < end && start < before.end {
                     return None;

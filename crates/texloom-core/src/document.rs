@@ -292,7 +292,7 @@ impl Session {
         origin: Origin,
         group: Option<TypingGroup>,
     ) -> EditResult<Revision> {
-        self.commit_with_selection(prepared, origin, group, None)
+        self.commit_with_selection(prepared, origin, group, None, true)
     }
 
     pub fn commit_visual(
@@ -300,7 +300,16 @@ impl Session {
         prepared: Prepared,
         history: VisualHistorySelection,
     ) -> EditResult<Revision> {
-        self.commit_with_selection(prepared, Origin::Canvas, None, Some(history))
+        self.commit_with_selection(prepared, Origin::Canvas, None, Some(history), true)
+    }
+
+    /// Commit an operation's final selection decision, including invalidation.
+    pub fn commit_visual_with_resolved_selection(
+        &mut self,
+        prepared: Prepared,
+        history: VisualHistorySelection,
+    ) -> EditResult<Revision> {
+        self.commit_with_selection(prepared, Origin::Canvas, None, Some(history), false)
     }
 
     fn commit_with_selection(
@@ -309,6 +318,7 @@ impl Session {
         origin: Origin,
         group: Option<TypingGroup>,
         history: Option<VisualHistorySelection>,
+        map_after: bool,
     ) -> EditResult<Revision> {
         if !Arc::ptr_eq(&self.owner, &prepared.owner) {
             return Err(EditError::ForeignSession);
@@ -332,8 +342,16 @@ impl Session {
             }
             None => (self.selection.clone(), None),
         };
-        let after_selection = after.or_else(|| before.as_ref().and_then(|selection| {
-            let selected_change = prepared.forward.files.iter().find(|change| change.file() == selection.file);
+        let after_selection = after.or_else(|| {
+            if !map_after {
+                return None;
+            }
+            let selection = before.as_ref()?;
+            let selected_change = prepared
+                .forward
+                .files
+                .iter()
+                .find(|change| change.file() == selection.file);
             match selected_change {
                 Some(FileChange::Edit { file, edits }) => position::ChangeMap::from_prepared(
                     self.sources.get(file)?, prepared.sources.get(file)?, edits,
@@ -341,7 +359,7 @@ impl Session {
                 Some(FileChange::Remove { .. }) => None,
                 _ => validate_selection(&prepared.sources, selection).ok().map(|_| selection.clone()),
             }
-        }));
+        });
         self.record_history(
             prepared.forward,
             prepared.inverse,
