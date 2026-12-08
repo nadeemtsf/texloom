@@ -287,7 +287,8 @@ fn marked_text_reflow_preserves_visible_earlier_page_pixels() {
     let padding = after.rasters[0].width * after.rasters[0].channels;
     after.rasters[0].pixels[padding] = 0;
     after.rasters[1].pixels[0] = 0;
-    assert!(compare_before_text_reflow(&before, &after).is_ok());
+    assert_eq!(compare_before_text_reflow(&before, &after).unwrap(), 1);
+    assert_eq!(compare_before_text_reflow(&after, &before).unwrap(), 1);
 
     after.rasters[0].pixels[0] = 0;
     let forward = compare_before_text_reflow(&before, &after).unwrap_err();
@@ -297,12 +298,48 @@ fn marked_text_reflow_preserves_visible_earlier_page_pixels() {
 }
 
 #[test]
-fn the_earlier_page_rule_requires_two_markers_and_a_nonempty_prefix() {
-    let before = three_reflow_pages(2);
+fn first_page_reflow_returns_zero_and_missing_targets_refuse() {
+    let mut before = three_reflow_pages(2);
     let mut after = three_reflow_pages(0);
     after.rasters[0].pixels[0] = 0;
-    assert!(compare_before_text_reflow(&before, &after).is_ok());
+    assert_eq!(compare_before_text_reflow(&before, &after).unwrap(), 0);
 
     after.glyphs[0].target = false;
-    assert!(compare_before_text_reflow(&before, &after).is_ok());
+    assert!(compare_before_text_reflow(&before, &after)
+        .unwrap_err()
+        .contains("Missing candidate text reflow target"));
+    before.glyphs[0].target = false;
+    assert!(compare_before_text_reflow(&before, &after)
+        .unwrap_err()
+        .contains("Missing original text reflow target"));
+}
+
+#[test]
+fn append_uses_only_the_candidate_mark_to_bound_the_existing_prefix() {
+    let mut before = three_reflow_pages(2);
+    before.glyphs.clear();
+    paint(&mut before);
+
+    let mut after = three_reflow_pages(2);
+    after.glyphs.truncate(1);
+    paint(&mut after);
+    assert_eq!(compare_before_appended_text(&before, &after).unwrap(), 2);
+
+    let mut one_page = before.clone();
+    one_page.pages.truncate(1);
+    one_page.rasters.truncate(1);
+    assert!(compare_before_appended_text(&one_page, &after)
+        .unwrap_err()
+        .contains("Missing original earlier-page raster"));
+    after.rasters[1].pixels[0] = 0;
+    assert!(compare_before_appended_text(&before, &after)
+        .unwrap_err()
+        .contains("earlier page"));
+
+    after.glyphs[0].page = 0;
+    assert_eq!(compare_before_appended_text(&before, &after).unwrap(), 0);
+    after.glyphs[0].target = false;
+    assert!(compare_before_appended_text(&before, &after)
+        .unwrap_err()
+        .contains("Missing appended text target"));
 }

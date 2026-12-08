@@ -395,21 +395,38 @@ pub fn compare(a: &Inspection, b: &Inspection, operation: Operation) -> Result<V
     compare_impl(a,b,operation,None)
 }
 
-/// Preserve physical pages before both independently marked edit positions.
-pub fn compare_before_text_reflow(a: &Inspection, b: &Inspection) -> Result<()> {
-    let first_target_page = |view: &Inspection| {
-        view.glyphs.iter().filter(|glyph| glyph.target).map(|glyph| glyph.page).min()
-    };
-    let (Some(old_page), Some(new_page)) = (first_target_page(a), first_target_page(b)) else {
-        return Ok(());
-    };
+/// Compare physical pages before both independently marked edit positions and
+/// return the number of verified pages for other checks on the same prefix.
+pub fn compare_before_text_reflow(a: &Inspection, b: &Inspection) -> Result<usize> {
+    let old_page = first_text_target_page(a).ok_or("Missing original text reflow target")?;
+    let new_page = first_text_target_page(b).ok_or("Missing candidate text reflow target")?;
     let prefix = old_page.min(new_page);
+    compare_earlier_rasters(a, b, prefix)?;
+    Ok(prefix)
+}
+
+/// An appended paragraph has no original mark. Its proved candidate page
+/// alone bounds the physical pages that must already exist unchanged. Return
+/// the number of verified earlier pages for other checks on the same prefix.
+pub fn compare_before_appended_text(a: &Inspection, b: &Inspection) -> Result<usize> {
+    let prefix = first_text_target_page(b).ok_or("Missing appended text target")?;
+    compare_earlier_rasters(a, b, prefix)?;
+    Ok(prefix)
+}
+
+fn first_text_target_page(view: &Inspection) -> Option<usize> {
+    view.glyphs.iter().filter(|glyph| glyph.target).map(|glyph| glyph.page).min()
+}
+
+fn compare_earlier_rasters(a: &Inspection, b: &Inspection, prefix: usize) -> Result<()> {
     if prefix == 0 {
         return Ok(());
     }
     validate(a)?;
     validate(b)?;
-    for (old, new) in a.rasters[..prefix].iter().zip(&b.rasters[..prefix]) {
+    let old_pages = a.rasters.get(..prefix).ok_or("Missing original earlier-page raster")?;
+    let new_pages = b.rasters.get(..prefix).ok_or("Missing candidate earlier-page raster")?;
+    for (old, new) in old_pages.iter().zip(new_pages) {
         let row_bytes = old.width * old.channels;
         require(
             old.same_format(new) && old.pixels.chunks_exact(old.stride).zip(new.pixels.chunks_exact(new.stride))

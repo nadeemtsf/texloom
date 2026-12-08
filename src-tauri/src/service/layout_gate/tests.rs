@@ -3678,3 +3678,178 @@ fn native_followup_reorder_keeps_explicit_selection_or_records_invalidation() {
         assert_eq!(coordinates(redone.selection), expected_after);
     }
 }
+
+fn two_page_reflow_pdf(text: &str, destination: Option<&str>) -> Vec<u8> {
+    let link = if destination.is_some() {
+        " /Annots [8 0 R]"
+    } else {
+        ""
+    };
+    let stream = |data: &str| format!("<< /Length {} >>\nstream\n{data}\nendstream", data.len());
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R{link} >>"),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R >>".into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+        stream("BT /F1 12 Tf 20 150 Td (First page stays.) Tj ET"),
+        stream(&format!("/Texloom_sig BMC BT /F1 12 Tf 20 150 Td ({text}) Tj ET EMC")),
+    ];
+    if let Some(destination) = destination {
+        objects.push(format!("<< /Type /Annot /Subtype /Link /Rect [18 140 120 166] /Border [0 0 0] /A << /S /URI /URI ({destination}) >> >>"));
+    }
+    let mut pdf = b"%PDF-1.4\n".to_vec();
+    let mut offsets = Vec::new();
+    for (index, object) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n{object}\nendobj\n", index + 1).as_bytes());
+    }
+    let xref = pdf.len();
+    let size = offsets.len() + 1;
+    pdf.extend_from_slice(format!("xref\n0 {size}\n0000000000 65535 f \n").as_bytes());
+    for offset in offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!("trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes(),
+    );
+    pdf
+}
+
+#[test]
+#[ignore = "requires the prepared worker and pinned Windows PDFium, no TeX engine"]
+fn native_followup_positioned_text_with_an_unchanged_earlier_page_can_be_approved() {
+    let source = "\\documentclass{article}\n\\usepackage{texloom-objects}\n\\begin{document}\nFirst page stays.\n\\newpage\n\\TexloomObject{sig}{0}{0}{Older words.}\n\\end{document}\n";
+    let mut f = Fixture::new(source);
+    prepare_test_verifier(&mut f);
+    let original = sources(source);
+    let (baseline_id, baseline) = f.build(
+        &original,
+        0,
+        &two_page_reflow_pdf("Older words.", None),
+        None,
+    );
+    let request: ObjectEditRequest = serde_json::from_value(json!({
+        "sources": original,
+        "main": "main.tex",
+        "file": "main.tex",
+        "id": "sig",
+        "action": "edit",
+        "expected": "Older words.",
+        "content": "Newer words.",
+        "plain": true,
+    }))
+    .unwrap();
+    let proposed = visual::plan_object_edit(request.clone()).unwrap().sources;
+    assert_eq!(
+        proposed["main.tex"],
+        source.replace("Older words.", "Newer words.\n")
+    );
+    let prepared = f
+        .backend
+        .document_prepare_visual(
+            "project",
+            0,
+            proposed.clone(),
+            &baseline_id,
+            Some(VisualOperation::Text { request }),
+        )
+        .unwrap();
+    let lease = f
+        .backend
+        .scheduler
+        .request("project")
+        .unwrap()
+        .acquire()
+        .unwrap();
+    let (build_id, candidate) = f.build(
+        &proposed,
+        1,
+        &two_page_reflow_pdf("Newer words.", None),
+        Some(&lease),
+    );
+    let old = f
+        .backend
+        .inspect_layout(&baseline, Some("Texloom_sig"), &lease.cancel)
+        .unwrap();
+    let new = f
+        .backend
+        .inspect_layout(&candidate, Some("Texloom_sig"), &lease.cancel)
+        .unwrap();
+    assert_eq!(
+        verification::compare_before_text_reflow(&old.view, &new.view).unwrap(),
+        1
+    );
+    assert_eq!(old.view.pages[0].annotations, 0);
+    assert_eq!(new.view.pages[0].annotations, 0);
+    let plan = f.backend.documents.lock().unwrap()["project"].pending[&prepared.token]
+        .plan
+        .clone()
+        .unwrap();
+    match f.backend.approve_layout(
+        &plan,
+        &compile_request(proposed),
+        &result(&build_id),
+        &lease,
+    ) {
+        Ok(_) => {}
+        Err(error) => panic!("unchanged first page and valid marked second page: {error}"),
+    }
+}
+
+#[test]
+#[ignore = "requires the prepared worker and pinned Windows PDFium, no TeX engine"]
+fn native_followup_windowed_inspection_distinguishes_links_with_identical_rasters() {
+    let mut f = Fixture::new(document());
+    prepare_test_verifier(&mut f);
+    let src = sources(document());
+    let (_, original) = f.build(
+        &src,
+        0,
+        &two_page_reflow_pdf("Older words.", Some("https://example.test/original")),
+        None,
+    );
+    let (_, candidate) = f.build(
+        &src,
+        1,
+        &two_page_reflow_pdf("Newer words.", Some("https://example.test/changed")),
+        None,
+    );
+    let worker = f.backend.verifier.as_ref().unwrap().as_ref().unwrap();
+    let first_page = |build: &Build| {
+        worker
+            .inspect_digest_window(
+                &build.directory.join(".out/preview.pdf"),
+                &build.receipt.outputs[".out/preview.pdf"].sha256,
+                None,
+                0,
+                1,
+                &Cancellation::default(),
+            )
+            .unwrap()
+    };
+    let a = first_page(&original);
+    let b = first_page(&candidate);
+    assert_eq!(a.view.rasters[0].pixels, b.view.rasters[0].pixels);
+    assert_eq!(a.links[0].len(), 1);
+    assert_eq!(b.links[0].len(), 1);
+    assert!(verify_earlier_page_links(&a.links, &a.links, 1).is_ok());
+    assert!(verify_earlier_page_links(&a.links, &b.links, 1)
+        .unwrap_err()
+        .contains("changed links"));
+
+    let prefix = |page: &CheckedInspection<verification::RasterDigest>| {
+        let mut evidence = InlineEvidence::default();
+        evidence.target_pages.insert(2);
+        evidence
+            .record_prefix_pages(0, &page.view.rasters, &page.links)
+            .unwrap();
+        evidence
+    };
+    let baseline = prefix(&a);
+    baseline.verify_prefix(&prefix(&a)).unwrap();
+    assert!(baseline
+        .verify_prefix(&prefix(&b))
+        .unwrap_err()
+        .contains("changed links"));
+}
