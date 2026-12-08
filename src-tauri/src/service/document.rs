@@ -23,14 +23,19 @@ pub(super) struct Pending {
     candidate: core::Prepared,
     pub(super) plan: Option<Arc<layout_gate::Plan>>,
     pub(super) approval: Option<layout_gate::Approval>,
+    compile_sequence: Option<u64>,
 }
 impl DocumentSlot {
     pub(super) fn revision(&self) -> u64 { self.session.revision().0 }
     pub(super) fn source(&self, file: &str) -> Option<&str> {
         self.session.sources().get(file).map(String::as_str)
     }
-    pub(super) fn discard(&mut self, token: &str) {
-        self.pending.remove(token);
+    pub(super) fn cancel_candidate(&mut self, token: &str, sequence: u64) {
+        if self.pending.get(token).is_some_and(|candidate|
+            candidate.compile_sequence.is_none_or(|current| current <= sequence))
+        {
+            self.pending.remove(token);
+        }
     }
     pub(super) fn new(sources: BTreeMap<String, String>, main: String) -> Result<Self> {
         Self::new_with_engine(sources,main,"auto".into())
@@ -524,6 +529,16 @@ impl Backend {
             .session
             .prepare(patch)
             .map_err(fail)?;
+        // A structural planner can supply an exact-position patch instead of
+        // a text diff. Its materialized candidate must still be the same
+        // text-only operation whose sources were checked in plan_visual.
+        if plan.is_some()
+            && (!candidate.changed()
+                || candidate.sources() != &sources
+                || candidate.profile() != slot.session.profile())
+        {
+            return Err("The prepared patch differs from the approved source operation".into());
+        }
         let revision = base
             .checked_add(u64::from(candidate.changed()))
             .ok_or("Revision exhausted")?;
@@ -535,6 +550,7 @@ impl Backend {
                 candidate,
                 plan,
                 approval: None,
+                compile_sequence: None,
             },
         );
         Ok(PreparedReply { token, revision })
@@ -558,38 +574,60 @@ impl Backend {
         sequence: u64,
         preview: Option<&mut dyn FnMut(&str, texloom_build::engine::UnverifiedPreview)>,
     ) -> Result<CompileResult> {
-        let purpose = if token.is_some() {
-            "visual"
-        } else {
-            purpose.unwrap_or("preview")
+        let purpose = match (token, purpose) {
+            (None, None | Some("preview")) => "preview",
+            (None, Some("export")) => "export",
+            // Existing document clients send the preview default with a token.
+            (Some(_), None | Some("preview" | "visual")) => "visual",
+            (None, Some("visual")) => {
+                return Err("A visual build requires a prepared candidate".into());
+            }
+            (Some(_), Some("export")) => {
+                return Err("An export build cannot use a visual candidate".into());
+            }
+            _ => return Err("Unknown build purpose".into()),
         };
-        if !["preview", "visual", "export"].contains(&purpose) {
-            return Err("Unknown build purpose".into());
-        }
         let ticket = {
-            let docs = self.documents.lock().map_err(fail)?;
-            let slot = docs.get(id).ok_or("Reopen this project")?;
+            let mut docs = self.documents.lock().map_err(fail)?;
+            let slot = docs.get_mut(id).ok_or("Reopen this project")?;
             if slot.session.revision() != Revision(revision) {
                 return Err("The source changed before compilation started".into());
             }
-            if token.is_some_and(|token| !slot.pending.contains_key(token)) {
-                return Err("The visual candidate is no longer current".into());
+            let pending = match token {
+                Some(token) => Some(slot.pending.get_mut(token).ok_or("The visual candidate is no longer current")?),
+                None => None,
+            };
+            let ticket = self.scheduler.request_sequence(id, sequence)?;
+
+            if let Some(pending) = pending {
+                pending.compile_sequence = Some(sequence);
+                pending.approval = None;
+            } else {
+                // Preview and export requests supersede any earlier visual build.
+                // Keep the prepared source available for a new visual compile.
+                for pending in slot.pending.values_mut() {
+                    pending.approval = None;
+                }
             }
-            self.scheduler.request_sequence(id, sequence)?
+
+            ticket
         };
         let lease = ticket.acquire()?;
         let (request, plan) = {
-            let mut docs = self.documents.lock().map_err(fail)?;
-            let slot = docs.get_mut(id).ok_or("Reopen this project")?;
+            let docs = self.documents.lock().map_err(fail)?;
+            lease.cancel.check()?;
+            let slot = docs.get(id).ok_or("Reopen this project")?;
             if slot.session.revision() != Revision(revision) {
                 return Err("The source changed before compilation started".into());
             }
             if let Some(token) = token {
                 let pending = slot
                     .pending
-                    .get_mut(token)
+                    .get(token)
                     .ok_or("The visual candidate is no longer current")?;
-                pending.approval = None;
+                if pending.compile_sequence != Some(sequence) {
+                    return Err("The visual compilation was superseded".into());
+                }
                 (
                     CompileRequest {
                         project_id: id.into(),
@@ -626,8 +664,8 @@ impl Backend {
         } else {
             None
         };
-        lease.cancel.check()?;
         let mut docs = self.documents.lock().map_err(fail)?;
+        lease.cancel.check()?;
         let slot = docs.get_mut(id).ok_or("Reopen this project")?;
         if slot.session.revision() != Revision(revision) {
             return Err("The source changed while compiling".into());
@@ -637,6 +675,9 @@ impl Backend {
                 .pending
                 .get_mut(token)
                 .ok_or("The source changed while compiling the visual candidate")?;
+            if pending.compile_sequence != Some(sequence) {
+                return Err("The visual compilation was superseded".into());
+            }
             pending.approval = approval;
         }
         Ok(result)
@@ -750,8 +791,11 @@ impl Backend {
             return Ok(VisualCommitStatus::Unknown);
         };
         let Some(receipt) = slot.last_visual_commit.as_ref().filter(|receipt| {
-            receipt.token == token && receipt.build_id == build_id
+            receipt.token == token
+                && receipt.build_id == build_id
+                && receipt.revision == slot.session.revision().0
         }) else {
+            // The lookup cannot pair an old receipt with a newer snapshot.
             return Ok(VisualCommitStatus::Unknown);
         };
         Ok(VisualCommitStatus::Committed {
@@ -1209,6 +1253,47 @@ mod tests {
             b.document_snapshot("test").unwrap().sources["main.tex"],
             "Typed"
         );
+    }
+    #[test]
+    fn old_visual_cancellation_cannot_discard_a_newer_attempt_for_the_same_token() {
+        use std::time::{Duration, Instant};
+
+        let b = backend("A");
+        let prepared = b
+            .document_prepare("test", 0, BTreeMap::from([("main.tex".into(), "B".into())]))
+            .unwrap();
+        let token = prepared.token.as_str();
+        let blocker = b.scheduler.request("other").unwrap().acquire().unwrap();
+        let candidate_sequence = || {
+            b.documents.lock().unwrap()["test"].pending.get(token)
+                .and_then(|candidate| candidate.compile_sequence)
+        };
+        let wait_for_sequence = |sequence| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if candidate_sequence() == Some(sequence) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            false
+        };
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| b.compile_document("test", 0, Some(token), Some("preview"), 1));
+            let first_queued = wait_for_sequence(1);
+            let second = scope.spawn(|| b.compile_document("test", 0, Some(token), Some("visual"), 2));
+            let second_queued = wait_for_sequence(2);
+            b.cancel_compilation("test", 1, Some(token));
+            let preserved = candidate_sequence();
+            b.cancel_compilation("test", 2, Some(token));
+            assert!(first.join().unwrap().is_err());
+            assert!(second.join().unwrap().is_err());
+            assert!(first_queued && second_queued && preserved == Some(2));
+        });
+        drop(blocker);
+        assert!(b.documents.lock().unwrap()["test"].pending.is_empty());
+        assert!(b.builds.lock().unwrap().is_empty());
+        assert_eq!(b.document_snapshot("test").unwrap().revision, 0);
     }
     #[test]
     fn minimal_visual_diff_roundtrips_unicode_and_added_dependencies() {

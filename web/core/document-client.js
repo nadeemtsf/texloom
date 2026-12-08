@@ -1,8 +1,11 @@
 // Generated from frontend/protocol/document-client.ts. Run npm run protocol:emit; do not edit.
 import { acceptCompilation, acceptSourceLocation, acceptSourceRectangle, acceptResolvedSelection, assertSourceLine, BuildProtocolError, invokeUnit, requestBuild } from './build-protocol.js';
-import { acceptReply, assertRevision, assertSnapshot, committedSnapshot, DocumentProtocolError, preparedReply, sourceTargetsReply, sourceDraftReply, assertSourceOperationId, assertDraftSourceIntent, sameSources, } from './document-protocol.js';
+import { acceptReply, assertRevision, assertSnapshot, assertVisualCommitSnapshot, committedSnapshot, DocumentProtocolError, preparedReply, sourceTargetsReply, sourceDraftReply, assertSourceOperationId, assertDraftSourceIntent, sameSources, } from './document-protocol.js';
 export { editorText, sameSources } from './document-protocol.js';
 function errorOf(value) { return value instanceof Error ? value : new Error(String(value)); }
+export class VisualCommitRefused extends Error {
+    constructor(message) { super(message); this.name = 'VisualCommitRefused'; }
+}
 export class SourceIntentResolutionRequired extends Error {
     operationId;
     constructor(operationId) {
@@ -44,23 +47,33 @@ export class DocumentClient {
         const job = this.tail.then(async () => {
             if (this.queuedSelection?.args === args)
                 this.queuedSelection = null;
-            if (this.error)
-                throw this.error;
-            if (this.unresolvedSourceIntent)
-                throw new SourceIntentResolutionRequired(this.unresolvedSourceIntent);
+            const blocked = this.error ?? (this.unresolvedSourceIntent
+                ? new SourceIntentResolutionRequired(this.unresolvedSourceIntent) : null);
+            if (blocked) {
+                if (name === 'document_commit')
+                    throw new VisualCommitRefused(blocked.message);
+                throw blocked;
+            }
             // Caller arguments cannot replace queue-owned project/revision identity.
             const request = { ...args, projectId: this.projectId };
             if (name !== 'document_commit')
                 request.revision = this.snapshot.revision;
+            const candidate = name === 'document_commit' && typeof request.token === 'string'
+                ? this.candidates.get(request.token) : undefined;
+            const compiled = candidate?.compiled;
+            if (name === 'document_commit' && (!candidate?.committable ||
+                candidate.base !== this.snapshot.revision || !compiled || compiled.buildId !== request.buildId ||
+                compiled.requestId !== this.compileSerial)) {
+                throw new VisualCommitRefused('The visual candidate build is no longer current.');
+            }
             let accepted;
             try {
                 accepted = acceptReply(name, request, await this.invoke(name, request), this.snapshot);
+                if (candidate)
+                    assertVisualCommitSnapshot(accepted.snapshot, this.snapshot, candidate.context);
             }
             catch (error) {
-                if (name !== 'document_commit' || typeof request.token !== 'string')
-                    throw error;
-                const candidate = this.candidates.get(request.token);
-                if (!candidate || candidate.base !== this.snapshot.revision)
+                if (!candidate || typeof request.token !== 'string')
                     throw error;
                 // Ask about the exact commit while dependent writes are still queued.
                 // Repeating the original mutation would lose the one-shot guarantee.
@@ -196,13 +209,36 @@ export class DocumentClient {
         this.queuedSelection = { args, promise };
         return promise;
     }
-    async prepare(sources, baselineBuildId, operation = null) {
-        await this.flush();
-        const base = this.snapshot.revision;
-        const context = { sources: { ...sources }, engine: this.snapshot.engine };
-        const reply = preparedReply(await this.invoke('document_prepare', { projectId: this.projectId, revision: base, sources, baselineBuildId, operation }), base);
-        this.candidates.set(reply.token, { base, context: { ...context, revision: reply.revision } });
-        return reply;
+    prepare(sources, baselineBuildId, operation = null) {
+        const proposed = { ...sources };
+        this.queuedSelection = null;
+        const job = this.tail.then(async () => {
+            if (this.error)
+                throw this.error;
+            if (this.unresolvedSourceIntent)
+                throw new SourceIntentResolutionRequired(this.unresolvedSourceIntent);
+            const base = this.snapshot.revision;
+            const changed = !sameSources(this.snapshot.sources, proposed);
+            const revision = base + Number(changed);
+            assertRevision(revision);
+            // Native keeps one prepared candidate. A missing reply cannot keep
+            // the earlier ticket eligible to commit.
+            this.candidates.clear();
+            const reply = preparedReply(await this.invoke('document_prepare', {
+                projectId: this.projectId, revision: base, sources: proposed, baselineBuildId, operation,
+            }), base);
+            if (reply.revision !== revision) {
+                await this.discard(reply.token).catch(() => { });
+                throw new DocumentProtocolError('The prepared revision does not describe the proposed source.');
+            }
+            this.candidates.set(reply.token, {
+                base, context: { revision, sources: proposed, engine: this.snapshot.engine },
+                committable: changed && operation !== null,
+            });
+            return reply;
+        });
+        this.tail = job.catch(() => { });
+        return job;
     }
     async compile(token = null, purpose = 'preview') {
         const snapshot = this.snapshot, candidate = token === null ? null : this.candidates.get(token);
@@ -210,11 +246,20 @@ export class DocumentClient {
             throw new BuildProtocolError('The visual candidate is no longer current');
         const context = candidate?.context ?? { revision: snapshot.revision, sources: snapshot.sources, engine: snapshot.engine };
         this.activeToken = token;
+        if (candidate)
+            delete candidate.compiled;
         const requestId = ++this.compileSerial;
         assertRevision(requestId);
         try {
             const result = await requestBuild(this.invoke, 'compile_document', { projectId: this.projectId, revision: snapshot.revision, token, purpose, requestId });
-            return acceptCompilation(result, context);
+            const compiled = acceptCompilation(result, context);
+            if (token !== null && candidate?.committable && this.candidates.get(token) === candidate &&
+                requestId === this.compileSerial && compiled.ok && compiled.verification_eligible) {
+                // Preview/export jobs use the same native project scheduler. A newer
+                // request can supersede this approval even when it has no token.
+                candidate.compiled = { buildId: compiled.build_id, requestId };
+            }
+            return compiled;
         }
         finally {
             if (requestId !== this.compileSerial) {
@@ -269,11 +314,7 @@ export class DocumentClient {
             .then(snapshot => { this.candidates.delete(token); return snapshot; });
     }
     async discard(token) {
-        try {
-            await invokeUnit(this.invoke, 'document_discard', { projectId: this.projectId, token });
-        }
-        finally {
-            this.candidates.delete(token);
-        }
+        this.candidates.delete(token);
+        await invokeUnit(this.invoke, 'document_discard', { projectId: this.projectId, token });
     }
 }

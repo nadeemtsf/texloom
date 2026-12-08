@@ -123,19 +123,25 @@ export function preparedReply(value: unknown, base: number): PreparedReply {
   return { token: value.token, revision: value.revision };
 }
 
+type VisualCommitSnapshot = Pick<Snapshot, 'revision' | 'sources'>;
+
+export function assertVisualCommitSnapshot(value: Snapshot, previous: Snapshot, expected: VisualCommitSnapshot): void {
+  require(value.revision === expected.revision && value.main === previous.main &&
+    value.engine === previous.engine && sameSources(value.sources, expected.sources), 'The visual commit does not describe the current candidate');
+}
+
 export function committedSnapshot(
   value: unknown,
   request: Record<string, unknown>,
   previous: Snapshot,
-  expected: { revision: number; sources: Sources },
+  expected: VisualCommitSnapshot,
 ): Snapshot {
   record(value, ['status', 'token', 'build_id', 'from_revision', 'revision', 'snapshot']);
   require(value.status === 'committed' && value.token === request.token && value.build_id === request.buildId &&
     value.from_revision === previous.revision && value.revision === expected.revision &&
     expected.revision === previous.revision + 1, 'Invalid visual commit receipt');
   assertSnapshot(value.snapshot);
-  require(value.snapshot.revision === expected.revision && value.snapshot.main === previous.main &&
-    value.snapshot.engine === previous.engine && sameSources(value.snapshot.sources, expected.sources), 'The visual commit receipt does not describe the current candidate');
+  assertVisualCommitSnapshot(value.snapshot, previous, expected);
   return value.snapshot;
 }
 
