@@ -424,6 +424,133 @@ test('a previous project navigation failure cannot replace the current editor ba
   assert.equal(banner.textContent,current);assert.equal(t.options.readOnly,false);
 });
 
+test(
+  "preview startup yields to close-all and can compile again after cancellation",
+  { timeout: 5000 },
+  async () => {
+    const t = boot({ deferCompile: true });
+    await tick();
+    t.context.finishCompile(structuredClone(finalReply));
+    await t.context.startup;
+    t.context.open = async () => "C:/other/main.tex";
+    await t.elements.get("open").onclick();
+    const { state, projectSessions } = t.context.shell;
+    t.elements.get("auto").checked = false;
+    await changeSource(t, (source) =>
+      source.replace("shell fixture", "unsaved source"),
+    );
+    const client = state.client;
+    const flush = client.flush.bind(client);
+    const pending = Promise.withResolvers();
+    client.flush = () => {
+      client.flush = flush;
+      return pending.promise;
+    };
+
+    const closePrompt = t.elements.get("unsaved-close-dialog");
+    let settleClose;
+    closePrompt.addEventListener = (name, listener) => {
+      assert.equal(name, "close");
+      settleClose = listener;
+    };
+    const compile = t.elements.get("compile").onclick;
+    const priorCalls = t.calls.length;
+    const obsolete = compile();
+    let prevented = false;
+    t.handlers.close({
+      preventDefault() {
+        prevented = true;
+      },
+    });
+    await tick();
+    assert.equal(prevented, true);
+    assert.equal(closePrompt.open, true);
+    pending.resolve(client.snapshot);
+    await tick();
+    const premature = t.calls
+      .slice(priorCalls)
+      .filter(([name]) => name === "compile_document");
+    if (premature.length) {
+      t.context.finishCompile({
+        ...structuredClone(finalReply),
+        revision: state.revision,
+      });
+    }
+    await obsolete;
+
+    closePrompt.returnValue = "cancel";
+    closePrompt.close();
+    settleClose();
+    await tick();
+    assert.equal(projectSessions.items.size, 2);
+    assert.equal(state.client, client);
+    assert.equal(t.options.readOnly, false);
+    assert.equal(premature.length, 0);
+
+    const resumed = compile();
+    await tick();
+    assert.equal(t.context.progressRequest.revision, state.revision);
+    t.context.finishCompile({
+      ...structuredClone(finalReply),
+      revision: state.revision,
+      build_id: "after-close-cancel",
+    });
+    await resumed;
+    assert.equal(state.result.build_id, "after-close-cancel");
+  },
+);
+
+test(
+  "a rejected preview startup after a project round trip leaves the restored banner intact",
+  { timeout: 5000 },
+  async () => {
+    const t = boot();
+    await t.context.startup;
+    const { state, switchProjectTab } = t.context.shell;
+    const original = state.client;
+    t.elements.get("auto").checked = false;
+    t.context.open = async () => "C:/other/main.tex";
+    await t.elements.get("open").onclick();
+    const otherId = state.project.id;
+    await switchProjectTab("fixture", { schedule: false });
+    const banner = t.elements.get("banner");
+    banner.textContent = "Previously displayed compiler feedback";
+
+    const flush = original.flush.bind(original);
+    const pending = Promise.withResolvers();
+    original.flush = () => {
+      original.flush = flush;
+      return pending.promise;
+    };
+    const obsolete = t.elements.get("compile").onclick();
+    await switchProjectTab(otherId, { schedule: false });
+    await switchProjectTab("fixture", { schedule: false });
+    assert.equal(state.client, original);
+    pending.reject(Error("Previous preview startup disconnected"));
+    await obsolete;
+    assert.equal(banner.textContent, "Previously displayed compiler feedback");
+  },
+);
+
+test("an owned preview startup failure reports that source synchronization paused", async () => {
+  const t = boot();
+  await t.context.startup;
+  const { client } = t.context.shell.state;
+  const priorCalls = t.calls.length;
+  client.flush = async () => {
+    throw Error("Current source disconnected");
+  };
+  await t.elements.get("compile").onclick();
+  assert.equal(
+    t.calls.slice(priorCalls).some(([name]) => name === "compile_document"),
+    false,
+  );
+  assert.match(
+    t.elements.get("banner").textContent,
+    /Source synchronization paused.*Current source disconnected/,
+  );
+});
+
 test('an export whose destination arrives after a project switch cannot export the replacement',async()=>{
   const t=boot({deferCompile:true});await tick();
   t.context.finishCompile(structuredClone(finalReply));await t.context.startup;
@@ -433,6 +560,7 @@ test('an export whose destination arrives after a project switch cannot export t
   t.context.open=async()=> 'C:/other/main.tex';
   await t.elements.get('open').onclick();
   assert.equal(t.context.shell.state.project.id,'opened-path');
+  const replacementToast = t.elements.get('toast').textContent;
 
   selectPath('C:/fixture/first-project.pdf');await tick();
   const builds=t.calls.filter(([name,args])=>name==='compile_document'&&args.purpose==='export');
@@ -441,7 +569,7 @@ test('an export whose destination arrives after a project switch cannot export t
 
   assert.deepEqual(builds,[]);
   assert.equal(t.calls.some(([name])=>name==='export_document_build'),false);
-  assert.match(t.elements.get('toast').textContent,/Project changed.*Export again/i);
+  assert.equal(t.elements.get('toast').textContent, replacementToast);
 });
 
 test('an export cannot start when its source flush overlaps a project switch',async()=>{
@@ -480,6 +608,112 @@ test('an export for the active project builds and writes its requested destinati
   assert.equal(command[1].path,'C:/fixture/export.pdf');
   assert.equal(t.context.shell.state.result.build_id,'settled');
   assert.equal(t.context.shell.state.busy,false);
+});
+
+for (const boundary of ["picker", "source flush"]) {
+  test(`export ownership refuses newer source while awaiting the ${boundary}`, async () => {
+    const t = boot();
+    await t.context.startup;
+    const handle = Promise.withResolvers();
+    const client = t.context.shell.state.client;
+    const path = "C:/fixture/obsolete-export.pdf";
+    const start = t.calls.length;
+    if (boundary === "picker") {
+      t.context.save = () => handle.promise;
+    } else {
+      const flush = client.flush.bind(client);
+      client.flush = () => {
+        client.flush = flush;
+        return handle.promise.then(flush);
+      };
+      t.context.save = async () => path;
+    }
+
+    const exporting = t.elements.get("export").onclick();
+    await tick();
+    await changeSource(t, (text) =>
+      text.replace("Native shell fixture", "A newer source revision"),
+    );
+    assert.equal(t.context.shell.state.revision, 1);
+    handle.resolve(path);
+    await exporting;
+
+    const requests = t.calls.slice(start);
+    assert.deepEqual(
+      requests.filter(
+        ([name, args]) =>
+          name === "compile_document" && args.purpose === "export",
+      ),
+      [],
+    );
+    assert.equal(
+      requests.some(([name]) => name === "export_document_build"),
+      false,
+    );
+    assert.equal(t.context.shell.state.busy, false);
+  });
+}
+
+test("export ownership abandons a picker after Home and return to the same project", async () => {
+  const t = boot();
+  await t.context.startup;
+  const handle = Promise.withResolvers();
+  const { state, homeLauncher } = t.context.shell;
+  const client = state.client;
+  t.context.save = () => handle.promise;
+  const start = t.calls.length;
+  const exporting = t.elements.get("export").onclick();
+  await tick();
+  await homeLauncher.show();
+  assert.equal(homeLauncher.showEditor(), true);
+  assert.equal(state.client, client);
+  handle.resolve("C:/fixture/obsolete-export.pdf");
+  await exporting;
+  assert.deepEqual(
+    t.calls
+      .slice(start)
+      .filter(
+        ([name, args]) =>
+          name === "compile_document" && args.purpose === "export",
+      ),
+    [],
+  );
+  assert.equal(state.busy, false);
+});
+
+test("export ownership lets a dispatched write finish without publishing feedback after Home", async () => {
+  const t = boot({ deferCompile: true });
+  await tick();
+  t.context.finishCompile(structuredClone(finalReply));
+  await t.context.startup;
+  const { state, homeLauncher } = t.context.shell;
+  const atDispatch = Promise.withResolvers();
+  const write = Promise.withResolvers();
+  const path = "C:/fixture/dispatched.pdf";
+  t.context.save = async () => path;
+  state.client.exportBuild = (buildId, destination) => {
+    atDispatch.resolve({ buildId, destination });
+    return write.promise;
+  };
+  const exporting = t.elements.get("export").onclick();
+  await tick();
+  t.context.finishCompile({
+    ...structuredClone(finalReply),
+    build_id: "dispatched",
+  });
+  assert.deepEqual(await atDispatch.promise, {
+    buildId: "dispatched",
+    destination: path,
+  });
+  assert.equal(state.mutating, true);
+  await homeLauncher.show();
+  assert.equal(homeLauncher.showEditor(), true);
+  const returnToast = t.elements.get("toast").textContent;
+  write.resolve();
+  await exporting;
+  assert.equal(t.elements.get("toast").textContent, returnToast);
+  assert.equal(state.mutating, false);
+  assert.equal(state.busy, false);
 });
 
 test('cancelling at the verified export boundary prevents the destination write',async()=>{
