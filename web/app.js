@@ -171,13 +171,19 @@ const projectControls = new ProjectControls({
   cursor: () => { const selection = editor.getSelection(); return selection ? { file: state.file, source: state.sources[state.file], selection: [model.getOffsetAt(selection.getEndPosition()), model.getOffsetAt(selection.getEndPosition())] } : null },
   insertImage: async (context, asset) => {
     const request = { sources: clone(state.sources), main: state.project.main, file: context.file, expected_source: context.source, control: null, selection: context.selection, key: 'insert_image', value: asset };
-    const identity = sessionIdentity(state), plan = await invoke('plan_adapter', { request }); if (identity !== sessionIdentity(state)) throw new StaleCandidate();
+    const identity = sessionIdentity(state);
+    const baselineBuildId = state.result?.build_id;
+    const plan = await invoke('plan_adapter', { request });
+    if (identity !== sessionIdentity(state)) {
+      throw new StaleCandidate();
+    }
     if (!await commitSources(plan.sources, {
       file: context.file, operation: {
         kind: 'edit_adapter', file: context.file,
         expected_source: context.source, intent: { kind: 'insert_image', cursor: context.selection[1], asset }
       },
-      expectedIdentity: identity
+      expectedIdentity: identity,
+      baselineBuildId
     })) toast('The image file is available at ' + asset + '. Its source insertion was not accepted.');
   }
 });
@@ -385,6 +391,7 @@ async function applyLayoutControl(context, edit) {
   if (context.applying) return;
   if (!fresh()) return layoutFeedback('Compile the current source before applying a layout change.');
   const dialog = $('controls-dialog');
+  const baselineBuildId = state.result.build_id;
   const request = { sources: context.sources, main: context.main, file: context.file, expected_source: context.source, ...edit };
   context.applying = true;
   layoutFeedback('Checking the layout change…');
@@ -399,7 +406,12 @@ async function applyLayoutControl(context, edit) {
     else if (key === 'remove_image_reference') intent = { kind: 'remove_image_reference', control };
     else intent = { kind: 'parameter', control, key, value };
     const operation = { kind: 'edit_adapter', file: context.file, expected_source: context.source, intent };
-    const accepted = await commitSources(plan.sources, { file: context.file, operation, expectedIdentity: context.identity });
+    const accepted = await commitSources(plan.sources, {
+      file: context.file,
+      operation,
+      expectedIdentity: context.identity,
+      baselineBuildId
+    });
     if (context !== layoutContext) return;
     if (accepted) {
       layoutContext = null;
@@ -1274,10 +1286,24 @@ function finishJob() {
   }
   updateControls();
 }
-async function commitSources(sources, { file = state.file, policy = null, operation = null, expectedIdentity = sessionIdentity(state), trace = null, historySelection, historyDestination = null } = {}) {
-  if (!fresh() || sessionIdentity(state) !== expectedIdentity) return toast('Compile the latest source before applying this edit.');
+async function commitSources(
+  sources,
+  {
+    file = state.file,
+    policy = null,
+    operation = null,
+    expectedIdentity = sessionIdentity(state),
+    baselineBuildId,
+    trace = null,
+    historySelection,
+    historyDestination = null,
+  } = {},
+) {
+  if (!fresh() || sessionIdentity(state) !== expectedIdentity || state.result.build_id !== baselineBuildId) {
+    return toast('The source or PDF changed. Start the edit again from the latest preview.');
+  }
   const client = state.client, baseRevision = client.snapshot.revision;
-  const baselineBuildId = state.result.build_id, previousPageCount = state.view.pageCount;
+  const previousPageCount = state.view.pageCount;
   const compositionEpoch = sourceCompositionEpoch;
   // A source composition can begin before Monaco reports changed bytes.
   // A native source write can also be pending before its revision is published.
@@ -1369,7 +1395,9 @@ async function commitSources(sources, { file = state.file, policy = null, operat
 async function textOperation(selection, { dx, dy, content, literalEdits, spacingEdits, plain = false, detach = false, inlinePolicy = null, inlineFormat = null, historySelection, historyDestination = null } = {}, trace = diagnostics.begin('text-edit')) {
   if (!fresh()) { trace?.finish('refused'); return toast('Compile the current source before changing the canvas.') }
   if (selection.kind === 'source' && state.sources[selection.file] !== selection.expected_source) { trace?.finish('stale'); return toast('That source selection changed. Select it again.') }
-  const identity = sessionIdentity(state), id = selection.kind === 'object' ? selection.id : 'text-' + crypto.randomUUID().slice(0, 8);
+  const identity = sessionIdentity(state);
+  const baselineBuildId = state.result.build_id;
+  const id = selection.kind === 'object' ? selection.id : 'text-' + crypto.randomUUID().slice(0, 8);
   if ((literalEdits || spacingEdits) && !literalEdits?.length && !spacingEdits?.length) { trace?.finish('refused'); return true }
   const isEdit = content !== undefined || literalEdits !== undefined || spacingEdits !== undefined || inlineFormat !== null;
   const direct = selection.kind === 'source';
@@ -1390,7 +1418,10 @@ async function textOperation(selection, { dx, dy, content, literalEdits, spacing
     };
     const plan = await invoke('plan_text_object', { request });
     trace?.mark('planned');
-    if (sessionIdentity(state) !== identity) { trace?.finish('stale'); return toast('The source changed. Select the text again.') }
+    if (!fresh() || sessionIdentity(state) !== identity || state.result.build_id !== baselineBuildId) {
+      trace?.finish('stale');
+      return toast('The source or PDF changed. Select the text again.');
+    }
     const kind = detach ? 'detach' : spacingEdits?.length ? 'spacing' : isEdit ? 'edit' : 'move';
     let policy = inlinePolicy;
     if (policy?.kind === 'inline-paragraph-split' && policy.exactReplacement) {
@@ -1459,7 +1490,7 @@ async function textOperation(selection, { dx, dy, content, literalEdits, spacing
       throw Error('This PDF text edit has no native visual operation.');
     }
     const ok = await commitSources(plan.sources, {
-      file: plan.file, expectedIdentity: identity,
+      file: plan.file, expectedIdentity: identity, baselineBuildId,
       operation, trace, policy, historySelection, historyDestination
     });
     accepted = !!ok;
@@ -1502,7 +1533,13 @@ async function reorderText(selection, { line, before, wholeParagraph = false }) 
       kind: 'reorder_paragraph', file: request.file, selection: request.selection, expected: request.expected,
       neighbor: request.neighbor, expected_neighbor: neighbor.content, before_neighbor: request.before_neighbor
     };
-    await commitSources(plan.sources, { file: plan.file, operation, expectedIdentity: identity, historySelection });
+    await commitSources(plan.sources, {
+      file: plan.file,
+      operation,
+      expectedIdentity: identity,
+      baselineBuildId: buildId,
+      historySelection
+    });
   } catch (error) { toast(message(error)) }
 }
 function moveText(selection, dx, dy, trace = diagnostics.begin('text-move')) {
@@ -1695,11 +1732,18 @@ async function showCurrentSourceInPDF() {
 }
 async function appendParagraph(context, content) {
   if (!fresh() || context.identity !== sessionIdentity(state)) return toast('Compile the current source before adding a paragraph.');
-  const file = state.project.main, id = 'text-' + crypto.randomUUID().slice(0, 8);
+  const file = state.project.main;
+  const baselineBuildId = state.result.build_id;
+  const id = 'text-' + crypto.randomUUID().slice(0, 8);
   const request = { sources: clone(state.sources), main: file, file, action: 'append_paragraph', id, content, plain: true };
   try {
     const plan = await invoke('plan_text_object', { request });
-    await commitSources(plan.sources, { file, operation: { kind: 'append_paragraph', content }, expectedIdentity: context.identity });
+    await commitSources(plan.sources, {
+      file,
+      operation: { kind: 'append_paragraph', content },
+      expectedIdentity: context.identity,
+      baselineBuildId
+    });
   } catch (error) { toast(message(error)) }
 }
 function positionTextEditor() {
