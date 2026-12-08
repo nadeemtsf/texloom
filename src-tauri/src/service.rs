@@ -483,7 +483,7 @@ impl Backend {
             if let Some(slot) = docs.get_mut(id) {
                 self.scheduler.cancel_sequence(id, sequence);
                 if let Some(token) = token {
-                    slot.discard(token);
+                    slot.cancel_candidate(token, sequence);
                 }
             }
         }

@@ -745,13 +745,10 @@ fn native_approvals_are_one_shot_cancelled_and_rechecked_before_history() {
             .sources,
         current.sources
     );
-    let VisualCommitStatus::Committed { revision, snapshot, .. } =
-        f.backend.document_commit_status("project", &prepared.token, &build_id).unwrap()
-    else {
-        panic!("Undo should preserve the receipt for the prior commit");
-    };
-    assert_eq!((revision, snapshot.revision), (1, 2));
-    assert_eq!(snapshot.sources, current.sources);
+    assert!(matches!(
+        f.backend.document_commit_status("project", &prepared.token, &build_id).unwrap(),
+        VisualCommitStatus::Unknown
+    ), "Undo advances canonical revision beyond the visual receipt");
     assert_eq!(
         f.backend
             .document_history("project", 2, true)
@@ -759,6 +756,56 @@ fn native_approvals_are_one_shot_cancelled_and_rechecked_before_history() {
             .sources,
         proposed
     );
+    assert!(matches!(
+        f.backend.document_commit_status("project", &prepared.token, &build_id).unwrap(),
+        VisualCommitStatus::Unknown
+    ), "Redo restores the bytes without reviving the old receipt");
+}
+
+#[test]
+fn native_materialization_keeps_the_typed_candidate_on_refusal_and_allows_a_proof() {
+    let original = "\\documentclass{article}\r\n\\begin{document}\r\nKeep this paragraph.\r\n\\end{document}\r\n";
+    let f = Fixture::new(original);
+    let current = f.backend.document_snapshot("project").unwrap();
+    let (baseline, _) = f.build(&current.sources, 0, b"PDF", None);
+    let make_request = || -> ObjectEditRequest {
+        serde_json::from_value(json!({
+            "sources": current.sources,
+            "main": "main.tex",
+            "file": "main.tex",
+            "action": "append_paragraph",
+            "id": "direct-append",
+            "content": "Keep & append.",
+            "plain": true,
+        })).unwrap()
+    };
+    let proposed = visual::plan_object_edit(make_request()).unwrap().sources;
+    let prepared = f.backend.document_prepare_visual(
+        "project", 0, proposed.clone(), &baseline,
+        Some(VisualOperation::Text { request: make_request() }),
+    ).unwrap();
+    assert_eq!(prepared.revision, 1);
+    assert!(f.backend.documents.lock().unwrap()["project"].pending[&prepared.token].plan.is_some());
+    let mut forged = proposed;
+    forged.insert("added.sty".into(), "Unrelated file".into());
+    assert!(f.backend.document_prepare_visual(
+        "project", 0, forged, &baseline,
+        Some(VisualOperation::Text { request: make_request() }),
+    ).is_err());
+    assert!(f.backend.documents.lock().unwrap()["project"].pending.contains_key(&prepared.token));
+    let proof = f.backend.document_prepare_visual(
+        "project", 0, current.sources.clone(), &baseline, None,
+    ).unwrap();
+    assert_eq!(proof.revision, 0);
+    let unchanged = f.backend.document_snapshot("project").unwrap();
+    assert_eq!(unchanged.sources, current.sources);
+    assert_eq!(unchanged.engine, current.engine);
+    assert_eq!(unchanged.main, current.main);
+    assert!(!unchanged.can_undo);
+    let docs = f.backend.documents.lock().unwrap();
+    let pending = &docs["project"].pending;
+    assert_eq!(pending.len(), 1);
+    assert!(pending[&proof.token].plan.is_none());
 }
 
 fn simple_pdf(dx: i32, dy: i32, neighbor: i32) -> Vec<u8> {
@@ -3400,6 +3447,144 @@ fn later_text_reflow_real_engine_workflow_keeps_the_raster_on_an_earlier_physica
             assert_eq!(committed.sources, sources(&expected));
             assert_eq!(f.backend.document_history(id, committed.revision, false).unwrap().sources, sources(&source));
         }
+    }
+}
+
+fn verified_test_move() -> (Fixture, String, String, Sources) {
+    let mut f = Fixture::new(document());
+    prepare_test_verifier(&mut f);
+    let original = f.backend.document_snapshot("project").unwrap();
+    let (baseline, _) = f.build(&original.sources, 0, &simple_pdf(0, 0, 180), None);
+    let request = f.request("move");
+    let proposed = visual::plan_object_edit(request.clone()).unwrap().sources;
+    let prepared = f
+        .backend
+        .document_prepare_visual(
+            "project",
+            0,
+            proposed.clone(),
+            &baseline,
+            Some(positioned_move(&request)),
+        )
+        .unwrap();
+    let lease = f
+        .backend
+        .scheduler
+        .request_sequence("project", 1)
+        .unwrap()
+        .acquire()
+        .unwrap();
+    let (build_id, _) = f.build(&proposed, 1, &simple_pdf(3, 8, 180), Some(&lease));
+    let plan = f.backend.documents.lock().unwrap()["project"].pending[&prepared.token]
+        .plan
+        .clone()
+        .unwrap();
+    let approval = f
+        .backend
+        .approve_layout(
+            &plan,
+            &compile_request(proposed.clone()),
+            &result(&build_id),
+            &lease,
+        )
+        .unwrap();
+    f.backend
+        .documents
+        .lock()
+        .unwrap()
+        .get_mut("project")
+        .unwrap()
+        .pending
+        .get_mut(&prepared.token)
+        .unwrap()
+        .approval = Some(approval);
+    drop(lease);
+    (f, prepared.token, build_id, proposed)
+}
+
+#[test]
+#[ignore = "requires the prepared worker and pinned Windows PDFium, no TeX engine"]
+fn native_followup_invalid_compile_purpose_preserves_approval_and_sequence() {
+    let (f, prepared_token, build_id, proposed) = verified_test_move();
+    let retained_builds = f.backend.builds.lock().unwrap().len();
+    let candidate = Some(prepared_token.as_str());
+    for (token, purpose, expected) in [
+        (None, "visual", "requires a prepared candidate"),
+        (candidate, "export", "cannot use a visual candidate"),
+        (None, "unknown", "Unknown build purpose"),
+        (candidate, "unknown", "Unknown build purpose"),
+    ] {
+        let error = match f
+            .backend
+            .compile_document("project", 0, token, Some(purpose), 2)
+        {
+            Ok(_) => panic!("accepted invalid compile purpose {purpose}"),
+            Err(error) => error,
+        };
+        assert!(error.contains(expected), "{purpose}: {error}");
+        assert_eq!(f.backend.builds.lock().unwrap().len(), retained_builds);
+    }
+    let before = f.backend.document_snapshot("project").unwrap();
+    assert_eq!(before.revision, 0);
+    assert!(!before.can_undo);
+    let committed = f
+        .backend
+        .document_commit("project", &prepared_token, &build_id)
+        .unwrap();
+    assert_eq!(committed.sources, proposed);
+    assert!(f.backend.scheduler.request_sequence("project", 2).is_ok());
+}
+
+#[test]
+#[ignore = "requires the prepared worker and pinned Windows PDFium, no TeX engine"]
+fn native_followup_preview_and_export_invalidate_an_approval_before_running() {
+    use std::time::{Duration, Instant};
+
+    for purpose in ["preview", "export"] {
+        let (f, prepared_token, build_id, _) = verified_test_move();
+        let backend = &f.backend;
+        let retained_builds = backend.builds.lock().unwrap().len();
+        let blocker = backend
+            .scheduler
+            .request("other")
+            .unwrap()
+            .acquire()
+            .unwrap();
+        std::thread::scope(|scope| {
+            let pending =
+                scope.spawn(|| backend.compile_document("project", 0, None, Some(purpose), 2));
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let cleared = loop {
+                if backend.documents.lock().unwrap()["project"].pending[&prepared_token]
+                    .approval
+                    .is_none()
+                {
+                    break true;
+                }
+                if Instant::now() >= deadline {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            let commit = if cleared {
+                Some(backend.document_commit("project", &prepared_token, &build_id))
+            } else {
+                None
+            };
+            backend.scheduler.cancel_sequence("project", 2);
+            assert!(pending.join().unwrap().is_err());
+            assert!(
+                cleared,
+                "queued {purpose} must immediately clear the old approval"
+            );
+            assert!(
+                commit.unwrap().is_err(),
+                "old approval must refuse during queued {purpose}"
+            );
+        });
+        drop(blocker);
+        assert_eq!(backend.builds.lock().unwrap().len(), retained_builds);
+        assert_eq!(backend.document_snapshot("project").unwrap().revision, 0);
     }
 }
 

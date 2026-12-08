@@ -21,7 +21,7 @@ import { CanvasController } from './core/canvas-controller.js';
 import { bindPDFScrolling } from './core/pdf-scroll.js';
 import { stageCandidate, sessionIdentity, StaleCandidate, CompilationFailure, CommittedPresentationFailure, CommitStatusUnknown, compileDiagnostic } from './core/transactions.js';
 import { inside, intersects } from './core/geometry.js';
-import { DocumentClient, editorText, sameSources } from './core/document-client.js';
+import { DocumentClient, editorText, sameSources, VisualCommitRefused } from './core/document-client.js';
 import { TypingRecoveryController } from './core/typing-recovery.js';
 import { CloseController } from './core/close-controller.js';
 import draftRecoveryEnabled from './draft-recovery.json';
@@ -1365,6 +1365,11 @@ async function commitSources(
       trace?.finish(performanceOutcome(failure)); showFailure(failure);
       // Callers must not report a refused insertion or select an incomplete view.
       throw failure;
+    }
+    if (error instanceof VisualCommitRefused) {
+      trace?.finish('refused');
+      showFailure(error);
+      return false;
     }
     if (commitAttempted) {
       // An unusable/missing acknowledgement is not proof that native source

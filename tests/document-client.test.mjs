@@ -66,12 +66,23 @@ test('a no-op delta keeps source identity and publishes the authoritative revisi
 });
 
 test('full history and visual acknowledgements can replace the file set after source deltas',async()=>{
- let revision=0;
- const client=new DocumentClient(async(name,args)=>{revision++;return name==='document_edit'?delta(args.revision,args.file,'B'):
-  {...snapshot(revision),sources:{'main.tex':'Restored','new.sty':'New style'}}},'p',snapshot());
+ const restored={'main.tex':'Restored','new.sty':'New style'};
+ const edited={'main.tex':'Edited','second.sty':'Second style'};
+ const client=new DocumentClient(async(name,args)=>{
+  if(name==='document_edit')return delta(args.revision,args.file,'B');
+  if(name==='document_history')return {...snapshot(2),sources:restored};
+  if(name==='document_prepare')return {token:'candidate',revision:3};
+  if(name==='compile_document')return {ok:true,build_id:'build',revision:3,pdf:[37,80,68,70,45],
+    objects:[],log:'',engine:'pdflatex',seconds:1,verification_eligible:true,passes:2,diagnostics:[],job_id:args.requestId};
+  assert.equal(name,'document_commit');
+  return {...snapshot(3),sources:edited};
+ },'p',snapshot());
  await client.edit('main.tex',[],1);await client.history(false);
- assert.deepEqual(client.snapshot.sources,{'main.tex':'Restored','new.sty':'New style'});
- await client.commit('candidate','build');assert.equal(client.snapshot.revision,3);
+ assert.deepEqual(client.snapshot.sources,restored);
+ const {token}=await client.prepare(edited,'baseline',{kind:'append_paragraph',content:'Edited'});
+ const build=await client.compile(token);
+ await client.commit(token,build.build_id);
+ assert.equal(client.snapshot.revision,3);assert.deepEqual(client.snapshot.sources,edited);
 });
 
 for(const [reason,alter] of [

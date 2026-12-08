@@ -22,7 +22,8 @@ test('actual Rust Serde records pass the strict document client without rewritin
   await client.selection(file, anchor, head, secondary); await client.retryRecovery();
   assert.deepEqual(client.snapshot.selection, wire.selection_reply.selection);
   assert.deepEqual(client.snapshot.sources['main.tex'], wire.source_delta.sources['main.tex']);
-  assert.deepEqual(await client.prepare(client.snapshot.sources, 'baseline'), wire.prepared_reply);
+  const nextSources = {...client.snapshot.sources, 'main.tex': text};
+  assert.deepEqual(await client.prepare(nextSources, 'baseline'), wire.prepared_reply);
 });
 
 for (const [reason, change] of [
@@ -51,12 +52,25 @@ for (const [reason, change] of [
 });
 
 test('malformed visual commit acknowledgements freeze dependent source edits while retaining the accepted source', async () => {
-  let calls = 0, failures = 0;
+  const calls = [];
+  let failures = 0;
   const initial = copy(wire.snapshot);
-  const client = new DocumentClient(async () => {calls++; return {...copy(wire.snapshot), sources: {'main.tex': 'Accepted natively?'}}}, 'p', initial, {failed: () => failures++});
-  const results = await Promise.allSettled([client.commit('token', 'build'), client.edit('main.tex', [], 1)]);
+  const client = new DocumentClient(async (name, args) => {
+    calls.push(name);
+    if(name === 'document_prepare') return {token:'token', revision:8};
+    if(name === 'compile_document') return {ok:true, build_id:'build', revision:8, pdf:[37,80,68,70,45],
+      objects:[], log:'', engine:'pdflatex', seconds:1, verification_eligible:true, passes:2, diagnostics:[], job_id:args.requestId};
+    if(name === 'document_commit') return {...copy(initial), sources:{'main.tex':'Accepted natively?'}};
+    if(name === 'document_commit_status') return {status:'unknown'};
+    assert.fail('Dependent typing reached the native bridge');
+  }, 'p', initial, {failed: () => failures++});
+  const nextSources = {...initial.sources, 'main.tex':'Candidate'};
+  const {token} = await client.prepare(nextSources, 'baseline', {kind:'append_paragraph', content:'Candidate'});
+  const build = await client.compile(token);
+  const results = await Promise.allSettled([client.commit(token, build.build_id), client.edit('main.tex', [], 1)]);
   assert.ok(results.every(r => r.status === 'rejected'));
-  assert.equal(calls, 1); assert.equal(failures, 1); assert.equal(client.snapshot, initial);
+  assert.deepEqual(calls, ['document_prepare', 'compile_document', 'document_commit', 'document_commit_status']);
+  assert.equal(failures, 1); assert.equal(client.snapshot, initial);
   assert.ok(client.error instanceof DocumentProtocolError);
 });
 
