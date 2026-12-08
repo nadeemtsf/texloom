@@ -1450,7 +1450,7 @@ for(const interrupted of [false,true]){
   if(interrupted)t.run('pointerAfterCompile()');
   complete({ok:true,log:'',seconds:0,engine:'pdflatex',build_id:'new-pdf',objects:[]});
   await work;
-  assert.equal(t.run('globalThis.preservedAnchor'),!interrupted);
+  assert.equal(t.run('globalThis.preservedAnchor'),true);
   assert.equal(t.run('globalThis.restoredSelection?.owner'),interrupted?undefined:'original PDF selection');
   assert.equal(t.native.history.length,0);
  });
@@ -4199,4 +4199,63 @@ for(const [key,selected,expected] of [
    assert.equal(t.run('pdfTextRange'),null);
   });
  }
+}
+
+for(const interaction of ['none','wheel','focus away and back','failed flush']){
+ test(`manual Compile tracks ${interaction} before the source flush resolves`,async()=>{
+  const t=await setup();
+  const listeners=new Map();
+  const signals=new Set();
+  t.run(`(listeners,signals)=>{
+   const observe=(type,callback,options)=>{
+    if(options?.signal){
+     listeners.set(type,callback);signals.add(options.signal);
+     options.signal.addEventListener('abort',()=>listeners.delete(type),{once:true});
+    }
+   };
+   document.addEventListener=observe;
+   window.addEventListener=observe;
+   const caret={id:'pdf-caret',blur(){document.activeElement=self.focusAfterClose}};
+   self.focusAfterClose={id:'preview'};
+   document.activeElement=caret;
+   const context={entry:{text:'Original source'},surface:{value:'Original source',element:caret}};
+   inlineSessions.add(context);
+   inlineEditContext=context;
+   capturePdfSelection=()=>({view:state.view});
+   closeInlineEdit=closed=>{inlineSessions.delete(closed);inlineEditContext=null};
+   self.restorations=0;
+   restorePdfSelection=()=>{self.restorations++};
+   const publish=publishPrepared;
+   publishPrepared=(prepared,result,options)=>{
+    self.preserveAnchor=options.preserveAnchor;
+    publish(prepared,result,options);
+    state.view=prepared;
+   };
+   state.client.flush=()=>new Promise((resolve,reject)=>{
+    self.finishFlush=resolve;
+    self.failFlush=()=>reject(Error('Synthetic source sync failure'));
+   });
+  }`)(listeners,signals);
+  const compiling=t.run("compile('manual')");
+  if(interaction==='wheel')listeners.get('wheel')?.({type:'wheel'});
+  if(interaction==='focus away and back'){
+   t.run('document.activeElement={id:"other"}');
+   listeners.get('focusin')?.({target:t.run('document.activeElement')});
+   t.run('document.activeElement=self.focusAfterClose');
+   listeners.get('focusin')?.({target:t.run('document.activeElement')});
+  }
+  t.run(interaction==='failed flush'?'self.failFlush()':'self.finishFlush()');
+  await compiling;
+  assert.ok([...signals].every(signal=>signal.aborted));
+  assert.equal(listeners.size,0);
+  if(interaction==='failed flush'){
+   assert.equal(t.run('state.result.build_id'),'last-good');
+   assert.equal(t.run('self.restorations'),0);
+   assert.ok(signals.size>0);
+  }else{
+   assert.equal(t.run('state.result.build_id'),'new-pdf');
+   assert.equal(t.run('self.preserveAnchor'),true);
+   assert.equal(t.run('self.restorations'),interaction==='none'?1:0);
+  }
+ });
 }
