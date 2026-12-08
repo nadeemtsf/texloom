@@ -1,6 +1,10 @@
+use crate::document::projection::{
+    line_ending_at, source_line_end, terminator_width, EditorProjection,
+};
+use crate::literal_text::validate_generated_inline_commands;
 use crate::{
-    argument, command, document_bounds, escape_text, explicit_text_symbol, objects::simple_definitions,
-    skip_literal, skip_space, Result, NONBREAKING_SPACE,
+    argument, command, document_bounds, escape_text, explicit_text_symbol,
+    objects::simple_definitions, skip_literal, skip_space, Result, NONBREAKING_SPACE,
 };
 use std::{collections::BTreeSet, ops::Range};
 
@@ -49,13 +53,7 @@ fn line_break(source: &str, end: usize) -> Option<usize> {
         cursor += close + 2;
     }
     let remaining = source.get(cursor..)?.trim_start_matches([' ', '\t']);
-    let newline = if remaining.starts_with("\r\n") {
-        2
-    } else if remaining.starts_with('\n') {
-        1
-    } else {
-        0
-    };
+    let newline = terminator_width(remaining);
     Some(if newline == 0 {
         cursor
     } else {
@@ -279,12 +277,7 @@ fn parse(
                 - rest
                     .trim_start_matches(|c: char| c.is_ascii_whitespace())
                     .len();
-            let text = if source[cursor..end]
-                .bytes()
-                .filter(|byte| *byte == b'\n')
-                .count()
-                > 1
-            {
+            let text = if EditorProjection::line_count(&source[cursor..end]) > 2 {
                 "\n"
             } else {
                 " "
@@ -376,29 +369,47 @@ fn heading_flow(
 pub fn insert_inline_continuation(
     source: &str, flow: &InlineFlow, body: &str,
 ) -> Result<(String, Range<usize>)> {
+    insert_inline_continuation_in_document(source, source, flow, body)
+}
+
+pub fn insert_inline_continuation_in_document(
+    source: &str,
+    document: &str,
+    flow: &InlineFlow,
+    body: &str,
+) -> Result<(String, Range<usize>)> {
     if body.len() > 4096 || body.is_empty() || body.trim() != body || body.chars().any(char::is_control) {
         return Err("Type one paragraph of text.".into());
     }
-    let line_ending = if source.contains("\r\n") { "\r\n" } else { "\n" };
+    let after = flow.heading.map_or(flow.range.end, |heading| heading.after);
+    let line_ending = line_ending_at(source, after);
     let gap = line_ending.repeat(2);
     let literal = encode(body, false, line_ending);
-    let (after, before, suffix) = if let Some(heading) = flow.heading {
-        (heading.after, gap.clone(), gap)
+    let (before, suffix) = if flow.heading.is_some() {
+        (gap.clone(), gap)
     } else if flow.list_item {
         if !(is_editable_plain_bullet(source, flow) || is_editable_numbered_tail(source, flow)) || body.starts_with('[') {
             return Err("Add text after an ordinary bullet or the last plain numbered item.".into());
         }
-        let line = source[..flow.range.start].rsplit('\n').next().unwrap_or_default();
-        let indent = &line[..line.len()-line.trim_start_matches([' ', '\t']).len()];
-        (flow.range.end, format!("{line_ending}{indent}\\item "), line_ending.to_owned())
+        let line = source[..flow.range.start]
+            .rsplit(['\r', '\n'])
+            .next()
+            .unwrap_or_default();
+        let indent = &line[..line.len() - line.trim_start_matches([' ', '\t']).len()];
+        (
+            format!("{line_ending}{indent}\\item "),
+            line_ending.to_owned(),
+        )
     } else {
         if flow.partial_start || flow.hard_lines || !plain_paragraph(source, flow) {
             return Err("Start a paragraph after ordinary mapped prose.".into());
         }
-        (flow.range.end, gap.clone(), gap)
+        (gap.clone(), gap)
     };
+    let insertion = format!("{before}{literal}{suffix}");
+    validate_generated_inline_commands(document, source, after, [insertion.as_str()])?;
     let mut updated = source.to_owned();
-    updated.insert_str(after, &format!("{before}{literal}{suffix}"));
+    updated.insert_str(after, &insertion);
     let start = after + before.len();
     Ok((updated, start..start+literal.len()))
 }
@@ -590,7 +601,9 @@ fn explicit_paragraph_gap(gap: &str) -> bool {
     if !matches!(token, r"\par" | r"\par{}") {
         return false;
     }
-    gap.split_once(token).is_some_and(|(before, after)| before.contains('\n') && after.contains('\n'))
+    gap.split_once(token).is_some_and(|(before, after)| {
+        before.contains(['\r', '\n']) && after.contains(['\r', '\n'])
+    })
 }
 
 fn append_scope(
@@ -606,7 +619,10 @@ fn append_scope(
     let mut block_start = cursor;
     let mut depth = 0;
     let mut follows_logo_line = false;
-    for line in source[range].split_inclusive('\n') {
+    let mut tail = &source[range];
+    while !tail.is_empty() {
+        let (line, rest) = tail.split_at(source_line_end(tail));
+        tail = rest;
         let end = cursor + line.len();
         depth += brace_delta(line);
         cursor = end;
@@ -673,7 +689,7 @@ fn append_scope(
                         last.source.end = start;
                     }
                 } else {
-                    let separator = if explicit || gap.bytes().filter(|&b| b == b'\n').count() > 1 {
+                    let separator = if explicit || EditorProjection::line_count(gap) > 2 {
                         "\n"
                     } else {
                         " "
@@ -715,7 +731,7 @@ fn environment_end(source: &str, mut cursor: usize, name: &str) -> Option<(usize
         let offset = source[cursor..].find(['\\', '%'])?;
         cursor += offset;
         if source.as_bytes()[cursor] == b'%' {
-            cursor += source[cursor..].find('\n')? + 1;
+            cursor = crate::comment_end(source, cursor);
             continue;
         }
         let (cmd, next) = command(source, cursor);
@@ -865,8 +881,12 @@ pub fn inline_flows(source: &str) -> Vec<InlineFlow> {
 }
 
 fn standalone_environment_delimiter(source: &str, start: usize, end: usize) -> bool {
-    let before = source[..start].rsplit('\n').next().unwrap_or("");
-    let after = source[end..].split('\n').next().unwrap_or("").trim();
+    let before = source[..start].rsplit(['\r', '\n']).next().unwrap_or("");
+    let after = source[end..]
+        .split(['\r', '\n'])
+        .next()
+        .unwrap_or("")
+        .trim();
     before.trim().is_empty() && (after.is_empty() || after.starts_with('%'))
 }
 
@@ -887,7 +907,7 @@ fn flows_in(
         let rest = &source[cursor..end];
         let ch = rest.chars().next().unwrap();
         if ch == '%' {
-            cursor = rest.find('\n').map_or(end, |length| cursor + length + 1);
+            cursor += source_line_end(rest);
             continue;
         }
         if ch != '\\' {
@@ -1032,20 +1052,33 @@ pub fn inline_paragraph_range(source: &str, flow: &InlineFlow, range: Range<usiz
 }
 
 fn plain_paragraph(source: &str, part: &InlineFlow) -> bool {
-    let end = part.pieces.iter().try_fold(part.range.start, |head, piece| {
-        let raw = source.get(piece.source.clone())?;
-        let folded_space = piece.text == " " && !raw.is_empty()
-            && raw.bytes().all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
-            && raw.bytes().filter(|byte| *byte == b'\n').count() <= 1;
-        let mut characters = piece.text.chars();
-        let escaped = characters.next().is_some_and(|_| characters.next().is_none()
-            && (raw.strip_suffix("{}").and_then(explicit_text_symbol) == Some(piece.text.as_str())
-                || (raw.starts_with('\\') && escape_text(&piece.text) == raw)
-                || (raw == r"\ " && piece.text == " ")));
-        let nonbreaking_space = raw == "~" && piece.text == NONBREAKING_SPACE;
-        (piece.style.is_none() && head == piece.source.start
-            && (raw == piece.text || folded_space || escaped || nonbreaking_space
-                || is_punctuation_ligature(raw, &piece.text)))
+    let end = part
+        .pieces
+        .iter()
+        .try_fold(part.range.start, |head, piece| {
+            let raw = source.get(piece.source.clone())?;
+            let folded_space = piece.text == " "
+                && !raw.is_empty()
+                && raw
+                    .bytes()
+                    .all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+                && EditorProjection::line_count(raw) <= 2;
+            let mut characters = piece.text.chars();
+            let escaped = characters.next().is_some_and(|_| {
+                characters.next().is_none()
+                    && (raw.strip_suffix("{}").and_then(explicit_text_symbol)
+                        == Some(piece.text.as_str())
+                        || (raw.starts_with('\\') && escape_text(&piece.text) == raw)
+                        || (raw == r"\ " && piece.text == " "))
+            });
+            let nonbreaking_space = raw == "~" && piece.text == NONBREAKING_SPACE;
+            (piece.style.is_none()
+                && head == piece.source.start
+                && (raw == piece.text
+                    || folded_space
+                    || escaped
+                    || nonbreaking_space
+                    || is_punctuation_ligature(raw, &piece.text)))
             .then_some(piece.source.end)
     });
     end == Some(part.range.end)
@@ -1059,7 +1092,7 @@ fn editable_plain_separator(gap: &str) -> bool {
         return line_break(gap, 2) == Some(gap.len());
     }
     gap.bytes().all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
-        && gap.bytes().filter(|byte| *byte == b'\n').count() >= 2
+        && EditorProjection::line_count(gap) > 2
 }
 
 fn plain_paragraph_boundary(part: &InlineFlow, offset: usize) -> Option<usize> {
@@ -1081,6 +1114,8 @@ pub struct PlainParagraphEdit {
     pub before: Range<usize>,
     pub before_paragraphs: Vec<Range<usize>>,
     pub after: Range<usize>,
+    /// Newly encoded bytes within the candidate source.
+    pub replacement: Range<usize>,
     pub visible: String,
     pub crosses_line_boundary: bool,
     pub split_offsets: Option<(usize, usize)>,
@@ -1164,7 +1199,7 @@ fn change_plain_paragraph(
     {
         return None;
     }
-    let line_ending = if source.contains("\r\n") { "\r\n" } else { "\n" };
+    let line_ending = line_ending_at(source, selection.start);
     let mut split_offsets = None;
     let replacement = if let Some(joined) = joined {
         let inserted = joined.strip_prefix(prefix)?.strip_suffix(suffix)?;
@@ -1200,8 +1235,13 @@ fn change_plain_paragraph(
     let before = left.range.start..right.range.end;
     let after = before.start..before.end - selection.len() + replacement.len();
     Some(PlainParagraphEdit {
-        source: updated, before, before_paragraphs: parts.iter().map(|flow| flow.range.clone()).collect(),
-        after, visible, crosses_line_boundary: first != last,
+        source: updated,
+        before,
+        before_paragraphs: parts.iter().map(|flow| flow.range.clone()).collect(),
+        after,
+        replacement: selection.start..selection.start + replacement.len(),
+        visible,
+        crosses_line_boundary: first != last,
         split_offsets,
     })
 }
@@ -1296,10 +1336,12 @@ fn literal_inputs<'a>(source: &str, range: Range<usize>, sources: &'a crate::doc
                 } else if matches!(name,"\\input"|"\\include") {
                     let Ok((path,end))=argument(body,after) else { continue };
                     // TeX resolves a leading ./ from the project's working directory.
-                    let path=body[path].trim_start_matches("./");
-                    cursor=end;
-                    let line_start=body[..start].rfind('\n').map_or(0,|offset|offset+1);
-                    let remainder = body[end..].split(['\n', '%']).next().unwrap_or("");
+                    let path = body[path].trim_start_matches("./");
+                    cursor = end;
+                    let line_start = body[..start]
+                        .rfind(['\r', '\n'])
+                        .map_or(0, |offset| offset + 1);
+                    let remainder = body[end..].split(['\r', '\n', '%']).next().unwrap_or("");
                     let standalone=groups==0&&conditions==0&&
                         only_page_breaks(&body[line_start..start])&&only_page_breaks(remainder);
                     if !path.split('/').all(|part| !matches!(part,""|"."|"..") &&
@@ -1725,6 +1767,16 @@ pub fn plan_inline_format(
     selection: Range<usize>,
     style: &str,
 ) -> Result<(String, Range<usize>, Option<InlineUnderline>)> {
+    plan_inline_format_in_document(source, source, flow, selection, style)
+}
+
+pub fn plan_inline_format_in_document(
+    source: &str,
+    document: &str,
+    flow: &InlineFlow,
+    selection: Range<usize>,
+    style: &str,
+) -> Result<(String, Range<usize>, Option<InlineUnderline>)> {
     let name = match style {
         "bold" => r"\textbf",
         "italic" => r"\textit",
@@ -1740,6 +1792,15 @@ pub fn plan_inline_format(
     if style == "underline" && flow.hard_lines {
         return Err("Select ordinary text to underline.".into());
     }
+    let included_prefix = if source == document {
+        ""
+    } else {
+        source
+            .get(..flow.range.start)
+            .ok_or("The displayed selection changed.")?
+    };
+    crate::literal_text::validate_inline_style_command(name, document, included_prefix)?;
+
     let mut offset = 0;
     let mut covered = Vec::new();
     for piece in &flow.pieces {
@@ -1816,6 +1877,15 @@ pub fn is_editable_numbered_tail(source: &str, flow: &InlineFlow) -> bool {
 pub fn split_inline_bullet(
     source: &str, flow: &InlineFlow, draft: &str,
 ) -> Result<(String, Range<usize>)> {
+    split_inline_bullet_in_document(source, source, flow, draft)
+}
+
+pub fn split_inline_bullet_in_document(
+    source: &str,
+    document: &str,
+    flow: &InlineFlow,
+    draft: &str,
+) -> Result<(String, Range<usize>)> {
     if !is_editable_plain_bullet(source, flow) {
         return Err("Use the source editor to split this list item.".into());
     }
@@ -1830,10 +1900,14 @@ pub fn split_inline_bullet(
     if left.is_empty() || right.is_empty() || right.starts_with('[') {
         return Err("Choose a split that leaves plain text in both bullet items.".into());
     }
-    let line_ending = if source.contains("\r\n") { "\r\n" } else { "\n" };
-    let line = source[..flow.range.start].rsplit('\n').next().unwrap_or_default();
+    let line_ending = line_ending_at(source, flow.range.start + left.len());
+    let line = source[..flow.range.start]
+        .rsplit(['\r', '\n'])
+        .next()
+        .unwrap_or_default();
     let indent = &line[..line.len() - line.trim_start_matches([' ', '\t']).len()];
     let insertion = format!("{line_ending}{indent}\\item ");
+    validate_generated_inline_commands(document, source, flow.range.start, [insertion.as_str()])?;
     let mut updated = source.to_owned();
     updated.replace_range(
         flow.range.start + left.len()..flow.range.end-right.len(),
@@ -1869,12 +1943,30 @@ pub fn edit_inline_flow(
     flow: &InlineFlow,
     draft: &str,
 ) -> Result<(String, Range<usize>)> {
-    edit_inline_flow_with_breaks(source, flow, draft, false)
+    edit_inline_flow_in_document(source, source, flow, draft)
+}
+
+pub fn edit_inline_flow_in_document(
+    source: &str,
+    document: &str,
+    flow: &InlineFlow,
+    draft: &str,
+) -> Result<(String, Range<usize>)> {
+    edit_inline_flow_with_breaks(source, document, flow, draft, false)
 }
 
 /// Insert one explicit line break within the same source paragraph.
 pub fn insert_inline_soft_break(
     source: &str, flow: &InlineFlow, draft: &str,
+) -> Result<(String, Range<usize>)> {
+    insert_inline_soft_break_in_document(source, source, flow, draft)
+}
+
+pub fn insert_inline_soft_break_in_document(
+    source: &str,
+    document: &str,
+    flow: &InlineFlow,
+    draft: &str,
 ) -> Result<(String, Range<usize>)> {
     if flow.heading.is_some() || flow.list_item {
         return Err("This passage needs its own line-break command.".into());
@@ -1886,11 +1978,15 @@ pub fn insert_inline_soft_break(
     {
         return Err("An explicit line break needs text on both sides.".into());
     }
-    edit_inline_flow_with_breaks(source, flow, draft, true)
+    edit_inline_flow_with_breaks(source, document, flow, draft, true)
 }
 
 fn edit_inline_flow_with_breaks(
-    source: &str, flow: &InlineFlow, draft: &str, explicit_break: bool,
+    source: &str,
+    document: &str,
+    flow: &InlineFlow,
+    draft: &str,
+    explicit_break: bool,
 ) -> Result<(String, Range<usize>)> {
     if draft.len() > 4096
         || draft.split('\n').count() > 24
@@ -1913,11 +2009,6 @@ fn edit_inline_flow_with_breaks(
     if ambiguous_protected_edit(source, flow, draft, &edits) {
         return Err("The edit matches more than one formatted passage. Select more text or edit the source.".into());
     }
-    let line_ending = if source.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
     let mut patches = Vec::new();
     let mut at = 0;
     let mut edit_index = 0;
@@ -1963,28 +2054,49 @@ fn edit_inline_flow_with_breaks(
             if preserve_boundary {
                 replacement.push_str(original);
             }
+            let generated_start = replacement.len();
             if starts_with_empty_line {
                 replacement.push_str(EMPTY_LINE);
             }
-            replacement.push_str(&encode(&value, explicit_break || flow.hard_lines || flow.list_item, line_ending));
+            let line_ending = if value.contains('\n') {
+                let at = if preserve_boundary {
+                    piece.source.end
+                } else {
+                    piece.source.start
+                };
+                line_ending_at(source, at)
+            } else {
+                "\n"
+            };
+            replacement.push_str(&encode(
+                &value,
+                explicit_break || flow.hard_lines || flow.list_item,
+                line_ending,
+            ));
             if ends_with_empty_line {
                 replacement.push_str(EMPTY_LINE);
             }
             if replacement.is_empty() && separates_control_word(source, &piece.source) {
                 replacement.push_str("{}");
             }
-            patches.push((piece.source.clone(), replacement));
+            patches.push((piece.source.clone(), replacement, generated_start));
         }
         at = next;
     }
     if edit_index != edits.len() {
         return Err("The inline selection is stale".into());
     }
+    let insert_empty_line = draft.is_empty() && flow.heading.is_none();
+    let generated = patches
+        .iter()
+        .map(|(_, text, start)| &text[*start..])
+        .chain(insert_empty_line.then_some(EMPTY_LINE));
+    validate_generated_inline_commands(document, source, flow.range.start, generated)?;
     let mut updated = source.to_owned();
-    for (range, replacement) in patches.into_iter().rev() {
+    for (range, replacement, _) in patches.into_iter().rev() {
         updated.replace_range(range, &replacement);
     }
-    if draft.is_empty() && flow.heading.is_none() {
+    if insert_empty_line {
         updated.insert_str(flow.range.start, EMPTY_LINE);
     }
     let end = flow.range.end + updated.len() - source.len();

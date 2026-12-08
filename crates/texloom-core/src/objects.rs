@@ -462,15 +462,52 @@ pub fn plain_text_preview(fragment: &str, document: &str) -> Option<String> {
 }
 
 pub fn replace_plain_text(fragment: &str, value: &str, document: &str) -> Result<String> {
-    let definitions=simple_definitions(document);let segments=forced_segments(fragment)?;
-    let values:Vec<_>=if segments.len()==1 {vec![value]}else{value.split('\n').collect()};
-    if values.len()!=segments.len() {return Err("Keep the same number of lines, or use LaTeX mode to change line structure".into());}
-    let mut result=String::new();
-    for ((range,separator),value) in segments.iter().zip(values) {
-        result.push_str(&plain_segment(&fragment[range.clone()],&definitions,Some(value),0)?);result.push_str(separator);
-        if !separator.is_empty(){result.push('\n')}
+    replace_plain_text_in_source(fragment, value, document, document, 0)
+}
+
+pub fn replace_plain_text_in_source(
+    fragment: &str,
+    value: &str,
+    document: &str,
+    source: &str,
+    offset: usize,
+) -> Result<String> {
+    let definitions = simple_definitions(document);
+    let segments = forced_segments(fragment)?;
+    let values: Vec<_> = if segments.len() == 1 {
+        vec![value]
+    } else {
+        value.split('\n').collect()
+    };
+    if values.len() != segments.len() {
+        return Err(
+            "Keep the same number of lines, or use LaTeX mode to change line structure".into(),
+        );
     }
-    validate_movable_text(&result,document)?;Ok(result)
+    let mut result = String::new();
+    let mut generated = Vec::with_capacity(segments.len());
+    for ((range, separator), value) in segments.iter().zip(values) {
+        let start = result.len();
+        result.push_str(&plain_segment(
+            &fragment[range.clone()],
+            &definitions,
+            Some(value),
+            0,
+        )?);
+        generated.push(start..result.len());
+        result.push_str(separator);
+        if !separator.is_empty() {
+            result.push('\n');
+        }
+    }
+    crate::literal_text::validate_generated_inline_commands(
+        document,
+        source,
+        offset,
+        generated.into_iter().map(|range| &result[range]),
+    )?;
+    validate_movable_text(&result, document)?;
+    Ok(result)
 }
 
 #[cfg(test)]

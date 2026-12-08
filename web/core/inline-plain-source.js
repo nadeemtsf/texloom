@@ -1,6 +1,12 @@
-const explicitParGap=/(?:[ \t\r]*\n)+[ \t]*\\par(?:\{\})?[ \t]*(?:\r?\n[ \t]*)+/u.source;
-const blankLineGap=/(?:[ \t\r]*\n){2,}[ \t\r]*/u.source;
-export const paragraphGap=new RegExp('^(?:'+explicitParGap+'|'+blankLineGap+')$','u');
+// A CRLF is one terminator, even when the surrounding pattern backtracks.
+const sourceLineEnd = /(?:\r\n|\r(?!\n)|\n)/u.source;
+const explicitParCommand = /\\par(?:\{\})?/u.source;
+const explicitParGap = `(?:[ \t]*${sourceLineEnd})+[ \t]*${explicitParCommand}[ \t]*(?:${sourceLineEnd}[ \t]*)+`;
+const blankLineGap = `(?:[ \t]*${sourceLineEnd}){2,}[ \t]*`;
+export const paragraphGap = new RegExp(
+  "^(?:" + explicitParGap + "|" + blankLineGap + ")$",
+  "u",
+);
 
 const punctuationLigatures=new Map([['---','—'],['--','–'],['``','“'],["''","”"]]);
 const escapedProse=new Map([
@@ -11,8 +17,12 @@ const escapedProse=new Map([
   ['{}-{}','-'],
 ]);
 
-const explicitLineGap=/\\{2}\*?(?:\[[^\]\\{}%\r\n]*\])?(?:[ \t]*\r?\n[ \t]*)?/u.source;
-const plainDeleteBreak=new RegExp('('+explicitParGap+'|'+blankLineGap+'|'+explicitLineGap+')','u');
+const explicitLineCommand = /\\{2}\*?(?:\[[^\]\\{}%\r\n]*\])?/u.source;
+const explicitLineGap = `${explicitLineCommand}(?:[ \t]*${sourceLineEnd}[ \t]*)?`;
+const plainDeleteBreak = new RegExp(
+  "(" + explicitParGap + "|" + blankLineGap + "|" + explicitLineGap + ")",
+  "u",
+);
 
 export function buildPlainProjection(entry){
   const shown=entry.text.split('\n');

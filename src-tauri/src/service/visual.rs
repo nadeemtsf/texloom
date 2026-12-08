@@ -357,8 +357,25 @@ pub fn preview_edit_parameters(
     edits: &[LiteralEditRequest],
     spacing: &[SpacingEditRequest],
 ) -> Result<String> {
-    let text =
-        texloom_core::literal_text::apply(content, expected, document, &literal_edits(edits))?;
+    preview_edit_parameters_in_source(content, expected, document, edits, spacing, (content, 0))
+}
+
+fn preview_edit_parameters_in_source(
+    content: &str,
+    expected: &str,
+    document: &str,
+    edits: &[LiteralEditRequest],
+    spacing: &[SpacingEditRequest],
+    location: (&str, usize),
+) -> Result<String> {
+    let text = texloom_core::literal_text::apply_in_source(
+        content,
+        expected,
+        document,
+        &literal_edits(edits),
+        location.0,
+        location.1,
+    )?;
     let changes = spacing
         .iter()
         .map(|e| texloom_core::spacing::Edit {
@@ -366,7 +383,7 @@ pub fn preview_edit_parameters(
             value: e.value.clone(),
         })
         .collect::<Vec<_>>();
-    texloom_core::spacing::apply(&text, &text, document, &changes)
+    texloom_core::spacing::apply_after_literal_edit(content, &text, document, &changes)
 }
 
 #[derive(Serialize)]
@@ -628,8 +645,18 @@ pub(super) fn plan_direct_text_with_session(
             let RequiredProof::LiteralParagraphInsertion { range } = plan.required_proof() else {
                 return Err("Missing paragraph insertion proof range".into());
             };
+            let candidate = plan.candidate_source(session).map_err(fail)?;
+            let inserted = candidate
+                .get(range.clone())
+                .ok_or("Missing inserted paragraph")?;
+            texloom_core::literal_text::validate_generated_inline_commands(
+                document,
+                source,
+                range.start,
+                [inserted],
+            )?;
             source_patch = Some(plan.source_patch());
-            (plan.candidate_source(session).map_err(fail)?.into(), range.clone(), None)
+            (candidate.into(), range.clone(), None)
         }
         "join_bullet_items" if request.plain && request.literal_edits.is_none() && request.spacing_edits.is_none() => {
             let [start, end] = request.selection.ok_or("Select two adjacent bullet items")?;
@@ -692,6 +719,16 @@ pub(super) fn plan_direct_text_with_session(
             if request.content.as_deref() != Some(edit.visible.as_str()) {
                 return Err("The resulting text does not match the selected edit.".into());
             }
+            let inserted = edit
+                .source
+                .get(edit.replacement.clone())
+                .ok_or("Missing inline replacement")?;
+            texloom_core::literal_text::validate_generated_inline_commands(
+                document,
+                source,
+                selection.start,
+                [inserted],
+            )?;
             exact_range_crosses_line_boundary = edit.crosses_line_boundary && edit.split_offsets.is_none();
             if let Some((left, right)) = edit.split_offsets {
                 split_ranges = Some((edit.after.start..left, right..edit.after.end));
@@ -734,11 +771,25 @@ pub(super) fn plan_direct_text_with_session(
             heading = flow.heading;
             list_item = flow.list_item;
             continuation = Some(range.clone());
-            numbered_continuation = texloom_core::inline_flow::is_editable_numbered_tail(source, &flow);
-            let (updated, body) = texloom_core::inline_flow::insert_inline_continuation(
-                source, &flow, request.content.as_deref().ok_or("Type the new paragraph or item.")?,
-            )?;
-            (updated, body, Some(mark_inline_flow(request, source, range, heading, list_item)?))
+            numbered_continuation =
+                texloom_core::inline_flow::is_editable_numbered_tail(source, &flow);
+            let (updated, body) =
+                texloom_core::inline_flow::insert_inline_continuation_in_document(
+                    source,
+                    document,
+                    &flow,
+                    request
+                        .content
+                        .as_deref()
+                        .ok_or("Type the new paragraph or item.")?,
+                )?;
+            (
+                updated,
+                body,
+                Some(mark_inline_flow(
+                    request, source, range, heading, list_item,
+                )?),
+            )
         }
         "edit_plain_flow" | "split_bullet_item" | "insert_inline_soft_break" if request.plain
             && request.literal_edits.is_none() && request.spacing_edits.is_none() =>
@@ -764,17 +815,31 @@ pub(super) fn plan_direct_text_with_session(
                 flow
             };
             let (updated, new_range) = match (&request.inline_format, request.content.as_deref()) {
-                (None, Some(draft)) if request.action == "split_bullet_item" =>
-                    texloom_core::inline_flow::split_inline_bullet(source, &flow, draft)?,
-                (None, Some(draft)) if request.action == "insert_inline_soft_break" =>
-                    texloom_core::inline_flow::insert_inline_soft_break(source, &flow, draft)?,
-                (None, Some(draft)) => texloom_core::inline_flow::edit_inline_flow(source, &flow, draft)?,
+                (None, Some(draft)) if request.action == "split_bullet_item" => {
+                    texloom_core::inline_flow::split_inline_bullet_in_document(
+                        source, document, &flow, draft,
+                    )?
+                }
+                (None, Some(draft)) if request.action == "insert_inline_soft_break" => {
+                    texloom_core::inline_flow::insert_inline_soft_break_in_document(
+                        source, document, &flow, draft,
+                    )?
+                }
+                (None, Some(draft)) => texloom_core::inline_flow::edit_inline_flow_in_document(
+                    source, document, &flow, draft,
+                )?,
                 (Some(format), None) => {
                     let visible = EditorProjection::new(&flow.text);
                     let selection = visible.source_offset(format.start).map_err(fail)?
                         ..visible.source_offset(format.end).map_err(fail)?;
                     let (updated, updated_range, rule) =
-                        texloom_core::inline_flow::plan_inline_format(source, &flow, selection, format.style.as_str())?;
+                        texloom_core::inline_flow::plan_inline_format_in_document(
+                            source,
+                            document,
+                            &flow,
+                            selection,
+                            format.style.as_str(),
+                        )?;
                     underline = rule.map(|rule| (rule, range.clone()));
                     (updated, updated_range)
                 }
@@ -824,14 +889,21 @@ pub(super) fn plan_direct_text_with_session(
                 (updated, range, Some(before_probe))
             } else {
                 let replacement = match request.content.as_deref() {
-                    None => preview_edit_parameters(
+                    None => preview_edit_parameters_in_source(
                         expected, expected, document,
                         request.literal_edits.as_deref().unwrap_or(&[]),
                         request.spacing_edits.as_deref().unwrap_or(&[]),
+                        (source, range.start),
                     )?,
                     Some(text) if request.literal_edits.is_none() && request.spacing_edits.is_none() => {
                         if request.plain {
-                            texloom_core::replace_plain_text(expected, text, document)?
+                            texloom_core::replace_plain_text_in_source(
+                                expected,
+                                text,
+                                document,
+                                source,
+                                range.start,
+                            )?
                         } else {
                             text.to_owned()
                         }
@@ -1017,6 +1089,7 @@ pub fn plan_object_edit(mut request: ObjectEditRequest) -> Result<ObjectPlan> {
                     sources, object_id: request.id, file: request.file, operation: request.action,
                 });
             }
+            let content_start = range.start;
             let wrapped = texloom_core::wrap_text_object(
                 source,
                 range,
@@ -1030,12 +1103,13 @@ pub fn plan_object_edit(mut request: ObjectEditRequest) -> Result<ObjectPlan> {
                     .expected
                     .as_deref()
                     .ok_or("Missing expected content")?;
-                let updated = preview_edit_parameters(
+                let updated = preview_edit_parameters_in_source(
                     content,
                     content,
                     document,
                     request.literal_edits.as_deref().unwrap_or(&[]),
                     request.spacing_edits.as_deref().unwrap_or(&[]),
+                    (source, content_start),
                 )?;
                 texloom_core::update_text_object(
                     &wrapped,
@@ -1051,7 +1125,13 @@ pub fn plan_object_edit(mut request: ObjectEditRequest) -> Result<ObjectPlan> {
                     .find(|o| o.id == request.id)
                     .ok_or("Object is missing")?;
                 let content = if request.plain {
-                    texloom_core::replace_plain_text(&object.content, value, document)?
+                    texloom_core::replace_plain_text_in_source(
+                        &object.content,
+                        value,
+                        document,
+                        source,
+                        content_start,
+                    )?
                 } else {
                     value.into()
                 };
@@ -1081,7 +1161,7 @@ pub fn plan_object_edit(mut request: ObjectEditRequest) -> Result<ObjectPlan> {
                     .into_iter()
                     .find(|o| o.id == request.id)
                     .ok_or("Object is missing")?;
-                let updated = preview_edit_parameters(
+                let updated = preview_edit_parameters_in_source(
                     &object.content,
                     request
                         .expected
@@ -1090,6 +1170,7 @@ pub fn plan_object_edit(mut request: ObjectEditRequest) -> Result<ObjectPlan> {
                     document,
                     request.literal_edits.as_deref().unwrap_or(&[]),
                     request.spacing_edits.as_deref().unwrap_or(&[]),
+                    (source, object.arguments[3].start),
                 )?;
                 let mut source = source.clone();
                 source.replace_range(object.arguments[3].clone(), &updated);
@@ -1104,7 +1185,13 @@ pub fn plan_object_edit(mut request: ObjectEditRequest) -> Result<ObjectPlan> {
                         .into_iter()
                         .find(|o| o.id == request.id)
                         .ok_or("Object is missing")?;
-                    texloom_core::replace_plain_text(&object.content, value, document)?
+                    texloom_core::replace_plain_text_in_source(
+                        &object.content,
+                        value,
+                        document,
+                        source,
+                        object.arguments[3].start,
+                    )?
                 } else {
                     value.into()
                 };
