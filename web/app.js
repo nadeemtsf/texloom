@@ -1982,7 +1982,7 @@ function openInlineEdit(line, page, x, { extend = false, drag = false, word = fa
     const surface = new InlineSurface(node);
     context = { entry, surface, error: '', composing: false };
     inlineSessions.add(context);
-    surface.initialize(entry, state.view.scale);
+    surface.initialize(entry);
     surface.position(page, entry, state.view.scale, surfaceElements.scroller);
     const ownsInput = () => inlineSessions.has(context) && document.activeElement === node;
     let compositionEndNeedsBlur = false, finalCompositionText = null, sameHostCompositionInput = null;
@@ -2001,7 +2001,7 @@ function openInlineEdit(line, page, x, { extend = false, drag = false, word = fa
     };
     const restoreVirtualDraft = () => {
       const { page, scale } = surface, { entry, lastSelection } = context;
-      surface.initialize(entry, scale);
+      surface.initialize(entry);
       surface.position(page, entry, scale, surfaceElements.scroller);
       if (lastSelection && document.activeElement === node)
         surface.select(lastSelection.head, surface.rowAt(lastSelection.head), lastSelection.anchor);
@@ -2629,7 +2629,7 @@ function inlineContinuation(entry) {
 function restoreUnchangedInlineSurface(context, selection) {
   clearTimeout(context.timer); context.timer = null;
   const { surface, entry } = context, { page, scale } = surface;
-  surface.initialize(entry, scale);
+  surface.initialize(entry);
   surface.position(page, entry, scale, surfaceElements.scroller);
   surface.select(selection.head, surface.rowAt(selection.head), selection.anchor);
   surface.drawSelection();

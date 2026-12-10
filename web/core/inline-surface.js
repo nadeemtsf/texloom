@@ -140,8 +140,11 @@ export class InlineSurface {
     const head=this.textPosition(offset),start=anchor===offset?head:this.textPosition(anchor);
     selection.setBaseAndExtent(...start,...head);
   }
-  initialize(entry,scale) {
+  initialize(entry) {
     const node=this.element,fragment=document.createDocumentFragment(),rows=entry.rows;
+    // position() scales the host's first line height. Relative values keep the
+    // current DOM draft, including its selection, aligned when zoom changes.
+    const relativeLength = points => `${points / rows[0].line.height}em`;
     const left=Math.min(...rows.map(r=>r.line.x));
     const rtl=rows.every(row=>isRTLLine(row.line));
     const right=rtl?Math.max(...rows.map(r=>r.line.x+r.line.width)):0;
@@ -159,16 +162,16 @@ export class InlineSurface {
     if(entry.bidiLayout){
       const run=rows[0].line.runs[0];
       block.style.fontFamily=JSON.stringify(run.font)+', Arial, serif';
-      block.style.fontSize=run.size*scale+'px';
+      block.style.fontSize=relativeLength(run.size);
     }
     for(const [i,row] of (entry.multiPage||entry.readOnly||entry.bidiLayout?[]:rows).entries()){
       literal(row.start);
       if(!block.hasChildNodes()){
         const indent=rtl?right-row.line.x-row.line.width:row.line.x-left;
-        block.style.textIndent=indent*scale+'px';
+        block.style.textIndent=relativeLength(indent);
         if(i){
           const previous=rows[i-1].line;
-          block.style.paddingTop=Math.max(0,(row.line.y-previous.y-previous.height*1.2)*scale)+'px';
+          block.style.paddingTop=relativeLength(Math.max(0,row.line.y-previous.y-previous.height*1.2));
         }
       }
       let column=0;
@@ -178,7 +181,7 @@ export class InlineSurface {
         const span=document.createElement('span');
         span.textContent=entry.text.slice(cursor,end);cursor=end;
         span.style.fontFamily=run.font?JSON.stringify(run.font)+', serif':'serif';
-        span.style.fontSize=run.size*scale+'px';
+        span.style.fontSize=relativeLength(run.size);
         block.append(span);column+=(run.text??row.line.text).length;
       }
     }
@@ -353,7 +356,7 @@ export class InlineSurface {
       offset:selection.head,row:this.rowAt(selection.head),affinity}):null;
     this.preferredRow=entry.rows[Math.min(Math.max(0,oldIndex),entry.rows.length-1)];
     if(reset){
-      this.initialize(entry,scale);
+      this.initialize(entry);
       if(selection){
         // When a stop belongs to both rows, keep its side of the wrap.
         const onRow=row=>row.start<=selection.head&&selection.head<=row.end;

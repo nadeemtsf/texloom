@@ -42,7 +42,7 @@ function reflowSurface(value, oldRows, selection, preferredRow=oldRows[0]){
  surface.entry={rows:oldRows};
  surface.preferredRow=preferredRow;
  surface.verticalX=42;
- surface.initialize=(entry,scale)=>saved.push(['initialize',entry,scale]);
+ surface.initialize = (entry) => saved.push(['initialize', entry]);
  surface.position=(page,entry)=>{surface.entry=entry;surface.page=page};
  surface.select=(head,row,anchor,column)=>saved.push(['select',head,row,anchor,column]);
  surface.drawSelection=()=>{};
@@ -57,7 +57,10 @@ test('after reflow, a reversed selection follows its logical offsets to the new 
  const activeRow=surface.adoptPage(nextPage,entry,1.25,{});
  assert.equal(surface.page,nextPage);
  assert.equal(activeRow,rows[1]);
- assert.deepEqual(saved,[['initialize',entry,1.25],['select',5,rows[1],10,42]]);
+ assert.deepEqual(saved, [
+   ['initialize', entry],
+   ['select', 5, rows[1], 10, 42],
+ ]);
 });
 
 test('after rebuilding, a caret at a shared wrap stop keeps its trailing affinity',()=>{
