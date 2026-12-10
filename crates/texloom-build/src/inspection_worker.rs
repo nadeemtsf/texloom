@@ -272,6 +272,8 @@ struct PageView {
     annotations: usize,
     #[serde(default)]
     links: Option<Vec<String>>,
+    #[serde(default)]
+    link_targets: Option<Vec<String>>,
 }
 #[derive(Deserialize)]
 struct GlyphView {
@@ -369,11 +371,17 @@ pub struct CheckedInspection<P = Vec<u8>> {
     pub page_total: usize,
     pub target_instances: usize,
     pub links: Vec<Vec<String>>,
+    pub link_targets: Option<Vec<String>>,
     pub outline_sha256: Option<String>,
     pub underline_rule: Option<Graphic>,
     pub underline_without_rule_sha256: Option<String>,
     pub existing_underline_rules: Vec<Option<Graphic>>,
     _workspace: Workspace,
+}
+
+struct InspectionNavigation {
+    outline_sha256: Option<String>,
+    link_targets: Option<Vec<String>>,
 }
 impl Worker {
     /// `program_sha256` must originate from a trusted packaged manifest.
@@ -530,7 +538,7 @@ impl Worker {
             });
         }
         let reply: Reply = serde_json::from_str(output.text.trim()).map_err(fail)?;
-        let (view,page_total,target_instances,links,underline_rule,underline_without_rule_sha256,existing_underline_rules,outline_sha256) = read_receipt_with_underline(
+        let (view,page_total,target_instances,links,underline_rule,underline_without_rule_sha256,existing_underline_rules,navigation) = read_receipt_with_underline(
             &workspace,
             &reply,
             request_id,
@@ -557,10 +565,11 @@ impl Worker {
             page_total,
             target_instances,
             links,
+            link_targets: navigation.link_targets,
             underline_rule,
             underline_without_rule_sha256,
             existing_underline_rules,
-            outline_sha256,
+            outline_sha256: navigation.outline_sha256,
             _workspace: workspace,
         })
     }
@@ -583,7 +592,7 @@ fn read_receipt_for_request<P: RasterPayload>(workspace:&Workspace,reply:&Reply,
     Ok((view,total,instances,links))
 }
 
-fn read_receipt_with_underline<P: RasterPayload>(workspace:&Workspace,reply:&Reply,id:&str,request_sha:&str,pdf_sha:&str,marker:Option<&str>,translation:Option<[f64;2]>,window:Option<[usize;2]>,underline_marker:Option<&str>,existing_underlines:&[&str],cancel:&Cancellation)->Result<(Inspection<P>,usize,usize,Vec<Vec<String>>,Option<Graphic>,Option<String>,Vec<Option<Graphic>>,Option<String>)>{
+fn read_receipt_with_underline<P: RasterPayload>(workspace:&Workspace,reply:&Reply,id:&str,request_sha:&str,pdf_sha:&str,marker:Option<&str>,translation:Option<[f64;2]>,window:Option<[usize;2]>,underline_marker:Option<&str>,existing_underlines:&[&str],cancel:&Cancellation)->Result<(Inspection<P>,usize,usize,Vec<Vec<String>>,Option<Graphic>,Option<String>,Vec<Option<Graphic>>,InspectionNavigation)>{
     cancel.check()?;
     require(
         reply.schema == PROTOCOL
@@ -689,6 +698,23 @@ fn read_receipt_with_underline<P: RasterPayload>(workspace:&Workspace,reply:&Rep
             Ok(links.clone())
         }).collect::<Result<Vec<_>>>()?
     }else{Vec::new()};
+    let mut link_targets = window.map(|_| Vec::new());
+    if window.is_some() {
+        for page in &raw.pages {
+            if let Some(targets) = &page.link_targets {
+                require(
+                    targets.len() == page.annotations
+                        && targets.iter().all(|target| hash_string(target)),
+                    "Invalid PDF link target evidence",
+                )?;
+                if let Some(checked) = &mut link_targets {
+                    checked.extend(targets.iter().cloned());
+                }
+            } else if page.annotations > 0 {
+                link_targets = None;
+            }
+        }
+    }
     let pages = raw
         .pages
         .into_iter()
@@ -776,7 +802,11 @@ fn read_receipt_with_underline<P: RasterPayload>(workspace:&Workspace,reply:&Rep
     let existing_underline_rules = existing.into_iter()
         .map(|rule| rule.graphic_index.map(verified_rule).transpose())
         .collect::<Result<Vec<_>>>()?;
-    Ok((view,page_total,target_instances,links,underline_rule,underline_without_rule_sha256,existing_underline_rules,raw.outline_sha256))
+    let navigation = InspectionNavigation {
+        outline_sha256: raw.outline_sha256,
+        link_targets,
+    };
+    Ok((view,page_total,target_instances,links,underline_rule,underline_without_rule_sha256,existing_underline_rules,navigation))
 }
 
 #[cfg(test)]

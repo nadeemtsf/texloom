@@ -49,7 +49,7 @@ pub(super) fn signatures(
     document: Handle,
     page: Handle,
     count: i32,
-) -> Result<Vec<String>> {
+) -> Result<Vec<(String, String)>> {
     (0..count)
         .map(|index| {
             let annot = api.own(
@@ -110,10 +110,13 @@ pub(super) fn signatures(
                 }
             };
             let flags = unsafe { (api.FPDFAnnot_GetFlags)(annot.raw) };
-            Ok(digest(
-                &serde_json::to_vec(&(bounds, flags, kind, destination))
-                    .map_err(|error| error.to_string())?,
-            ))
+            let positioned = serde_json::to_vec(&(bounds, flags, kind, &destination))
+                .map_err(|error| error.to_string())?;
+            // Reflow can move the annotation rectangle. Its action and
+            // resolved destination must still agree with the original PDF.
+            let target = serde_json::to_vec(&(flags, kind, &destination))
+                .map_err(|error| error.to_string())?;
+            Ok((digest(&positioned), digest(&target)))
         })
         .collect()
 }

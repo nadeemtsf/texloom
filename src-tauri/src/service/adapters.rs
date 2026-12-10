@@ -1,4 +1,5 @@
 use super::*;
+use texloom_core::adapters::ParameterEffect;
 
 #[derive(Serialize)]
 #[cfg_attr(feature = "typegen", derive(ts_rs::TS))]
@@ -97,7 +98,7 @@ pub fn plan(request: AdapterRequest) -> Result<AdapterPlan> {
     plan_with_policy(request).map(|(plan, _)| plan)
 }
 
-pub(super) fn plan_with_policy(request: AdapterRequest) -> Result<(AdapterPlan, bool)> {
+pub(super) fn plan_with_policy(request: AdapterRequest) -> Result<(AdapterPlan, ParameterEffect)> {
     relative(&request.file)?;
     relative(&request.main)?;
     let source = request
@@ -108,7 +109,7 @@ pub(super) fn plan_with_policy(request: AdapterRequest) -> Result<(AdapterPlan, 
         .sources
         .get(&request.main)
         .ok_or("The main source is missing")?;
-    let (updated, paragraph_spacing) = if request.key == "insert_image" {
+    let (updated, effect) = if request.key == "insert_image" {
         if request.control.is_some() {
             return Err("Image insertion requires a source cursor".into());
         }
@@ -123,7 +124,7 @@ pub(super) fn plan_with_policy(request: AdapterRequest) -> Result<(AdapterPlan, 
                 projection.source_offset(end).map_err(fail)?,
                 &request.value,
             )?,
-            false,
+            ParameterEffect::Layout,
         )
     } else if request.key == "style" {
         if request.control.is_some() {
@@ -141,13 +142,13 @@ pub(super) fn plan_with_policy(request: AdapterRequest) -> Result<(AdapterPlan, 
                 range,
                 &request.value,
             )?,
-            false,
+            ParameterEffect::Layout,
         )
     } else {
         if request.selection.is_some() {
             return Err("Parameter changes do not accept replacement ranges".into());
         }
-        texloom_core::adapters::apply_project(
+        texloom_core::adapters::apply_project_with_effect(
             &request.sources,
             &request.main,
             &request.file,
@@ -170,6 +171,6 @@ pub(super) fn plan_with_policy(request: AdapterRequest) -> Result<(AdapterPlan, 
             sources,
             file: request.file,
         },
-        paragraph_spacing,
+        effect,
     ))
 }
