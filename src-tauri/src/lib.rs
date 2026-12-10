@@ -323,10 +323,10 @@ async fn document_history(
     project_id: String,
     revision: u64,
     redo: bool,
-) -> Result<DocumentSnapshot, String> {
+) -> Result<document_protocol::DocumentHistoryReply, String> {
     let request = document_protocol::HistoryRequest { project_id, revision, redo };
     let backend = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || backend.document_history(&request.project_id, request.revision, request.redo)).await.map_err(|e|e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || backend.document_history_reply(&request.project_id, request.revision, request.redo)).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
 async fn document_prepare(

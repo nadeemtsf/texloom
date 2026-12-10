@@ -54,6 +54,18 @@ pub struct HistoryRequest {
     pub revision: u64,
     pub redo: bool,
 }
+#[derive(Serialize)]
+#[serde(untagged)]
+#[cfg_attr(feature = "typegen", derive(ts_rs::TS))]
+pub enum DocumentHistoryReply {
+    Plain(crate::service::DocumentSnapshot),
+    Visual {
+        snapshot: crate::service::DocumentSnapshot,
+        #[cfg_attr(feature = "typegen", ts(type = "number"))]
+        visual_entry_revision: u64,
+    },
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[cfg_attr(feature = "typegen", derive(ts_rs::TS))]

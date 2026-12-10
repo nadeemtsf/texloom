@@ -32,6 +32,8 @@ export type ProfileRequest = { projectId: string, revision: number, main: string
 
 export type HistoryRequest = { projectId: string, revision: number, redo: boolean, };
 
+export type DocumentHistoryReply = DocumentSnapshot | { snapshot: DocumentSnapshot, visual_entry_revision: number, };
+
 export type CommitRequest = { projectId: string, token: string, buildId: string, historySelection?: VisualSelectionRequest, };
 
 export type CommitStatusRequest = { projectId: string, token: string, buildId: string, };
@@ -233,7 +235,7 @@ export interface DocumentReplies {
   document_edit: SourceEditReply;
   document_selection: SelectionReply;
   document_profile: DocumentSnapshot;
-  document_history: DocumentSnapshot;
+  document_history: DocumentHistoryReply;
   document_commit: DocumentSnapshot;
   document_commit_status: VisualCommitStatus;
   save_document: RecoveryReply;

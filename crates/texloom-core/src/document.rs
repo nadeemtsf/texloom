@@ -431,6 +431,14 @@ impl Session {
         }
     }
 
+    /// Identify the canvas entry that the next history action would traverse.
+    /// Canvas entries do not coalesce, so their commit revisions stay stable.
+    pub fn next_visual_history_revision(&self, redo: bool) -> Option<Revision> {
+        let index = if redo { self.cursor } else { self.cursor.checked_sub(1)? };
+        self.history.get(index).filter(|entry| entry.origin == Origin::Canvas)
+            .map(|entry| entry.last_revision)
+    }
+
     /// Undo is a new revision. An outstanding visual candidate remains stale even
     /// if undo happens to restore exactly the bytes it originally captured.
     pub fn undo(&mut self) -> EditResult<bool> {

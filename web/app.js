@@ -29,7 +29,7 @@ import { validateSelectionProbe } from './core/selection-proof.js';
 import { bidiCaretAtX, bidiRangeEdge, moveBidiCaret } from './core/bidi-geometry.js';
 import { bindBidiPage, buildInlineIndex, findBidiCandidates, findInlineFlow, findSplitBullet, insertedAtInlineChange, isRTLLine, adjacentBulletJoin } from './core/inline-text.js';
 import { InlineSurface, inlineSelectionMark } from './core/inline-surface.js';
-import { currentRangeCaret, exactPdfParagraph, exactPdfParagraphSplit, extendPlainParagraphDelete, generatedSourceUseAtRow, inlineRangeParts, literalPdfHistoryRange, moveRangeHead, moveRangeRow, moveRangeWord, planAdjacentPdfDelete, planPlainParagraphChange, planPlainParagraphDelete, rangePointAtRow, reprojectRangePoint, sourceCaretForPdfPoint, tailPdfParagraph } from './core/inline-range.js';
+import {currentRangeCaret,exactPdfParagraph,exactPdfParagraphSplit,extendPlainParagraphDelete,generatedSourceUseAtRow,inlineRangeParts,literalPdfHistoryRange,moveRangeHead,moveRangeRow,moveRangeWord,planAdjacentPdfDelete,planPlainParagraphChange,planPlainParagraphDelete,rangePointAtRow,provenBidiCaret,reprojectRangePoint,restoreProvenBidiCaret,sourceCaretForPdfPoint,tailPdfParagraph} from './core/inline-range.js';
 import { createWorkspaceInvoke } from './core/workspace-protocol.js';
 import { ProjectControls, renderProjectRecents } from './core/project-controls.js';
 import { HomeLauncher } from './core/home-launcher.js';
@@ -96,6 +96,7 @@ const state = {
   busy: false, pending: false, compileFeedback: null, previewZooming: false, zoom: 0, mode: 'inline', compileTimer: null, renderSerial: 0, renderAbort: null, dialog: null, compileApproved: false
 };
 let inlineEditContext = null, inlineTransaction = null, pdfTextRange = null, pdfHistorySelection = null;
+const pdfHistoryCarets=new WeakMap();
 let inlineSessions = new Set();
 let sourceCompositionEpoch = 0;
 const projectSessions = new ProjectSessions();
@@ -1297,6 +1298,7 @@ async function commitSources(
     trace = null,
     historySelection,
     historyDestination = null,
+    historyCaret = null,
   } = {},
 ) {
   if (!fresh() || sessionIdentity(state) !== expectedIdentity || state.result.build_id !== baselineBuildId) {
@@ -1312,6 +1314,13 @@ async function commitSources(
     client.snapshot.revision === baseRevision && state.result?.build_id === baselineBuildId ?
     sessionIdentity(state) : null;
   let nativeCandidate = null, prepared = null, committed = false, commitAttempted = false;
+  const rememberCommittedCaret = snapshot => {
+    if (snapshot.revision > baseRevision &&
+      snapshot.revision === nativeCandidate?.revision &&
+      samePdfHistorySelection(historyCaret?.selection, historySelection)) {
+      rememberPdfHistoryCaret(client, snapshot.revision, 'before', historyCaret);
+    }
+  };
   state.busy = true; state.cancelRequested = false; clearTimeout(state.compileTimer); updateControls();
   try {
     nativeCandidate = await client.prepare(sources, baselineBuildId, operation);
@@ -1343,8 +1352,9 @@ async function commitSources(
     }
     if (getIdentity() !== expectedIdentity) throw new StaleCandidate();
     commitAttempted = true;
-    await client.commit(nativeCandidate.token, candidate.result.build_id, history);
+    const snapshot = await client.commit(nativeCandidate.token, candidate.result.build_id, history);
     committed = true;
+    rememberCommittedCaret(snapshot);
     trace?.mark('native-committed');
     state.file = file; state.lastHistory = 0; syncEditor();
     publishPrepared(prepared, candidate.result, { preserveAnchor: inlinePublicationKinds.has(policy?.kind) }); prepared = null;
@@ -1355,7 +1365,10 @@ async function commitSources(
     const acknowledged = committed || commitAttempted && nativeCandidate && client.snapshot.revision > baseRevision &&
       client.snapshot.revision === nativeCandidate.revision && sameSources(client.snapshot.sources, sources);
     if (acknowledged) {
-      if (!committed) trace?.mark('native-committed');
+      if (!committed) {
+        trace?.mark('native-committed');
+        rememberCommittedCaret(client.snapshot);
+      }
       try { acceptDocument(client.snapshot) } catch { }
       state.file = Object.hasOwn(state.sources, file) ? file : state.project.main; state.lastHistory = 0;
       state.compiled = -1;
@@ -1397,7 +1410,7 @@ async function commitSources(
     }
   }
 }
-async function textOperation(selection, { dx, dy, content, literalEdits, spacingEdits, plain = false, detach = false, inlinePolicy = null, inlineFormat = null, historySelection, historyDestination = null } = {}, trace = diagnostics.begin('text-edit')) {
+async function textOperation(selection,{dx,dy,content,literalEdits,spacingEdits,plain=false,detach=false,inlinePolicy=null,inlineFormat=null,historySelection,historyDestination=null,historyCaret=null}={},trace=diagnostics.begin('text-edit')){
   if (!fresh()) { trace?.finish('refused'); return toast('Compile the current source before changing the canvas.') }
   if (selection.kind === 'source' && state.sources[selection.file] !== selection.expected_source) { trace?.finish('stale'); return toast('That source selection changed. Select it again.') }
   const identity = sessionIdentity(state);
@@ -1496,7 +1509,7 @@ async function textOperation(selection, { dx, dy, content, literalEdits, spacing
     }
     const ok = await commitSources(plan.sources, {
       file: plan.file, expectedIdentity: identity, baselineBuildId,
-      operation, trace, policy, historySelection, historyDestination
+      operation, trace, policy, historySelection, historyDestination, historyCaret
     });
     accepted = !!ok;
     if (ok && !detach && !direct) canvas.selectObject(id, { record: false });
@@ -1779,6 +1792,8 @@ async function undo(redo = false) {
   pdfHistorySelection?.controller.abort();
   pdfHistorySelection = null;
   const restore = inlineEditContext && document.activeElement === inlineEditContext.surface.element && $('auto').checked;
+  const departureClient=state.client,departureRevision=state.revision;
+  const departing=restore&&hasCurrentPdfCaret()?capturePdfHistoryCaret(inlineEditContext):null;
   const controller = restore ? new AbortController() : null;
   if (controller) {
     const cancel = () => controller.abort(), signal = controller.signal;
@@ -1807,11 +1822,21 @@ async function undo(redo = false) {
       });
       state.suppress = true; editor.setSelections(selections); state.suppress = false;
       editor.revealPositionInCenter(model.getPositionAt(snapshot.selection.head));
-      if (controller && !controller.signal.aborted && !snapshot.selection.secondary?.length)
+      if (controller && !controller.signal.aborted && !snapshot.selection.secondary?.length) {
+        const revision = snapshot.visualEntryRevision;
+        if (departureClient === state.client && snapshot.revision === departureRevision + 1) {
+          rememberPdfHistoryCaret(state.client, revision, redo ? 'before' : 'after', departing);
+        }
+        const remembered = pdfHistoryCarets.get(state.client)?.get(revision)?.[redo ? 'after' : 'before'];
         pdfHistorySelection = {
-          controller, source: snapshot.selection, identity: sessionIdentity(state),
-          client: state.client, focus: document.activeElement
+          controller,
+          source: snapshot.selection,
+          identity: sessionIdentity(state),
+          client: state.client,
+          focus: document.activeElement,
+          proof: samePdfHistorySelection(remembered?.selection, snapshot.selection) ? remembered.proof : null,
         };
+      }
     }
   } catch (error) { syncFailed(error) } finally {
     if (pdfHistorySelection?.controller !== controller) controller?.abort();
@@ -1830,7 +1855,10 @@ async function restorePdfHistorySelection() {
     const { inlineIndex: index } = view;
     const saved = literalPdfHistoryRange(index, restore.source);
     if (!saved) return;
-    const head = reprojectRangePoint(index, saved.head), anchor = reprojectRangePoint(index, saved.anchor);
+    const head = restore.proof
+      ? restoreProvenBidiCaret(index, saved.head, restore.proof)
+      : reprojectRangePoint(index, saved.head);
+    const anchor = reprojectRangePoint(index, saved.anchor);
     if (!anchor || !head) return;
     const page = head.row.line.page ?? head.entry.page;
     if (view.lazy) await view.ensurePage(page);
@@ -2258,9 +2286,29 @@ function pdfSourceSelection(entry, selection) {
   return anchor && head ? { file: entry.file, anchor: anchor.position, head: head.position } : null;
 }
 function collapsedSelection(offset) { return { anchor: offset, head: offset } }
+function samePdfHistorySelection(a,b){
+  return !!(a&&b&&!b.secondary?.length&&a.file===b.file&&a.anchor===b.anchor&&a.head===b.head);
+}
+function rememberPdfHistoryCaret(client,revision,side,caret){
+  if(revision===undefined||!caret)return;
+  let history=pdfHistoryCarets.get(client);
+  if(!history){history=new Map();pdfHistoryCarets.set(client,history)}
+  const entry=history.get(revision)??{};
+  if(entry[side]&&!samePdfHistorySelection(entry[side].selection,caret.selection))return;
+  entry[side]=caret;
+  history.set(revision,entry);
+  if(history.size>120)history.delete(history.keys().next().value);
+}
+function capturePdfHistoryCaret({entry,surface},selection=surface.selection,source=pdfSourceSelection(entry,selection)){
+  if(!source)return null;
+  const {head}=selection;
+  const proof=provenBidiCaret(state.view?.inlineIndex,{entry,offset:head,row:surface.rowAt(head),affinity:surface.affinityAt(head)});
+  return proof?{selection:source,proof}:null;
+}
 function capturePdfDraftSelection(context, selection = context.surface.selection) {
   if (!selection || inlineDirty(context) || context.inFlight) return;
-  context.historyBefore = { entry: context.entry, selection: pdfSourceSelection(context.entry, selection) };
+  const source=pdfSourceSelection(context.entry,selection);
+  context.historyBefore={entry:context.entry,selection:source,caret:capturePdfHistoryCaret(context,selection,source)};
 }
 function selectedInlineText(context) {
   const selection = context.surface.selection;
@@ -3221,6 +3269,7 @@ async function flushInlineEdit(context, format = null, { automatic = false, spli
     format ? pdfSourceSelection(entry, latestSelection) :
       context.historyBefore?.entry === entry ? context.historyBefore.selection : null;
   const historySelection = (paragraphSplit ?? exact)?.history ?? recorded;
+  const historyCaret=context.historyBefore?.entry===entry?context.historyBefore.caret:null;
   const afterSelection = latestSelection ? { anchor: latestSelection.anchor, head: latestSelection.head } : null;
   const historyDestination = view => {
     if (paragraphSplit || multilineReplacement) {
@@ -3243,7 +3292,7 @@ async function flushInlineEdit(context, format = null, { automatic = false, spli
   context.inFlight = true;
   inlineTransaction = (async () => {
     if (!await textOperation(continuation?.selection || paragraphSplit?.selection || exact?.selection || join?.selection || entry, {
-      content, plain: true, inlinePolicy: policy, inlineFormat: format, historySelection, historyDestination
+      content,plain:true,inlinePolicy:policy,inlineFormat:format,historySelection,historyDestination,historyCaret
     })) {
       if (!format) context.error = cut ? 'Text copied. The cut could not be verified. Your draft is still on the page.' :
         'Texloom could not verify this edit. Your draft is still on the page.';
