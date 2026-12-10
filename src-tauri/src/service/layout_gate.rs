@@ -4,6 +4,7 @@
 use super::*;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
+use texloom_core::adapters::ParameterEffect;
 use texloom_core::document::{intent::IntentPlan, Patch, Session};
 use texloom_build::{
     inspection_worker::{CheckedInspection, Worker},
@@ -212,7 +213,11 @@ pub(super) struct Plan {
 }
 enum Policy {
     Semantic,
+    TextStyle,
     ParagraphSpacing,
+    InsertRasterImage { asset: String },
+    InsertImage { asset: String },
+    ResizeRasterImage,
     RemoveImageReference,
     Move {
         marker: String,
@@ -232,6 +237,7 @@ enum Policy {
         intent: Box<IntentPlan>,
         original_order: Vec<String>,
         new_order: Vec<usize>,
+        starts_after_heading: bool,
         before_probe: Sources,
         after_probe: Sources,
     },
@@ -367,11 +373,27 @@ fn matching_probe_artifact(baseline: &Build, probe: &Build, sources: &Sources, m
 
 fn adapter_approval(request: super::AdapterRequest) -> Result<(Sources, Policy)> {
     let removes_image = request.key == "remove_image_reference";
-    let (plan, paragraph_spacing) = super::adapters::plan_with_policy(request)?;
-    let policy = if paragraph_spacing {
+    let styles_text = request.key == "style";
+    let inserted_asset = (request.key == "insert_image").then(|| request.value.clone());
+    let (plan, effect) = super::adapters::plan_with_policy(request)?;
+    let policy = if effect == ParameterEffect::ParagraphSpacing {
         Policy::ParagraphSpacing
+    } else if effect == ParameterEffect::LocalRasterResize {
+        Policy::ResizeRasterImage
     } else if removes_image {
         Policy::RemoveImageReference
+    } else if let Some(asset) = inserted_asset {
+        let raster = Path::new(&asset).extension().and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                ["png", "jpg", "jpeg"].iter().any(|format| extension.eq_ignore_ascii_case(format))
+            });
+        if raster {
+            Policy::InsertRasterImage { asset }
+        } else {
+            Policy::InsertImage { asset }
+        }
+    } else if styles_text {
+        Policy::TextStyle
     } else {
         Policy::Semantic
     };
@@ -607,6 +629,7 @@ impl Plan {
                     (plan.sources, Policy::Reorder {
                         intent: Box::new(plan.intent),
                         original_order: plan.original_order, new_order: plan.new_order,
+                        starts_after_heading: plan.starts_after_heading,
                         before_probe: plan.before_probe, after_probe: plan.after_probe,
                     })
                 } else if matches!(request.action.as_str(), "replace_source" | "append_paragraph" | "move_source" | "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break" | "delete_plain_range" | "replace_plain_range" | "split_plain_paragraph" | "insert_inline_continuation") {
@@ -973,6 +996,16 @@ fn verify_text_reflow(old: &Inspection, new: &Inspection, expect_target: bool) -
     Ok(())
 }
 
+fn verify_single_page_reflow_order(before: &Inspection, after: &Inspection) -> Result<()> {
+    if before.pages.len() == 1
+        && after.pages.len() == 1
+        && !inspected_glyph_text(&before.glyphs, false).eq(inspected_glyph_text(&after.glyphs, false))
+    {
+        return Err("Surrounding text changed order during the text edit.".into());
+    }
+    Ok(())
+}
+
 type GraphicIdentity = (usize, i32, [u64; 4]);
 
 fn graphic_identity(graphic: &verification::Graphic, start: usize) -> GraphicIdentity {
@@ -1007,6 +1040,7 @@ fn require_retained_underlines(seen: &[bool]) -> Result<()> {
 struct InlineEvidence {
     outside: BTreeMap<String,usize>,
     outside_order: Option<[u8; 32]>,
+    link_target_order: Option<[u8; 32]>,
     first_target_order: Option<[u8; 32]>,
     target_pages: BTreeSet<usize>,
     graphics: usize,
@@ -1036,6 +1070,17 @@ fn record_outside_text(
     *outside.entry(text).or_default() += 1;
 }
 
+fn record_link_targets(
+    order: &mut Sha256,
+    inspection: &CheckedInspection<verification::RasterDigest>,
+) -> Result<()> {
+    let targets = inspection.link_targets.as_ref().ok_or("Missing PDF link target evidence.")?;
+    for target in targets {
+        order.update(target.as_bytes());
+    }
+    Ok(())
+}
+
 fn heading_window_fingerprint(
     ordinary: &CheckedInspection<verification::RasterDigest>,
     view: &Inspection<verification::RasterDigest>, start: usize,
@@ -1059,6 +1104,15 @@ fn heading_window_fingerprint(
 }
 
 impl InlineEvidence {
+    fn verify_outside_order(&self, after: &Self, required: bool) -> Result<()> {
+        match (self.outside_order, after.outside_order) {
+            (Some(before), Some(after)) if before == after => Ok(()),
+            (Some(_), Some(_)) => Err("Surrounding text changed order during the text edit.".into()),
+            _ if required => Err("Missing surrounding text order evidence.".into()),
+            _ => Ok(()),
+        }
+    }
+
     fn record_prefix_pages(
         &mut self,
         start: usize,
@@ -1145,24 +1199,75 @@ fn reorder_bounds(view: &Inspection) -> Result<(usize, f64, f64)> {
     }
     Ok((first.page, top, bottom))
 }
-fn verify_reorder_identity(before: &Inspection, after: &Inspection) -> Result<()> {
+fn verify_reorder_identity(
+    before: &Inspection,
+    after: &Inspection,
+    changes_heading_slot: bool,
+) -> Result<f64> {
     reflow(before, after)?;
-    let counts = |view: &Inspection| {
-        let mut counts = BTreeMap::new();
-        for glyph in view.glyphs.iter().filter(|glyph| glyph.target) {
-            *counts.entry(glyph.text.clone()).or_insert(0usize) += 1;
-        }
-        counts
-    };
-    if counts(before) != counts(after) || before.pages.len() != after.pages.len()
-        || before.pages.iter().zip(&after.pages).any(|(a,b)| {
-            a.width != b.width || a.height != b.height || a.annotations != 0 || b.annotations != 0
+    if !inspected_glyph_text(&before.glyphs, true).eq(inspected_glyph_text(&after.glyphs, true))
+        || before.pages.len() != after.pages.len()
+        || before.pages.iter().zip(&after.pages).any(|(old, new)| {
+            old.width != new.width
+                || old.height != new.height
+                || old.crop != new.crop
+                || old.rotation != new.rotation
+                || old.annotations != 0
+                || new.annotations != 0
         })
     {
         return Err("Reordering changed visible text or page structure".into());
     }
+    verification::verify_reordered_glyph_geometry(before, after, changes_heading_slot).map_err(fail)
+}
+
+fn verify_reorder_graphics(before: &Inspection, after: &Inspection) -> Result<()> {
+    let identities = |view: &Inspection| {
+        let mut graphics: Vec<_> = view.graphics.iter().map(|graphic| graphic_identity(graphic, 0)).collect();
+        graphics.sort_unstable();
+        graphics
+    };
+    if identities(before) != identities(after) {
+        return Err("Reordering changed the location or size of unrelated PDF paint".into());
+    }
     Ok(())
 }
+
+fn inspected_glyph_text(glyphs: &[verification::Glyph], target: bool) -> impl Iterator<Item = &str> {
+    glyphs
+        .iter()
+        .filter(move |glyph| glyph.target == target)
+        .map(|glyph| glyph.text.as_str())
+}
+
+fn merge_reorder_targets(
+    combined: &mut Option<Vec<verification::Glyph>>,
+    inspected: Vec<verification::Glyph>,
+) -> Result<()> {
+    let Some(combined) = combined.as_mut() else {
+        *combined = Some(inspected);
+        return Ok(());
+    };
+    if combined.len() != inspected.len() {
+        return Err("The paragraph inspections disagree on the PDF glyph sequence".into());
+    }
+
+    let geometry = |bounds: Rect| [bounds.x, bounds.y, bounds.width, bounds.height];
+    for (known, glyph) in combined.iter_mut().zip(inspected) {
+        if known.page != glyph.page
+            || known.text != glyph.text
+            || geometry(known.bounds) != geometry(glyph.bounds)
+        {
+            return Err("The paragraph inspections disagree on the PDF glyph sequence".into());
+        }
+        if known.target && glyph.target {
+            return Err("The marked paragraphs overlap in the PDF".into());
+        }
+        known.target |= glyph.target;
+    }
+    Ok(())
+}
+
 fn verify_reorder_order(order: impl IntoIterator<Item = (usize, f64, f64)>) -> Result<()> {
     let mut order = order.into_iter();
     let Some((page, _, mut bottom)) = order.next() else {
@@ -1189,6 +1294,13 @@ struct LayoutContentEvidence {
 fn removes_one_image(before: &BTreeMap<(i64, i64), usize>, after: &BTreeMap<(i64, i64), usize>) -> bool {
     before.values().sum::<usize>().checked_sub(1) == Some(after.values().sum())
         && after.iter().all(|(size, remaining)| before.get(size).is_some_and(|count| count >= remaining))
+}
+
+fn resizes_one_image(before: &BTreeMap<(i64, i64), usize>, after: &BTreeMap<(i64, i64), usize>) -> bool {
+    before.values().sum::<usize>() == after.values().sum::<usize>()
+        && before.iter().map(|(size, count)| {
+            count.saturating_sub(after.get(size).copied().unwrap_or_default())
+        }).sum::<usize>() == 1
 }
 
 impl Backend {
@@ -1377,6 +1489,53 @@ impl Backend {
         Ok(())
     }
 
+    fn verify_reflow_link_targets(
+        &self,
+        original: (&Build, &Inspection),
+        candidate: (&Build, &Inspection),
+        prefix: usize,
+        cancel: &Cancellation,
+    ) -> Result<()> {
+        const WINDOW_PAGES: usize = 4;
+        let order = |(build, view): (&Build, &Inspection)| -> Result<[u8; 32]> {
+            let trailing_pages = view.pages.get(prefix..).ok_or("Invalid reflow link page range")?;
+            let mut order = Sha256::new();
+            if trailing_pages.iter().all(|page| page.annotations == 0) {
+                return Ok(order.finalize().into());
+            }
+
+            build.receipt.verify()?;
+            let output = ".out/preview.pdf";
+            let pdf = build.directory.join(output);
+            let sha = &build.receipt.outputs.get(output).ok_or("PDF receipt is missing")?.sha256;
+            let verifier = self.verifier.as_ref().ok_or("Layout verification is unavailable in this build")?
+                .as_ref().map_err(Clone::clone)?;
+
+            for (index, pages) in trailing_pages.chunks(WINDOW_PAGES).enumerate() {
+                if pages.iter().all(|page| page.annotations == 0) {
+                    continue;
+                }
+                let start = prefix + index * WINDOW_PAGES;
+                let window = verifier.inspect_digest_window(&pdf, sha, None, start, pages.len(), cancel)?;
+                if window.page_total != view.pages.len()
+                    || window.view.pages.len() != pages.len()
+                    || window.view.pages.iter().zip(pages).any(|(found, expected)| {
+                        found.annotations != expected.annotations
+                    })
+                {
+                    return Err("PDF annotation counts changed between inspections.".into());
+                }
+                record_link_targets(&mut order, &window)?;
+            }
+            Ok(order.finalize().into())
+        };
+
+        if order(original)? != order(candidate)? {
+            return Err("The text edit changed PDF link destinations or annotation order.".into());
+        }
+        Ok(())
+    }
+
     fn inspect_layout(
         &self,
         build: &Build,
@@ -1456,6 +1615,7 @@ impl Backend {
         let mut pages = [None, None];
         let mut first_glyph = [None, None];
         let mut outside_order = Some(Sha256::new());
+        let mut link_target_order = Sha256::new();
         let mut first_target_order = Sha256::new();
         let mut original_label = None;
         let rect = |bounds: Rect| [bounds.x, bounds.y, bounds.width, bounds.height];
@@ -1463,6 +1623,7 @@ impl Backend {
         loop {
             cancel.check()?;
             let plain = verifier.inspect_digest_window(&pdf, sha, None, start, 4, cancel)?;
+            record_link_targets(&mut link_target_order, &plain)?;
             if total.replace(plain.page_total).is_some_and(|value| value != plain.page_total) {
                 return Err("The PDF changed during paragraph verification.".into());
             }
@@ -1540,6 +1701,7 @@ impl Backend {
             return Err("Both paragraphs need unique PDF occurrences in document order.".into());
         }
         evidence.outside_order = outside_order.map(|value| value.finalize().into());
+        evidence.link_target_order = Some(link_target_order.finalize().into());
         evidence.first_target_order = Some(first_target_order.finalize().into());
         Ok(evidence)
     }
@@ -1564,14 +1726,20 @@ impl Backend {
         let tagged=probe.map(|(build,marker)|bind(build).map(|(pdf,sha)|(pdf,sha,marker))).transpose()?;
         let mut evidence = InlineEvidence { heading_format, ..InlineEvidence::default() };
         let mut outside_order = preserve_outside_order.then(Sha256::new);
+        let mut link_target_order = Sha256::new();
         let mut first_target_order = preserve_outside_order.then(Sha256::new);
         let mut retained_seen = vec![false; retained_markers.len()];
         let (mut start,mut total)=(0,None);
         loop {
             cancel.check()?;
             let ordinary=verifier.inspect_digest_window(&pdf,&sha,None,start,BATCH,cancel)?;
+            record_link_targets(&mut link_target_order, &ordinary)?;
             if total.is_some_and(|count|count!=ordinary.page_total) {
                 return Err("PDF page count changed during inline verification".into());
+            }
+            if start == 0 && ordinary.page_total == 1 && outside_order.is_none() {
+                // A single-page edit has no page-boundary changes or moved running labels.
+                outside_order = Some(Sha256::new());
             }
             total=Some(ordinary.page_total);
             let count=ordinary.view.pages.len();
@@ -1655,6 +1823,7 @@ impl Backend {
         require_retained_underlines(&retained_seen)?;
         evidence.protected_graphics.sort_unstable();
         evidence.outside_order = outside_order.map(|order| order.finalize().into());
+        evidence.link_target_order = Some(link_target_order.finalize().into());
         evidence.first_target_order = first_target_order.map(|order| order.finalize().into());
         Ok(evidence)
     }
@@ -1842,15 +2011,33 @@ impl Backend {
         build.cancel.check()?;
         same_recipe(&plan.baseline, &build)?;
         source_receipt(&build, &request.sources, &request.main)?;
+        if let Policy::InsertRasterImage { asset } | Policy::InsertImage { asset } = &plan.policy {
+            if !build.receipt.assets.contains_key(asset) || !build.receipt.used_project_inputs.contains(asset) {
+                return Err("The candidate PDF did not consume the requested image input.".into());
+            }
+        }
         let mut private_builds = Vec::new();
         let mut inline_probe = None;
         match &plan.policy {
             Policy::Semantic => {
-                // Parameter/style edits explicitly permit reflow. The exact
+                // Other parameter edits permit reflow. The exact
                 // source plan is rederived natively; no displacement claim is
                 // made. Require independent readable page/paint evidence.
                 let view = self.inspect_layout(&build, None, &lease.cancel)?;
                 verification::validate(&view.view).map_err(fail)?;
+            }
+            Policy::TextStyle => {
+                let before = self.inspect_layout(&plan.baseline, None, &lease.cancel)?;
+                let after = self.inspect_layout(&build, None, &lease.cancel)?;
+                if verification::same_raster_appearance(&before.view, &after.view).map_err(fail)? {
+                    return Err("This style has no visible effect in the current document.".into());
+                }
+                self.verify_reflow_link_targets(
+                    (&plan.baseline, &before.view),
+                    (&build, &after.view),
+                    0,
+                    &lease.cancel,
+                )?;
             }
             Policy::ParagraphSpacing => {
                 let before = self.layout_content_evidence(&plan.baseline, &lease.cancel)?;
@@ -1864,35 +2051,87 @@ impl Backend {
                     return Err("This length has no visible effect in the current document.".into());
                 }
             }
-            Policy::RemoveImageReference => {
+            Policy::InsertImage { asset } => {
+                if plan.baseline.receipt.used_project_inputs.contains(asset) {
+                    return Err("This image is already used. Import a separate copy to verify another occurrence.".into());
+                }
+                let before = self.inspect_layout(&plan.baseline, None, &lease.cancel)?;
+                let after = self.inspect_layout(&build, None, &lease.cancel)?;
+                if verification::same_raster_appearance(&before.view, &after.view).map_err(fail)? {
+                    return Err("The inserted image had no visible effect in the compiled PDF.".into());
+                }
+                self.verify_reflow_link_targets(
+                    (&plan.baseline, &before.view),
+                    (&build, &after.view),
+                    0,
+                    &lease.cancel,
+                )?;
+            }
+            Policy::InsertRasterImage { .. } | Policy::ResizeRasterImage | Policy::RemoveImageReference => {
                 let before = self.layout_content_evidence(&plan.baseline, &lease.cancel)?;
                 let after = self.layout_content_evidence(&build, &lease.cancel)?;
-                if !removes_one_image(&before.images, &after.images)
+                let (expected_change, refusal) = match &plan.policy {
+                    Policy::InsertRasterImage { .. } => (
+                        before.outline.is_some() && removes_one_image(&after.images, &before.images),
+                        "Inserting the image would change other document content or could not be verified.",
+                    ),
+                    Policy::ResizeRasterImage => (
+                        before.outline.is_some() && resizes_one_image(&before.images, &after.images),
+                        "Resizing the image would change other document content or could not be verified.",
+                    ),
+                    Policy::RemoveImageReference => (
+                        removes_one_image(&before.images, &after.images),
+                        "Removing the image would change other document content or could not be verified.",
+                    ),
+                    _ => unreachable!(),
+                };
+                if !expected_change
                     || before.other_graphics != after.other_graphics
-                    || before.text != after.text || before.links != after.links
+                    || before.text != after.text
+                    || before.links != after.links
                     || before.outline != after.outline
                 {
-                    return Err("Removing the image would change other document content or could not be verified.".into());
+                    return Err(refusal.into());
                 }
             }
-            Policy::Reorder { original_order, new_order, before_probe, after_probe, .. } => {
+            Policy::Reorder { original_order, new_order, starts_after_heading, before_probe, after_probe, .. } => {
                 let before = self.equivalent_text_probe(request, before_probe, &plan.baseline, lease)?;
                 let after = self.equivalent_text_probe(request, after_probe, &build, lease)?;
-                let compare_marker = |marker: &str| -> Result<_> {
+                let mut original_glyphs = None;
+                let mut candidate_glyphs = None;
+                let first_after = new_order[0];
+                let exchanges_heading_slot = *starts_after_heading && first_after != 0;
+                let compare_marker = |(index, marker): (usize, &String)| -> Result<_> {
                     let old = self.inspect_layout(&before, Some(marker), &lease.cancel)?;
                     let next = self.inspect_layout(&after, Some(marker), &lease.cancel)?;
-                    verify_reorder_identity(&old.view, &next.view)?;
+                    let changes_heading_slot = exchanges_heading_slot && (index == 0 || index == first_after);
+                    let indent_shift = verify_reorder_identity(&old.view, &next.view, changes_heading_slot)?;
                     let old_bounds = reorder_bounds(&old.view)?;
                     let new_bounds = reorder_bounds(&next.view)?;
                     if old_bounds.0 != new_bounds.0 {
                         return Err("This reorder would move the paragraph to another page".into());
                     }
-                    Ok((old_bounds, new_bounds))
+                    if original_glyphs.is_none() {
+                        verification::compare_outside_reorder_page(&old.view, &next.view, old_bounds.0).map_err(fail)?;
+                        verify_reorder_graphics(&old.view, &next.view)?;
+                    }
+                    merge_reorder_targets(&mut original_glyphs, old.view.glyphs)?;
+                    merge_reorder_targets(&mut candidate_glyphs, next.view.glyphs)?;
+                    Ok((old_bounds, new_bounds, indent_shift))
                 };
-                let bounds = original_order.iter().map(|marker| compare_marker(marker))
+                let bounds = original_order.iter().enumerate().map(compare_marker)
                     .collect::<Result<Vec<_>>>()?;
-                verify_reorder_order(bounds.iter().map(|(old, _)| *old))?;
+                verify_reorder_order(bounds.iter().map(|(old, _, _)| *old))?;
                 verify_reorder_order(new_order.iter().map(|index| bounds[*index].1))?;
+                if exchanges_heading_slot {
+                    verification::verify_reordered_heading_indents(bounds[0].2, bounds[first_after].2).map_err(fail)?;
+                }
+
+                let original = original_glyphs.ok_or("Missing original paragraph evidence")?;
+                let reordered = candidate_glyphs.ok_or("Missing reordered paragraph evidence")?;
+                if !inspected_glyph_text(&original, false).eq(inspected_glyph_text(&reordered, false)) {
+                    return Err("Reordering changed the text order outside the marked paragraphs".into());
+                }
                 private_builds.extend([before, after]);
             }
             Policy::Underline { marker, rule_marker, retained_markers, before_probe, after_probe, reference_probe, origin, added, list_item } => {
@@ -1942,6 +2181,7 @@ impl Backend {
                         ).map(Arc::new);
                     }
                     if let Some(evidence) = retained.and_then(|probe| probe.evidence.as_ref()).filter(|evidence| bullet_labels.is_none() && evidence.heading_format == *heading_format
+                        && evidence.link_target_order.is_some()
                         && (!preserve_order || evidence.outside_order.is_some())) {
                         lease.cancel.check()?;
                         plan.baseline.receipt.verify()?;
@@ -1991,8 +2231,9 @@ impl Backend {
                         *list_item, *heading_format, bullet_labels.map(|(_, after)| after), &retained_markers, preserve_order, &lease.cancel,
                     )?
                 };
-                if preserve_order && (before.outside_order.is_none() || before.outside_order != after.outside_order) {
-                    return Err("Surrounding text changed order during the text edit.".into());
+                before.verify_outside_order(&after, preserve_order)?;
+                if before.link_target_order.is_none() || before.link_target_order != after.link_target_order {
+                    return Err("The text edit changed PDF link destinations or annotation order.".into());
                 }
                 if *preserve_first_target && (before.first_target_order.is_none() ||
                     before.first_target_order != after.first_target_order)
@@ -2071,6 +2312,7 @@ impl Backend {
                         .map_err(fail)?;
                 } else {
                     verify_text_reflow(&before.view, &after.view, true)?;
+                    verify_single_page_reflow_order(&before.view, &after.view)?;
                     let prefix = if *appended {
                         // Add Paragraph has no original passage to mark.
                         verification::compare_before_appended_text(&before.view, &after.view)
@@ -2082,6 +2324,12 @@ impl Backend {
                     self.verify_reflow_prefix_links(
                         &plan.baseline,
                         &build,
+                        prefix,
+                        &lease.cancel,
+                    )?;
+                    self.verify_reflow_link_targets(
+                        (&plan.baseline, &before.view),
+                        (&build, &after.view),
                         prefix,
                         &lease.cancel,
                     )?;
@@ -2103,11 +2351,18 @@ impl Backend {
                     }
                     Policy::Reflow { .. } => {
                         reflow(&old.view, &next.view)?;
+                        verify_single_page_reflow_order(&old.view, &next.view)?;
                         let prefix = verification::compare_before_text_reflow(&old.view, &next.view)
                             .map_err(fail)?;
                         self.verify_reflow_prefix_links(
                             tagged,
                             &build,
+                            prefix,
+                            &lease.cancel,
+                        )?;
+                        self.verify_reflow_link_targets(
+                            (tagged, &old.view),
+                            (&build, &next.view),
                             prefix,
                             &lease.cancel,
                         )?;
