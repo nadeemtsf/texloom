@@ -74,6 +74,14 @@ function nextRevision(previous, next) {
 }
 export function acceptReply(name, args, value, previous) {
     record(value);
+    if (name === 'document_history' && Object.hasOwn(value, 'visual_entry_revision')) {
+        record(value, ['snapshot', 'visual_entry_revision']);
+        assertSnapshot(value.snapshot);
+        assertRevision(value.visual_entry_revision);
+        require(value.snapshot.revision === previous.revision + 1 &&
+            value.visual_entry_revision > 0 && value.visual_entry_revision <= previous.revision, 'Invalid visual history entry');
+        return { snapshot: value.snapshot, sourceChanged: true, visualEntryRevision: value.visual_entry_revision };
+    }
     assertRevision(value.revision);
     nextRevision(previous.revision, value.revision);
     if (name === 'document_edit') {

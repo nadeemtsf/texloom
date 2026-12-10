@@ -91,7 +91,8 @@ export class DocumentClient {
             this.snapshot = accepted.snapshot;
             if (accepted.sourceChanged)
                 this.unpublished = true;
-            return this.snapshot;
+            return accepted.visualEntryRevision === undefined ? this.snapshot :
+                { ...this.snapshot, visualEntryRevision: accepted.visualEntryRevision };
         }).catch((value) => {
             const error = errorOf(value);
             if (!(error instanceof SourceIntentResolutionRequired) && (fatal || error instanceof DocumentProtocolError) && !this.error) {

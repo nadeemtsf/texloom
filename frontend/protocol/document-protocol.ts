@@ -74,8 +74,18 @@ function nextRevision(previous: number, next: number): void {
   require(next >= previous, 'Document acknowledgement moved backward');
   require(next === previous || next === previous + 1, 'Document acknowledgement skipped a revision');
 }
-export function acceptReply(name: Command, args: Record<string, unknown>, value: unknown, previous: Snapshot): { snapshot: Snapshot; sourceChanged: boolean } {
-  record(value); assertRevision(value.revision); nextRevision(previous.revision, value.revision);
+export function acceptReply(name: Command, args: Record<string, unknown>, value: unknown, previous: Snapshot): { snapshot: Snapshot; sourceChanged: boolean; visualEntryRevision?: number } {
+  record(value);
+  if (name === 'document_history' && Object.hasOwn(value, 'visual_entry_revision')) {
+    record(value, ['snapshot', 'visual_entry_revision']);
+    assertSnapshot(value.snapshot);
+    assertRevision(value.visual_entry_revision);
+    require(value.snapshot.revision === previous.revision + 1 &&
+      value.visual_entry_revision > 0 && value.visual_entry_revision <= previous.revision,
+      'Invalid visual history entry');
+    return {snapshot: value.snapshot, sourceChanged: true, visualEntryRevision: value.visual_entry_revision};
+  }
+  assertRevision(value.revision); nextRevision(previous.revision, value.revision);
   if (name === 'document_edit') {
     record(value, [...snapshotFields, 'kind', 'base_revision']);
     require(value.kind === 'source_delta' && value.base_revision === previous.revision, 'Invalid source edit acknowledgement; source synchronization stopped');
