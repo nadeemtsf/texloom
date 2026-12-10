@@ -24,9 +24,20 @@ export class PDFSearch {
   constructor({document,getView,notify}){
     Object.assign(this,{document,getView,notify});this.serial=0;this.navigation=0;this.matches=[];this.index=-1;
     const $=id=>document.getElementById(id);this.input=$('pdf-query');this.count=$('pdf-matches');
+    const next=$('pdf-find-next'),prev=$('pdf-find-prev');
+    this.controls=new Set([this.input,next,prev]);
+    const leaveSearch=()=>{this.cancelNavigation();this.keyboardOrigin=null};
+    for(const control of this.controls)control.addEventListener('focusout',event=>{
+      if(!this.controls.has(event.relatedTarget))leaveSearch();
+    });
+    document.addEventListener('pointerdown',event=>{
+      if(!this.controls.has(event.target))leaveSearch();
+    },{capture:true});
+    document.defaultView?.addEventListener('blur',leaveSearch);
     this.input.oninput=event=>{
       this.reset({keepText:true});
-      if(!event?.isComposing)this.timer=setTimeout(()=>this.find(),250);
+      const navigation=this.navigation;
+      if(!event?.isComposing)this.timer=setTimeout(()=>this.find(navigation===this.navigation?1:null),250);
     };
     this.input.addEventListener('compositionend',()=>this.input.oninput());
     this.input.onkeydown=event=>{
@@ -36,30 +47,34 @@ export class PDFSearch {
         event.preventDefault();event.stopPropagation();
         this.input.value='';this.reset({keepText:true});
         const origin=this.keyboardOrigin;this.keyboardOrigin=null;
-        if(origin){
-          const prior=origin.view===this.getView()&&origin.element?.isConnected&&!origin.element.closest('[hidden],[inert]');
-          const target=prior?origin.element:$('preview-scroll');
-          target?.focus({preventScroll:true});
+        const view=this.getView();
+        if(origin&&view){
+          if(origin.view===view&&origin.element?.isConnected&&!origin.element.closest('[hidden],[inert],:disabled'))
+            origin.element.focus({preventScroll:true});
+          if(document.activeElement===this.input)$('preview-scroll')?.focus({preventScroll:true});
         }
       }
     };
-    $('pdf-find-next').onclick=()=>this.step(1);$('pdf-find-prev').onclick=()=>this.step(-1);
+    next.onclick=()=>{next.focus({preventScroll:true});return this.step(1)};
+    prev.onclick=()=>{prev.focus({preventScroll:true});return this.step(-1)};
     $('pdf-preview')?.addEventListener('keydown',event=>{
       if(event.defaultPrevented||event.isComposing||!event.ctrlKey||event.altKey||event.metaKey||event.shiftKey||
           event.key.toLowerCase()!=='f')return;
       event.preventDefault();event.stopPropagation();
-      if(event.target!==this.input)this.keyboardOrigin={element:event.target,view:this.getView()};
+      if(!this.controls.has(event.target))this.keyboardOrigin={element:document.activeElement,view:this.getView()};
       this.input.focus({preventScroll:true});
       this.input.select();
     },{capture:true});
   }
+  cancelNavigation(){
+    this.navigation++;
+    this.pendingIndex=null;
+    if(this.pending)this.pending.direction=null;
+  }
   reset({keepText=false}={}){
     clearTimeout(this.timer);
-    if(!keepText){
-      this.textCache=null;
-      if(this.keyboardOrigin)this.keyboardOrigin={};
-    }
-    this.serial++;this.navigation++;
+    if(!keepText)this.textCache=null;
+    this.serial++;this.cancelNavigation();
     this.pending=null;this.searchedView=null;this.searchedQuery='';
     this.matches=[];this.index=-1;this.count.textContent='';
     globalThis.CSS?.highlights?.delete('texloom-search');
@@ -70,7 +85,7 @@ export class PDFSearch {
     const buildId=view?.result?.build_id;
     const saved=buildId&&this.searchedView===view&&this.searchedQuery===query?
       {buildId,query,matches:this.matches,index:this.index}:null;
-    this.reset();
+    this.keyboardOrigin=null;this.reset();
     return saved;
   }
   async restore(saved){
@@ -83,8 +98,7 @@ export class PDFSearch {
     this.reportMatches();
   }
   refreshFocused(){
-    const active=this.document.activeElement;
-    if(active===this.input||active?.id==='pdf-find-prev'||active?.id==='pdf-find-next')return this.find(null);
+    if(this.controls.has(this.document.activeElement))return this.find(null);
   }
   reportMatches(){
     const length=this.matches.length;
@@ -92,7 +106,9 @@ export class PDFSearch {
       length===1?'1 match':length>1?length+' matches':'No matches';
   }
   async find(direction=1){
+    clearTimeout(this.timer);
     const query=pdfSearchKey(this.input.value.trim()),view=this.getView();
+    if(!this.controls.has(this.document.activeElement))direction=null;
     const pending=this.pending;
     if(pending?.query===query&&pending.view===view){
       if(direction!==null)pending.direction=direction;
@@ -145,8 +161,8 @@ export class PDFSearch {
       if(!current())return;
       this.pending=null;
       this.searchedQuery=query;this.searchedView=view;this.matches=matches;
+      this.reportMatches();
       if(matches.length&&search.direction!==null)await this.step(search.direction);
-      else this.reportMatches();
     }catch(error){
       if(current()){this.count.textContent='Search unavailable';this.notify(String(error?.message||error))}
     }finally{
@@ -154,19 +170,27 @@ export class PDFSearch {
     }
   }
   async step(direction){
+    if(!this.controls.has(this.document.activeElement))return;
     const query=pdfSearchKey(this.input.value.trim()),view=this.getView();
     if(this.searchedQuery!==query||this.searchedView!==view)return this.find(direction);
     if(!this.matches.length)return;
     const serial=this.serial,navigation=++this.navigation,length=this.matches.length;
-    this.index=this.index<0?(direction<0?length-1:0):(this.index+direction+length)%length;
-    const index=this.index,match=this.matches[index];
-    const current=()=>serial===this.serial&&navigation===this.navigation&&view===this.getView();
+    const previous=this.pendingIndex??this.index;
+    const index=previous<0?(direction<0?length-1:0):(previous+direction+length)%length;
+    this.pendingIndex=index;
+    const match=this.matches[index];
+    const current=()=>serial===this.serial&&navigation===this.navigation&&view===this.getView()&&
+      this.controls.has(this.document.activeElement);
     try{await view.ensurePage?.(match.page);if(!current())return;
+      const page=view.pages[match.page-1];
+      if(!page?.shell.isConnected)return;
+      this.index=index;
       this.document.querySelectorAll('.pdf-search-match').forEach(e=>e.classList.remove('pdf-search-match'));
-      const page=view.pages[match.page-1];page.shell.classList.add('pdf-search-match');page.shell.scrollIntoView({block:'center'});
+      page.shell.classList.add('pdf-search-match');page.shell.scrollIntoView({block:'center'});
       this.highlight(page,match.occurrence);
       this.reportMatches();
     }catch(error){if(current())this.notify(String(error?.message||error))}
+    finally{if(navigation===this.navigation)this.pendingIndex=null}
   }
   highlight(page,occurrence,{scroll=true}={}){
     globalThis.CSS?.highlights?.delete('texloom-search');

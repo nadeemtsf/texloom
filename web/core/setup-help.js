@@ -40,24 +40,44 @@ export function setupAdvice(error){
 
 /** Read-only guidance: no compiler, download, settings change or project write. */
 export class SetupHelp {
-  constructor({document}){
-    this.document=document;this.current=null;
+  constructor({document,focusOwner=()=>()=>true}){
+    this.document=document;this.current=null;this.focusOwner=focusOwner;this.invocation=null;
     const $=id=>document.getElementById(id);
     this.dialog=$('setup-dialog');this.context=$('setup-context');
-    $('setup-help').onclick=()=>this.show();
-    $('setup-error-help').onclick=()=>this.show();
-    $('setup-close').onclick=()=>this.dialog.close();
+    $('setup-help').onclick=event=>this.show(event.currentTarget,$('toggle-files'));
+    $('setup-error-help').onclick=event=>this.show(event.currentTarget,$('log-toggle'));
+    $('setup-close').onclick=()=>this.close();
+    this.dialog.addEventListener('cancel',event=>{event.preventDefault();this.close()});
     for(const input of document.querySelectorAll('#setup-dialog input[readonly]'))input.onclick=()=>input.select();
   }
   update(error){
     this.current=setupAdvice(error);
     this.document.getElementById('setup-error-help').classList.toggle('hidden',!this.current);
   }
-  show(){
+  show(origin=this.document.activeElement,fallback=null){
+    if(this.document.querySelector('dialog[open]'))return;
     const advice=this.current||general;
     this.context.textContent=advice.title;
     const list=this.document.getElementById('setup-steps');list.replaceChildren();
     for(const text of advice.steps){const item=this.document.createElement('li');item.textContent=text;list.append(item)}
-    if(!this.dialog.open)this.dialog.showModal();
+    this.invocation={origin,fallback,current:this.focusOwner()};
+    this.dialog.showModal();
+  }
+  close(){
+    if(!this.dialog.open)return;
+    const invocation=this.invocation,{body,activeElement:before}=this.document;
+    this.invocation=null;
+    this.dialog.close();
+    if(!invocation?.current()||!(this.dialog.contains(before)||before===body)||
+        this.document.querySelector('dialog[open]'))return;
+    const {origin,fallback}=invocation,active=this.document.activeElement;
+    if(active!==body&&active!==origin)return;
+    const eligible=target=>target?.isConnected&&target!==body&&!target.matches(':disabled')&&
+      !target.closest('[hidden],[inert],.hidden')&&target.getClientRects().length;
+    if(eligible(origin)){
+      if(active!==origin)origin.focus({preventScroll:true});
+      if(this.document.activeElement===origin)return;
+    }
+    if(eligible(fallback))fallback.focus({preventScroll:true});
   }
 }

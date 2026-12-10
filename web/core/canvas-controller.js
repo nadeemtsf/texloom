@@ -4,19 +4,39 @@ import {measuredCaretStops} from './inline-text.js';
 
 /** DOM gestures are isolated from source edits and compilation. */
 export class CanvasController {
-  constructor({getSession,resolve,move,reorder,edit,inlineEdit,restoreInlineRangePage,releaseInlineRangePage,revealSource,selected,notify,eventWindow=globalThis.window,diagnostics=null}) {
-    Object.assign(this,{getSession,resolve,move,reorder,edit,inlineEdit,restoreInlineRangePage,releaseInlineRangePage,revealSource,onSelected:selected,notify,eventWindow,diagnostics});
+  constructor({getSession,resolve,move,reorder,edit,inlineEdit,restoreInlineRangePage,releaseInlineRangePage,revealSource,extendSelection=()=>false,inlineRangePicking=()=>false,pickInlineRange=()=>{},selected,notify,eventWindow=globalThis.window,diagnostics=null}) {
+    Object.assign(this,{getSession,resolve,move,reorder,edit,inlineEdit,restoreInlineRangePage,releaseInlineRangePage,revealSource,extendSelection,inlineRangePicking,pickInlineRange,onSelected:selected,notify,eventWindow,diagnostics});
     this.view=null;this.selection=null;this.pending=0;this.hits=[];
     this.cancelGesture=null;this.pageHandlers=new Map();
-    this.onEscape=e=>{if(e.key==='Escape'){this.cancelGesture?.();this.clear()}};
+    this.onEscape=e=>{
+      if(e.key==='Escape'&&!e.defaultPrevented&&!document.querySelector('dialog[open]'))this.clear();
+    };
     document.addEventListener('keydown',this.onEscape);
     // Switching windows need not deliver pointercancel before the next release.
     // Keep the accepted selection, but discard any in-progress drag or marquee.
     this.onBlur=()=>this.cancelGesture?.();
     eventWindow?.addEventListener('blur',this.onBlur);
   }
-  clear(){this.cancelGesture?.();this.pending++;this.selection=null;this.hits=[];this.drawFrame();this.onSelected(null)}
+  clear(){
+    this.cancelGesture?.();this.pending++;this.selection=null;this.hits=[];this.lastClick=null;
+    const focused=document.activeElement;
+    if(focused?.matches('.source-selection-frame'))focused.closest('#preview-scroll')?.focus({preventScroll:true});
+    this.drawFrame();this.onSelected(null);
+  }
+  beginZoom() {
+    if (this.selection?.kind !== 'object') {
+      this.clear();
+      return;
+    }
+    this.cancelGesture?.();
+    this.pending++;
+    this.lastClick = null;
+  }
   bind(view) {
+    const previousFocus=document.activeElement;
+    const focusPage=this.view===view&&previousFocus?.matches?.('.line-hit')
+      ?this.pageHandlers.get(previousFocus.parentElement)?.page:null;
+    const focusLine=focusPage?.lines.find(line=>focusPage.inlineLineHits?.get(line)===previousFocus);
     this.cancelGesture?.();this.unbindPages();this.view=view;this.pending++;this.hits=[];
     if(!view){
       this.selection=null;this.onSelected(null);return;
@@ -49,9 +69,16 @@ export class CanvasController {
     }else for(const page of view.pages)this.bindPage(view,page);
     if(this.selection?.kind==='object'){
       const object=(view.result.objects||[]).find(o=>o.id===this.selection.id),bounds=view.objects.get(this.selection.id);
-      this.selection=object&&bounds?{...object,...bounds,kind:'object'}:null;
+      this.selection=object&&bounds?.instances===1&&bounds.pages.size===1&&
+        view.pages.some(page=>page.number===bounds.page&&!page.selectionReason)?{...object,...bounds,kind:'object'}:null;
     }else this.selection=null;
     this.drawFrame();this.onSelected(this.selection);
+    if(focusPage&&!previousFocus.isConnected&&document.activeElement===document.body){
+      const replacement=focusLine&&focusPage.inlineLineHits?.get(focusLine);
+      if(replacement?.isConnected)replacement.focus({preventScroll:true});
+      if(document.activeElement===document.body)
+        focusPage.shell.closest('#preview-scroll')?.focus({preventScroll:true});
+    }
   }
   bindPage(view,page) {
     const {shell,lines,number}=page;
@@ -64,11 +91,16 @@ export class CanvasController {
         if(editable)hit.setAttribute('data-inline-source',editable.entry.file);
         page.inlineLineHits.set(line,hit);
         this.position(hit,line,view.scale);shell.append(hit);
-        let plainClicks=0;
+        let plainClicks=0,rangePointer=false;
         const unmodified=e=>!e.ctrlKey&&!e.metaKey&&!e.shiftKey&&!e.altKey;
+        hit.onpointercancel=()=>{rangePointer=false};
         hit.onpointerdown=e=>{
+          rangePointer=false;
           if(this.getSession().mode!=='inline')return;
           e.preventDefault();
+          if(e.button===0&&this.inlineRangePicking()){
+            rangePointer=true;plainClicks=0;return;
+          }
           if(e.button!==0||e.pointerType!=='mouse'||!unmodified(e))plainClicks=0;
           if(e.button===0&&e.pointerType==='mouse'&&!e.ctrlKey&&!e.metaKey&&this.view===view){
             const handled=this.beginInlineSelection(e,line,page,view,hit,released=>{
@@ -84,17 +116,30 @@ export class CanvasController {
           if(this.getSession().mode==='inline'){
             if(this.view!==view)return;
             const x=e.detail===0?line.x:(e.clientX-shell.getBoundingClientRect().left)/view.scale;
+            if(rangePointer||this.inlineRangePicking()){
+              rangePointer=false;
+              if(unmodified(e))this.pickInlineRange(line,page,x);
+              return;
+            }
             if(e.ctrlKey||e.metaKey)void this.revealSource(line,page,Math.max(line.x,Math.min(x,line.x+line.width)));
             else if(e.detail===0||e.pointerType!=='mouse')this.inlineEdit(line,page,x,{extend:e.shiftKey});
             return;
           }
-          this.lastClick={time:performance.now(),x:e.clientX,y:e.clientY};
-          this.selectHits(e.shiftKey?[...this.hits,line]:[line],number);
+          if(this.view!==view||this.getSession().mode!=='select'||!hit.isConnected)return;
+          const addLines=this.extendSelection();
+          if(addLines&&this.selection?.page!==number)
+            return this.notify('Add text lines on the same PDF page as the current selection.');
+          const keyboard=e.detail===0;
+          hit.focus({preventScroll:true});
+          if(document.activeElement!==hit)return;
+          const click=addLines||keyboard?null:{time:performance.now(),x:e.clientX,y:e.clientY};
+          return this.selectHits(e.shiftKey||addLines?[...this.hits,line]:[line],number,false,hit,click);
         };
         hit.ondblclick=e=>{
           e.stopPropagation();
           const mode=this.getSession().mode;
-          if(mode==='select')this.selectHits([line],number,true);
+          if(mode==='select'&&this.view===view&&!this.extendSelection()&&document.activeElement===hit)
+            this.selectHits([line],number,true,hit);
           if(mode==='inline'&&this.view===view&&e.button===0&&unmodified(e)&&plainClicks>=2){
             e.preventDefault();
             const x=(e.clientX-shell.getBoundingClientRect().left)/view.scale;
@@ -197,39 +242,117 @@ export class CanvasController {
   }
   position(el,r,scale){Object.assign(el.style,{left:r.x*scale+'px',top:r.y*scale+'px',width:Math.max(3,r.width*scale)+'px',height:Math.max(8,r.height*scale)+'px'})}
   fresh(){const s=this.getSession();return !!this.view&&s.result?.verification_eligible!==false&&!s.previewZooming&&!s.busy&&s.revision===s.compiled&&!s.client?.pending&&!s.client?.error&&!s.mutating&&!s.composing&&!s.opening}
-  async selectHits(hits,page,edit=false){
+  alignZoomFocus(view){
+    if(this.view!==view)return;
+    const focused=document.activeElement;
+    if(focused?.matches?.('.line-hit')){
+      const page=this.pageHandlers.get(focused.parentElement)?.page;
+      const line=page?.lines.find(item=>page.inlineLineHits?.get(item)===focused);
+      if(line)this.position(focused,line,view.scale);
+    }else if(focused?.matches?.('.text-object-hit')){
+      const bounds=view.objects.get(focused.dataset.object);
+      if(bounds&&view.pages[bounds.page-1]?.shell===focused.parentElement)
+        this.position(focused,bounds,view.scale);
+    }
+  }
+  focusVisibleSelectionLine(scroller){
+    if(!this.fresh()){
+      this.notify('Compile the current source before selecting text in the PDF.');
+      return;
+    }
+    if(this.view.lazy){
+      this.notify(this.view.pages[0].selectionReason);
+      return;
+    }
+    const viewport=scroller.getBoundingClientRect();
+    const visible=({top,bottom,left,right})=>top<viewport.bottom&&bottom>viewport.top&&
+      left<viewport.right&&right>viewport.left;
+    const pages=[...this.pageHandlers.values()].map(({page})=>page).sort((a,b)=>a.number-b.number);
+    for(const page of pages){
+      if(page.selectionReason||!visible(page.shell.getBoundingClientRect()))continue;
+      for(const line of page.lines){
+        const hit=page.inlineLineHits?.get(line);
+        if(!hit?.isConnected||!visible(hit.getBoundingClientRect()))continue;
+        hit.focus({preventScroll:true});
+        return;
+      }
+    }
+    this.notify('No selectable text is visible here. Scroll to another part of the PDF.');
+  }
+  focusAdjacentSelectionLine(target,step){
+    if(!this.fresh()||this.view.lazy)return false;
+    const {pages}=this.view;
+    const origin=this.pageHandlers.get(target.parentElement)?.page;
+    if(!origin||origin.selectionReason)return false;
+    const index=origin.lines.findIndex(line=>origin.inlineLineHits?.get(line)===target);
+    if(index<0)return false;
+    for(let pageIndex=origin.number-1;pages[pageIndex];pageIndex+=step){
+      const page=pages[pageIndex];
+      if(page.selectionReason||!this.pageHandlers.has(page.shell))continue;
+      const first=page===origin?index+step:step<0?page.lines.length-1:0;
+      for(let lineIndex=first;lineIndex>=0&&lineIndex<page.lines.length;lineIndex+=step){
+        const hit=page.inlineLineHits?.get(page.lines[lineIndex]);
+        if(hit?.isConnected){
+          hit.focus();
+          return true;
+        }
+      }
+    }
+    return true;
+  }
+  async selectHits(hits,page,edit=false,focusOrigin=null,click=null){
     const mode=this.getSession().mode;
     if(mode!=='select')return;
     if(!this.fresh())return this.notify('Compile the current source before selecting layout objects. Read text remains available.');
-    const reason=this.view.pages.find(p=>p.number===page)?.selectionReason;if(reason)return this.notify(reason);
-    hits=[...new Map(hits.filter(h=>h.page===page).map(h=>[h.id,h])).values()];
+    const view=this.view,reason=view.pages.find(p=>p.number===page)?.selectionReason;
+    if(reason)return this.notify(reason);
+    if(hits.some(hit=>hit.page!==page))return this.notify('Add text lines on the same PDF page as the current selection.');
+    hits=[...new Map(hits.map(h=>[h.id,h])).values()];
     if(!hits.length||hits.length>64)return this.notify('Select between one and 64 adjacent text lines.');
-    const serial=++this.pending,session=this.getSession(),buildId=session.result.build_id,revision=session.revision;
+    if(focusOrigin&&document.activeElement!==focusOrigin)return;
+    this.lastClick=null;
+    const serial=++this.pending,{client,result:{build_id:buildId},revision}=this.getSession();
     const trace=this.diagnostics?.begin('source-selection');
+    const focus=new AbortController(),{signal}=focus;
+    const leaveOrigin=()=>focus.abort();
+    const stillFocused=()=>!focusOrigin||(!signal.aborted&&document.activeElement===focusOrigin);
+    if(focusOrigin){
+      focusOrigin.addEventListener('blur',leaveOrigin,{once:true,signal});
+      document.addEventListener('pointerdown',event=>{
+        if(!focusOrigin.contains(event.target))leaveOrigin();
+      },{capture:true,signal});
+      document.addEventListener('wheel',leaveOrigin,{capture:true,passive:true,signal});
+      this.eventWindow?.addEventListener('blur',leaveOrigin,{signal});
+    }
     this.notify('Mapping selected text to its source…');
     try{
       const resolved=await this.resolve({buildId,page,hits,trace,points:hits.map(h=>({x:h.x+Math.min(h.width/2,15),y:h.baseline-h.height*0.35}))});
       const now=this.getSession();
-      if(serial!==this.pending||revision!==now.revision||now.result?.build_id!==buildId||now.mode!==mode){trace?.finish('stale');return}
+      if(serial!==this.pending||this.view!==view||now.client!==client||revision!==now.revision||
+          now.result?.build_id!==buildId||now.mode!==mode||!this.fresh()||!stillFocused()){
+        trace?.finish('stale');return;
+      }
       if(now.sources[resolved.file]!==resolved.expected_source)throw new Error('The source changed. Select the text again.');
       const proof=resolved.proof;
       if(proof?.schema!==1||proof.build_id!==buildId||proof.page!==page)throw new Error('This selection has no current layout proof.');
       const mapped=proof.lines;
       const selection={...resolved,x:proof.x,y:proof.y,width:proof.width,height:proof.height,baselineRuns:proof.runs,baselineLines:proof.lines,page,kind:'source',unitKind:resolved.kind};
-      this.hits=mapped;this.selection=selection;
+      this.hits=mapped;this.selection=selection;this.lastClick=click;
       const frame=this.drawFrame();this.onSelected(this.selection);frame?.focus({preventScroll:true});
       trace?.mark('selection-ready');trace?.finish('selected',{paint:true,isCurrent:()=>serial===this.pending&&this.fresh()});
       this.notify(`Selected ${resolved.kind}${mapped.length>1?' · '+mapped.length+' visible lines':''}. Drag its frame or double-click to edit.`);
       if(edit)this.edit(this.selection);
-    }catch(error){trace?.finish(performanceOutcome(error));if(serial===this.pending)this.notify(error.message||String(error))}
+    }catch(error){trace?.finish(performanceOutcome(error));if(serial===this.pending&&stillFocused())this.notify(error.message||String(error))}
+    finally{focus.abort()}
   }
-  selectObject(id,{record=true}={}){
+  selectObject(id,{record=true,focus=true}={}){
     const object=(this.view?.result.objects||[]).find(o=>o.id===id),bounds=this.view?.objects.get(id);
     if(!object||!bounds||!this.fresh()||this.getSession().mode==='read')return;
     const reason=this.view.pages.find(p=>p.number===bounds.page)?.selectionReason;if(reason)return this.notify(reason);
     if(bounds.instances!==1||bounds.pages.size!==1)return this.notify('This source object has multiple PDF instances. Use source editing.');
     const trace=record?this.diagnostics?.begin('object-selection'):null;
-    this.pending++;this.hits=[];this.selection={...object,...bounds,kind:'object'};const frame=this.drawFrame();this.onSelected(this.selection);frame?.focus({preventScroll:true});
+    this.pending++;this.hits=[];this.lastClick=null;this.selection={...object,...bounds,kind:'object'};const frame=this.drawFrame();this.onSelected(this.selection);
+    if(focus)frame?.focus({preventScroll:true});
     const serial=this.pending;trace?.mark('selection-ready');trace?.finish('selected',{paint:true,isCurrent:()=>serial===this.pending&&this.fresh()});
     return this.selection;
   }
@@ -242,29 +365,42 @@ export class CanvasController {
       if(!hit){hit=document.createElement('button');hit.type='button';hit.dataset.object=id;page.shell.append(hit)}
       hit.className='text-object-hit';hit.replaceChildren();
       hit.setAttribute('aria-label','Select movable text '+id);this.position(hit,bounds,this.view.scale);
+      hit.removeAttribute('aria-keyshortcuts');
       hit.onclick=e=>{e.stopPropagation();if(this.selection?.id!==id)this.selectObject(id)};
       hit.ondblclick=e=>{e.stopPropagation();const selected=this.selectObject(id);if(selected)this.edit(selected)};
       hit.onpointerdown=null;hit.onkeydown=null;
     }
     const selection=this.selection;if(!selection)return;
     const page=this.view.pages.find(p=>p.number===selection.page);if(!page)return;
-    const frame=selection.kind==='object'?[...page.shell.querySelectorAll('.text-object-hit')].find(el=>el.dataset.object===selection.id):document.createElement('div');
+    const frame=selection.kind==='object'?[...page.shell.querySelectorAll('.text-object-hit')].find(el=>el.dataset.object===selection.id):document.createElement('button');
     if(!frame)return;
+    frame.type='button';
     frame.classList.add('text-object-frame');if(selection.kind==='source')frame.classList.add('source-selection-frame');frame.tabIndex=0;
-    frame.setAttribute('role','button');frame.setAttribute('aria-label','Move selected text');this.position(frame,selection,this.view.scale);
+    frame.setAttribute('aria-label','Edit selected text');
+    const reorderKeys = selection.kind === 'source' && selection.unitKind === 'paragraph' ? ' Alt+ArrowUp Alt+ArrowDown' : '';
+    frame.setAttribute('aria-keyshortcuts', `ArrowLeft ArrowRight ArrowUp ArrowDown${reorderKeys}`);
+    this.position(frame,selection,this.view.scale);
     const label=document.createElement('span');label.className='object-frame-label';label.textContent=selection.kind==='source'?`Selected ${selection.unitKind} · drag to move`:'Text object · drag to move';frame.append(label);
     frame.onpointerdown=event=>this.drag(event,frame,selection);
-    if(selection.kind==='source')frame.onclick=event=>{
+    frame.onclick=event=>{
+      event.stopPropagation();
+      if (!this.fresh() || this.selection !== selection || this.getSession().mode !== 'select') return;
+      if (event.detail === 0) {
+        this.lastClick = null;
+        this.edit(selection);
+        return;
+      }
+      if (selection.kind !== 'source') return;
       const last=this.lastClick;
       if(last&&performance.now()-last.time<500&&Math.hypot(event.clientX-last.x,event.clientY-last.y)<6){this.lastClick=null;this.edit(selection)}
     };
     frame.ondblclick=event=>{event.stopPropagation();this.edit(selection)};
     frame.onkeydown=event=>{
+      if (this.getSession().previewZooming) return;
       const step=event.shiftKey?10:1,directions={ArrowLeft:[-step,0],ArrowRight:[step,0],ArrowUp:[0,-step],ArrowDown:[0,step]};
       if(event.altKey&&(event.key==='ArrowUp'||event.key==='ArrowDown')){
         event.preventDefault();this.reorderNearby(event.key==='ArrowUp');
       }else if(directions[event.key]){event.preventDefault();this.move(selection,...directions[event.key])}
-      else if(event.key==='Enter'){event.preventDefault();this.edit(selection)}
     };
     page.shell.append(frame);return frame;
   }
@@ -344,6 +480,8 @@ export class CanvasController {
   }
   marquee(event,shell,lines,page){
     if(event.button!==0||event.target.closest('button,.block,.text-object-frame')||!this.fresh()||['inline','read'].includes(this.getSession().mode))return;
+    const scroller=shell.closest('#preview-scroll');if(!scroller)return;
+    event.preventDefault();scroller.focus({preventScroll:true});
     this.cancelGesture?.();const pointerId=event.pointerId;
     const rect=shell.getBoundingClientRect(),scale=this.view.scale;
     const point=e=>({x:(e.clientX-rect.left)/scale,y:(e.clientY-rect.top)/scale}),origin=point(event);
@@ -351,7 +489,7 @@ export class CanvasController {
     let bounds=null;
     const move=e=>{if(e.pointerId!==pointerId)return;bounds=normalizedRectangle(origin,point(e));this.position(box,bounds,scale)};
     const clean=()=>{box.remove();shell.removeEventListener('pointermove',move);shell.removeEventListener('pointerup',up);shell.removeEventListener('pointercancel',cancel);shell.removeEventListener('lostpointercapture',cancel);if(this.cancelGesture===cancel)this.cancelGesture=null};
-    const cancel=e=>{if(e&&e.pointerId!==pointerId)return;clean()};const up=e=>{if(e.pointerId!==pointerId)return;clean();if(bounds&&bounds.width*scale>5&&bounds.height*scale>5)this.selectHits(lines.filter(l=>intersects(l,bounds)),page);else this.clear()};
+    const cancel=e=>{if(e&&e.pointerId!==pointerId)return;clean()};const up=e=>{if(e.pointerId!==pointerId)return;clean();if(bounds&&bounds.width*scale>5&&bounds.height*scale>5)this.selectHits(lines.filter(l=>intersects(l,bounds)),page,false,scroller);else this.clear()};
     this.cancelGesture=cancel;shell.addEventListener('pointermove',move);shell.addEventListener('pointerup',up);shell.addEventListener('pointercancel',cancel);shell.addEventListener('lostpointercapture',cancel);
   }
   destroy(){this.cancelGesture?.();this.unbindPages();document.removeEventListener('keydown',this.onEscape);this.eventWindow?.removeEventListener('blur',this.onBlur);this.view=null;this.selection=null}

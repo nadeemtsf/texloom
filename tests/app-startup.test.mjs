@@ -186,15 +186,15 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
   const calls=[],compileStates=[],elements=new Map(),options={},handlers={};
   function element(id=''){
     const classes=new Set(),attributes=new Map();
-    return {id,value:'',textContent:'',disabled:false,checked:false,open:false,children:[],style:{},dataset:{},inert:false,clientWidth:640,clientHeight:900,scrollTop:0,
+    return {id,value:'',textContent:'',disabled:false,checked:false,open:false,isConnected:true,children:[],style:{setProperty(){},removeProperty(){}},dataset:{},inert:false,clientWidth:640,clientHeight:900,scrollTop:0,
       classList:{add:n=>classes.add(n),remove:n=>classes.delete(n),contains:n=>classes.has(n),
         toggle(n,force){const enabled=force??!classes.has(n);if(enabled)classes.add(n);else classes.delete(n);return enabled}},
       setAttribute(k,v){attributes.set(k,v)},getAttribute:k=>attributes.get(k)??null,removeAttribute:k=>attributes.delete(k),
-      addEventListener(){},replaceChildren(...children){this.children=children},
+      addEventListener(){},removeEventListener(){},before(){},after(){},matches(){return false},closest(){return null},replaceChildren(...children){this.children=children},
       append(...children){for(const child of children)child.parentElement=this;this.children.push(...children)},
       remove(){if(this.parentElement)this.parentElement.children=this.parentElement.children.filter(x=>x!==this)},
       contains(node){for(let current=node;current;current=current.parentElement)if(current===this)return true;return false},
-      focus(){context.document.activeElement=this;this.onfocus?.()},showModal(){this.open=true},close(){this.open=false}};
+      getClientRects(){return [{}]},focus(){context.document.activeElement=this;this.onfocus?.()},showModal(){this.open=true},close(){this.open=false}};
   }
   for(const match of markup.matchAll(/\bid="([^"]+)"/g)){
     assert.ok(!elements.has(match[1]),'Duplicate HTML ID: '+match[1]);
@@ -207,7 +207,7 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
   const snapshot={revision:0,sources:project.sources,main:project.main,engine:'auto',can_undo:false,can_redo:false,selection:null,recovery:{draft_id:null,protected_revision:null,error:null}};
   const model={value:'',setValue(v){this.value=v},setEOL(){},getValue(){return this.value},getLineCount(){return this.value.split('\n').length}};
   const editor={createContextKey:()=>({set(){}}),updateOptions:o=>Object.assign(options,o),
-    onDidChangeModelContent(fn){handlers.change=fn},onDidChangeCursorPosition(){},onDidChangeCursorSelection(){},
+    onDidChangeModelContent(fn){handlers.change=fn},onDidChangeCursorPosition(){},onDidChangeCursorSelection(){return {dispose(){}}},
     addAction(){},addCommand(){},onDidCompositionStart(){},onDidCompositionEnd(){},getSelections:()=>[],hasTextFocus:()=>false,
     saveViewState:()=>({}),restoreViewState(){},setPosition(position){handlers.lastPosition=position},focus(){}};
   let nativeSource=source;
@@ -222,12 +222,12 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
     monaco:{languages:{register(){},setMonarchTokensProvider(){},setLanguageConfiguration(){}},
       editor:{defineTheme(){},createModel:()=>model,create:()=>editor,EndOfLineSequence:{LF:0}},
       KeyMod:{CtrlCmd:1,Shift:2},KeyCode:{KeyS:3,Enter:4,KeyZ:5,KeyY:6}},
-    CanvasController:class{clear(){}bind(){}unbindPages(){}},
+    CanvasController:class{clear(){}bind(){}unbindPages(){}alignZoomFocus(){}},
     document:{getElementById:id=>elements.get(id)||null,createElement:()=>element(),createDocumentFragment:()=>element(),
       querySelectorAll:selector=>selector==='dialog[open]'?[...elements.values()].filter(e=>e.open):[],
       querySelector(selector){return this.querySelectorAll(selector)[0]??null},
       addEventListener:(name,fn)=>{handlers[name]=fn}},
-    window:{addEventListener(){}},
+    navigator:{clipboard:{}},window:{addEventListener(){}},
     setTimeout(fn,delay){const id=++nextTimer;if(delay===800)autoTimers.set(id,fn);return id},
     clearTimeout:id=>autoTimers.delete(id),
     localStorage:{getItem:key=>preferences.get(key)??null,setItem:(key,value)=>preferences.set(key,value)},
@@ -265,6 +265,7 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
       if(name==='plan_adapter'&&adapterFailure)throw Error(adapterFailure);
       throw Error('Test compiler unavailable');
     }};
+  context.document.body=element("body");context.document.activeElement=context.document.body;
   context.workerStarts=0;context.workerDisposals=0;context.finalPDFLoads=0;
   if(deferCompile){
     context.temporaryDisposals=0;context.temporaryRenders=0;
@@ -772,7 +773,8 @@ test('the shipped setup help explains a known failure without invoking native op
   const calls=t.calls.length,before=structuredClone(t.context.shell.state.sources);
   t.context.shell.showFailure(Error('xelatex was not found. Install MiKTeX or TeX Live, then reopen Texloom.'));
   assert.equal(t.elements.get('setup-error-help').classList.contains('hidden'),false);
-  t.elements.get('setup-error-help').onclick();
+  const errorHelp=t.elements.get('setup-error-help');
+  errorHelp.onclick({currentTarget:errorHelp});
   assert.equal(t.elements.get('setup-dialog').open,true);
   assert.equal(t.elements.get('setup-context').textContent,'LaTeX compiler not found');
   assert.match(t.elements.get('setup-steps').children.map(c=>c.textContent).join(' '),/reopen Texloom/i);
@@ -781,7 +783,8 @@ test('the shipped setup help explains a known failure without invoking native op
   t.elements.get('setup-close').onclick();assert.equal(t.elements.get('setup-dialog').open,false);
   t.context.shell.showFailure(Error('Unsupported transformation'));
   assert.equal(t.elements.get('setup-error-help').classList.contains('hidden'),true);
-  t.elements.get('setup-help').onclick();assert.equal(t.elements.get('setup-context').textContent,'Set up LaTeX for Texloom');
+  const setupHelp=t.elements.get('setup-help');
+  setupHelp.onclick({currentTarget:setupHelp});assert.equal(t.elements.get('setup-context').textContent,'Set up LaTeX for Texloom');
 });
 
 test('an invalid native snapshot cannot replace the existing editor or destroy its displayed PDF',async()=>{
@@ -1008,4 +1011,39 @@ test('the split control adjusts both by keyboard and pointer without compiling t
  assert.equal(divider.getAttribute('aria-valuenow'),'44');
  assert.deepEqual(updates.at(-1),['--source-pane-share','44%']);
  assert.equal(t.compileStates.length,compileCount);
+});
+
+test('Pane widths shares the accessible divider value and applies only on submit',async()=>{
+ const t=boot();await t.context.startup;
+ const trigger=t.elements.get('pane-widths'),dialog=t.elements.get('pane-width-dialog');
+ const slider=t.elements.get('source-width'),divider=t.elements.get('pane-divider');
+ const value=t.elements.get('source-width-value'),form=t.elements.get('pane-width-form');
+ const compiles=t.compileStates.length;
+ const open=()=>trigger.onclick({currentTarget:trigger});
+ function setWidth(width){
+   slider.value=String(width);
+   slider.valueAsNumber=width;
+   slider.oninput();
+ }
+ divider.onkeydown({key:'ArrowRight',preventDefault(){}});
+ open();
+ assert.equal(dialog.open,true);
+ assert.equal(slider.min,'30');assert.equal(slider.max,'70');
+ assert.equal(slider.value,'49');
+ setWidth(64);
+ assert.equal(value.textContent,'64%');
+ assert.equal(slider.getAttribute('aria-valuetext'),'64%');
+ assert.equal(divider.getAttribute('aria-valuenow'),'49');
+ t.elements.get('pane-width-cancel').onclick();
+ assert.equal(dialog.open,false);
+ assert.equal(divider.getAttribute('aria-valuenow'),'49');
+ for(const width of [30,57,70]){
+   open();
+   assert.equal(slider.value,divider.getAttribute('aria-valuenow'));
+   setWidth(width);
+   form.onsubmit({preventDefault(){}});
+   assert.equal(dialog.open,false);
+   assert.equal(divider.getAttribute('aria-valuenow'),String(width));
+ }
+ assert.equal(t.compileStates.length,compiles);
 });

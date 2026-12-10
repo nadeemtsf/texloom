@@ -5,6 +5,23 @@ const CSS_UNITS=96/72;
 const READING_PAGE_BATCH=8;
 export const PDF_ZOOM_DELAY=400;
 
+/** Page shells are laid out top to bottom, including unpainted pages. */
+export function pagesInVerticalRange(pages,top,bottom){
+  let low=0,high=pages.length;
+  while(low<high){
+    const mid=Math.floor((low+high)/2);
+    if(pages[mid].shell.getBoundingClientRect().bottom<top)low=mid+1;
+    else high=mid;
+  }
+  const visible=[];
+  for(let index=low;index<pages.length;index++){
+    const page=pages[index];
+    if(page.shell.getBoundingClientRect().top>bottom)break;
+    visible.push(page);
+  }
+  return visible;
+}
+
 export function capturePDFZoomAnchor(view,scroller,origin){
   const bounds=scroller.getBoundingClientRect();
   const x=Number.isFinite(origin?.[0])?origin[0]:bounds.left+scroller.clientWidth/2;
@@ -109,8 +126,12 @@ export async function preparePagedPDF(pdfjs,pdf,result,{width,zoom=0,mode='selec
   }
   function evict(keep=null){
     if(!readingOnly)return;
-    const selection=document.getSelection?.();
-    const candidates=[...cache].filter(([n])=>n!==keep&&!running.has(n)&&!visible.has(n)&&n!==view.inlineDragOrigin&&!pages[n-1].shell.contains(selection?.anchorNode)&&!pages[n-1].shell.contains(selection?.focusNode)).sort((a,b)=>a[1]-b[1]);
+    const selection=document.getSelection?.(),focused=document.activeElement;
+    const candidates=[...cache].filter(([n])=>{
+      const {shell}=pages[n-1];
+      return n!==keep&&!running.has(n)&&!visible.has(n)&&n!==view.inlineDragOrigin&&
+        !shell.contains(focused)&&!shell.contains(selection?.anchorNode)&&!shell.contains(selection?.focusNode);
+    }).sort((a,b)=>a[1]-b[1]);
     while(cache.size>6&&candidates.length){const [n]=candidates.shift(),item=pages[n-1];item.pageView.reset();item.paintedVersion=-1;item.shell.classList.add('pending-page');cache.delete(n);view.pageEvicted?.(item)}
   }
   function pump(){

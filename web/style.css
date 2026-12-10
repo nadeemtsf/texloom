@@ -12,7 +12,7 @@
 .inline-mode .line-hit{cursor:text}
 .inline-mode .line-hit[data-inline-source]::before{content:'';position:absolute;inset:0 100% 0 -6px}
 .inline-mode.stale .line-hit{pointer-events:auto;visibility:visible}
-.inline-mode .line-hit:hover,.inline-mode .line-hit:focus-visible{border-color:transparent;background:transparent;outline:none}
+.inline-mode .line-hit:hover{border-color:transparent;background:transparent}
 .selection-tools{position:fixed;top:119px;right:18px;width:min(300px,40vw);z-index:14;pointer-events:none}
 .selection-tools #object-selection{pointer-events:auto;max-height:calc(100vh - 150px);overflow:auto;background:#f8faf1;border:1px solid #dfe5d7;border-radius:7px;padding:12px;box-shadow:0 6px 24px #31452b29}
 .selection-tools h2{font-size:14px;margin:0 0 8px}
@@ -35,6 +35,9 @@
 .text-object-frame:hover{background:#9ab57b12}.text-object-frame.dragging{background:transparent}
 .object-frame-label{position:absolute;bottom:100%;left:-1px;padding:4px 6px;background:#315d4d;color:#fff;white-space:nowrap;font:10px 'Segoe UI',sans-serif;pointer-events:auto}
 .read-mode :is(.line-hit,.text-object-hit,.text-object-frame),.stale :is(.line-hit,.text-object-hit,.text-object-frame){pointer-events:none;visibility:hidden}
+/* The current keyboard or pointer origin stays visible during source proof. */
+.stale:not(.read-mode,.inline-mode) :is(.line-hit,.text-object-hit,.text-object-frame):focus{visibility:visible}
+.stale .object-frame-label{pointer-events:none}
 .marquee{position:absolute;border:1px solid #668f50;background:#9ab57b33;pointer-events:none;z-index:8}
 .drag-ghost,.drag-mask{position:absolute;pointer-events:none;z-index:4}.drag-mask{background:white;z-index:3}
 .object-actions{display:grid;gap:8px;margin-top:18px}#object-preview{white-space:pre-wrap;overflow-wrap:anywhere;font:11px/1.8 Consolas,monospace;background:#eff4e8;padding:10px;border-radius:5px;max-height:220px;overflow:auto}
@@ -65,8 +68,10 @@ header{gap:7px;padding:0 12px}header #project-name{max-width:160px;overflow:hidd
 .toolbar #page-count{background:#eff2e8;color:#486445}
 .toolbar #page-count:enabled:hover{background:#e2ecd9}
 .toolbar #page-count:disabled{cursor:default;opacity:.7}
-#pdf-page-dialog{width:280px;max-height:calc(100dvh - 32px);overflow:auto}
-#pdf-page-dialog h2{margin:0 0 16px;font:22px Georgia,serif}
+:is(#pdf-page-dialog,#pane-width-dialog){width:280px;max-height:calc(100dvh - 32px);overflow:auto}
+:is(#pdf-page-dialog,#pane-width-dialog) h2{margin:0 0 16px;font:22px Georgia,serif}
+#source-width{display:block;width:100%;min-height:24px;margin:8px 0 12px;accent-color:var(--focus-stroke,#52764e)}
+#source-width-value{float:right}
 #pdf-page-number{display:block;width:100%;margin-top:5px}
 #pdf-page-limit{color:inherit;margin:6px 0 14px}
 #setup-dialog{width:min(660px,90vw);max-height:85vh;overflow:auto}
@@ -83,7 +88,8 @@ header{gap:7px;padding:0 12px}header #project-name{max-width:160px;overflow:hidd
 #pages.pdfViewer .pdf-page>.page{margin:0;border:0;box-shadow:none;overflow:hidden}
 #pages.pdfViewer .canvasWrapper{position:absolute;inset:0}
 #pages .annotationLayer,#pages .annotationLayer *,#pages .annotationEditorLayer{pointer-events:none!important}
-#pages.zooming :is(.line-hit,.text-object-hit,.source-selection-frame,.block){visibility:hidden;pointer-events:none}
+#pages.zooming :is(.line-hit,.text-object-hit,.source-selection-frame,.block){pointer-events:none}
+#pages.zooming :is(.line-hit:not(:focus),.text-object-hit:not(:focus),.source-selection-frame,.block){visibility:hidden}
 #preview-scroll{overflow-anchor:none;scrollbar-gutter:stable}
 #preview-scroll:has(> .preliminary-preview){position:relative}
 .preliminary-preview{position:absolute;left:0;right:0;z-index:20;display:flex;flex-direction:column;background:#edf2e7;overflow:hidden}
@@ -139,9 +145,11 @@ header{gap:7px;padding:0 12px}header #project-name{max-width:160px;overflow:hidd
   .project-tab button[data-unsaved="true"]::before{forced-color-adjust:none;background:ButtonText}
 }
 
-:is(#preview-scroll,#file-list button):focus-visible{outline:2px solid #52764e;outline-offset:-2px}
-@media (forced-colors: active){:is(#preview-scroll,#file-list button):focus-visible{outline-color:Highlight}}
+:is(#preview-scroll,#file-list button,.line-hit,.text-object-hit,.text-object-frame):focus-visible{outline:2px solid var(--focus-stroke,#52764e);outline-offset:-2px}
+@media (forced-colors: active){:is(#preview-scroll,#file-list button,.line-hit,.text-object-hit,.text-object-frame):focus-visible{outline-color:Highlight}}
 .visually-hidden{position:absolute;width:1px;height:1px;padding:0;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+[data-command-focus]:focus-visible{outline:2px solid var(--focus-stroke,#52764e);outline-offset:-2px}
+@media (forced-colors: active){[data-command-focus]:focus-visible{outline-color:Highlight}}
 
 /* Share the viewport below the command bar, including when it wraps. */
 body{display:grid;grid-template: auto minmax(0,1fr) / minmax(0,1fr)}
