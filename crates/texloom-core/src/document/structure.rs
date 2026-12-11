@@ -132,6 +132,23 @@ impl<'a> SourceProjection<'a> {
             .get(index)
             .and_then(|r| self.source.get(r.range.clone()))
     }
+    pub fn follows_standalone_heading(&self, paragraph_start: usize) -> bool {
+        let Some(region) = self.regions.iter().rev().find(|region| {
+            region.range.end <= paragraph_start && region.kind != RegionKind::Trivia
+        }) else {
+            return false;
+        };
+        let start = region.range.start;
+        if self.source.as_bytes().get(start) != Some(&b'\\') {
+            return false;
+        }
+        let (name, after) = crate::command(self.source, start);
+        is_standalone_heading(name)
+            && standalone_boundary(self.source, name, start, after).is_some_and(|boundary| {
+                self.source.get(boundary.end..paragraph_start)
+                    .is_some_and(|gap| gap.chars().all(ascii_space))
+            })
+    }
     /// Literal ranges inside a recognized formatted paragraph. These are
     /// inspection data; they cannot be used as whole-paragraph edit handles.
     pub fn literal_runs(&self, index: usize) -> Option<Vec<crate::literal_text::LiteralRun>> {
@@ -389,6 +406,10 @@ fn preamble_form(source: &str, command: &str, end: usize) -> Option<Result<usize
     .contains(&command)
     .then(parsed)
 }
+fn is_standalone_heading(command: &str) -> bool {
+    matches!(command, "\\part" | "\\chapter" | "\\section" | "\\subsection" | "\\subsubsection")
+}
+
 // Recognize standalone flow commands without consuming the surrounding prose.
 fn standalone_boundary(
     source: &str,
@@ -679,11 +700,7 @@ fn envelope(source: &str, sources: Option<&Sources>) -> Result<Envelope, OpaqueR
                     i = after;
                     continue;
                 }
-                if matches!(
-                    command,
-                    "\\part" | "\\chapter" | "\\section" | "\\subsection" | "\\subsubsection"
-                        | "\\newpage" | "\\clearpage" | "\\par"
-                )
+                if (is_standalone_heading(command) || matches!(command, "\\newpage" | "\\clearpage" | "\\par"))
                     && finish.is_none()
                     && groups.is_empty()
                     && matches!(envs.as_slice(), [("document", _)])

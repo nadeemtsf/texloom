@@ -211,8 +211,13 @@ fn inspect(request: &Request, prefix: &Path) -> Result<Value> {
         )?;
         let annotations = bounded(unsafe { (api.FPDFPage_GetAnnotCount)(page.raw) }, 10_000)?;
         let mut page_info=json!({"width":width,"height":height,"crop":crop,"rotation":rotation*90,"annotations":annotations});
-        if request.page_window.is_some(){
-            page_info["links"]=json!(links::signatures(&api,document.raw,page.raw,annotations)?);
+        if request.page_window.is_some() {
+            let (positions, targets): (Vec<_>, Vec<_>) =
+                links::signatures(&api, document.raw, page.raw, annotations)?
+                    .into_iter()
+                    .unzip();
+            page_info["links"] = json!(positions);
+            page_info["link_targets"] = json!(targets);
         }
         pages.push(page_info);
         let text = api.own(

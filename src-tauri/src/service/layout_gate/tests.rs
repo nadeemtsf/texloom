@@ -307,7 +307,7 @@ fn typed_adapter_style_replans_canonical_source_and_rejects_unrelated_intents() 
     let (plan, _) = Plan::prepare(
         baseline.clone(), &session, &planned, serde_json::from_value(wire.clone()).unwrap(),
     ).unwrap();
-    assert!(matches!(plan.policy, Policy::Semantic));
+    assert!(matches!(plan.policy, Policy::TextStyle));
 
     let mut mixed = wire.clone();
     mixed["intent"]["control"] = json!(0);
@@ -2810,6 +2810,77 @@ fn image_removal_refuses_a_size_change_to_the_remaining_image() {
 }
 
 #[test]
+fn raster_resize_requires_exactly_one_changed_image_size() {
+    let before = BTreeMap::from([((100, 200), 2), ((300, 400), 1)]);
+    assert!(resizes_one_image(&before, &BTreeMap::from([((100, 200), 1), ((300, 400), 2)])));
+    assert!(!resizes_one_image(&before, &before));
+    assert!(!resizes_one_image(&before, &BTreeMap::from([((300, 400), 3)])));
+    assert!(!resizes_one_image(&before, &BTreeMap::from([((100, 200), 1), ((300, 400), 1)])));
+}
+
+#[test]
+#[ignore = "requires installed pdfLaTeX and the pinned Windows verifier"]
+fn layout_adapter_requires_consumed_image_and_visible_style_real_engine_workflow() {
+    let source = concat!(
+        "\\documentclass{article}\n\\usepackage{graphicx}\n\\pagestyle{empty}\n",
+        "\\begin{document}\nVisible Roman words.\n\n",
+        "\\iffalse\n% Hidden candidate position.\n\\fi\n\\end{document}\n",
+    );
+    let asset = "images/example.png";
+    let image = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/fixtures/adapters/image.png"));
+    let start = source.find("Visible").unwrap();
+    let selection = [start, start + "Visible Roman words.".len()];
+    let hidden = source.find("% Hidden").unwrap();
+    let visible = source.find("\\end{document}").unwrap();
+    for (intent, key, value, range, refusal) in [
+        (AdapterIntent::Style { selection, value: "bold".into() }, "style", "bold", selection, None),
+        (AdapterIntent::Style { selection, value: "serif".into() }, "style", "serif", selection,
+            Some("style has no visible effect")),
+        (AdapterIntent::InsertImage { cursor: visible, asset: asset.into() }, "insert_image", asset,
+            [visible, visible], None),
+        (AdapterIntent::InsertImage { cursor: hidden, asset: asset.into() }, "insert_image", asset,
+            [hidden, hidden], Some("did not consume the requested image input")),
+    ] {
+        let mut fixture = Fixture::new(source);
+        prepare_test_verifier(&mut fixture);
+        let root = fixture.root.join("project");
+        let file = root.join("main.tex");
+        fs::create_dir(root.join("images")).unwrap();
+        fs::write(root.join(asset), image).unwrap();
+        let backend = &fixture.backend;
+        let project = backend.open_project_with_profile(Some(file.to_string_lossy().into_owned()),
+            Some(ProjectProfile { schema: 1, main: "main.tex".into(), engine: "pdflatex".into() })).unwrap();
+        let id = &project.id;
+        let baseline = backend.compile_document(id, 0, None, None, 1).unwrap();
+        assert!(baseline.ok, "{}", baseline.log);
+        let planned = crate::service::plan_adapter(crate::service::AdapterRequest {
+            sources: project.sources, main: "main.tex".into(), file: "main.tex".into(),
+            expected_source: source.into(), control: None, selection: Some(range),
+            key: key.into(), value: value.into(),
+        }).unwrap();
+        let expected = planned.sources["main.tex"].clone();
+        let operation = VisualOperation::EditAdapter { file: "main.tex".into(), expected_source: source.into(), intent };
+        let token = backend.document_prepare_visual(id, 0, planned.sources, &baseline.build_id, Some(operation)).unwrap().token;
+        let result = backend.compile_document(id, 0, Some(&token), None, 2);
+        assert_eq!(fs::read_to_string(&file).unwrap(), source);
+        if let Some(message) = refusal {
+            match result {
+                Ok(_) => panic!("{key} {value} approved without {message}"),
+                Err(error) => assert!(error.contains(message), "{key} {value}: {error}"),
+            }
+            assert_eq!(backend.document_snapshot(id).unwrap().sources, sources(source));
+        } else {
+            let result = result.unwrap_or_else(|error| panic!("{key} {value}: {error}"));
+            assert!(result.ok, "{}", result.log);
+            let written = backend.document_commit(id, &token, &result.build_id).unwrap();
+            backend.save_document(id, written.revision).unwrap();
+            assert_eq!(fs::read_to_string(&file).unwrap(), expected);
+        }
+        assert_eq!(fs::read(root.join(asset)).unwrap(), image);
+    }
+}
+
+#[test]
 #[ignore = "requires installed pdfLaTeX and the pinned Windows verifier"]
 fn inline_paragraph_enter_real_engine_workflow() {
     for reflow in [false, true] {
@@ -3680,24 +3751,35 @@ fn native_followup_reorder_keeps_explicit_selection_or_records_invalidation() {
 }
 
 fn two_page_reflow_pdf(text: &str, destination: Option<&str>) -> Vec<u8> {
-    let link = if destination.is_some() {
-        " /Annots [8 0 R]"
-    } else {
-        ""
-    };
+    let Some(destination) = destination else { return two_page_reflow_pdf_with_links(text, [&[], &[]]); };
+    let link = format!("<< /Type /Annot /Subtype /Link /Rect [18 140 120 166] /Border [0 0 0] /A << /S /URI /URI ({destination}) >> >>");
+    two_page_reflow_pdf_with_links(text, [&[&link], &[]])
+}
+
+fn two_page_reflow_pdf_with_links(text: &str, links: [&[&str]; 2]) -> Vec<u8> {
+    let mut object_number = 8;
+    let [first, second] = links.map(|page_links| {
+        if page_links.is_empty() {
+            return String::new();
+        }
+        let references = page_links.iter().map(|_| {
+            let reference = format!("{object_number} 0 R");
+            object_number += 1;
+            reference
+        }).collect::<Vec<_>>().join(" ");
+        format!(" /Annots [{references}]")
+    });
     let stream = |data: &str| format!("<< /Length {} >>\nstream\n{data}\nendstream", data.len());
     let mut objects = vec![
         "<< /Type /Catalog /Pages 2 0 R >>".into(),
         "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
-        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R{link} >>"),
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R >>".into(),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 5 0 R >> >> /Contents 6 0 R{first} >>"),
+        format!("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 5 0 R >> >> /Contents 7 0 R{second} >>"),
         "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
         stream("BT /F1 12 Tf 20 150 Td (First page stays.) Tj ET"),
         stream(&format!("/Texloom_sig BMC BT /F1 12 Tf 20 150 Td ({text}) Tj ET EMC")),
     ];
-    if let Some(destination) = destination {
-        objects.push(format!("<< /Type /Annot /Subtype /Link /Rect [18 140 120 166] /Border [0 0 0] /A << /S /URI /URI ({destination}) >> >>"));
-    }
+    objects.extend(links.into_iter().flatten().map(|link| (*link).to_owned()));
     let mut pdf = b"%PDF-1.4\n".to_vec();
     let mut offsets = Vec::new();
     for (index, object) in objects.iter().enumerate() {
@@ -3852,4 +3934,50 @@ fn native_followup_windowed_inspection_distinguishes_links_with_identical_raster
         .verify_prefix(&prefix(&b))
         .unwrap_err()
         .contains("changed links"));
+}
+
+#[test]
+#[ignore = "requires the prepared worker and pinned Windows PDFium, no TeX engine"]
+fn reflow_preserves_ordered_uri_and_local_link_destinations() {
+    let mut fixture = Fixture::new(document());
+    prepare_test_verifier(&mut fixture);
+    let source = sources(document());
+    let cancel = Cancellation::default();
+    let backend = &fixture.backend;
+    let uri = "<< /Type /Annot /Subtype /Link /Rect [20 150 80 160] /Border [0 0 0] /A << /S /URI /URI (https://example.test/reference) >> >>";
+    let local = |rect: &str, destination: &str| {
+        format!("<< /Type /Annot /Subtype /Link /Rect [{rect}] /Border [0 0 0] /Dest [{destination}] >>")
+    };
+    let original = local("90 150 120 160", "4 0 R /XYZ 20 150 null");
+    let moved = local("38 100 130 160", "4 0 R /XYZ 20 150 null");
+    let different_page = local("90 150 120 160", "3 0 R /XYZ 20 150 null");
+    let different_coordinates = local("90 150 120 160", "4 0 R /XYZ 20 125 null");
+    let different_view = local("90 150 120 160", "4 0 R /Fit");
+    let inspect = |links: [&[&str]; 2]| {
+        let pdf = two_page_reflow_pdf_with_links("The same marked text.", links);
+        let (_, build) = fixture.build(&source, 0, &pdf, None);
+        let receipt = backend.inspect_layout(&build, None, &cancel).unwrap();
+        (build, receipt)
+    };
+    let (before, original_view) = inspect([&[uri, &original], &[&original]]);
+    let compare = |links: [&[&str]; 2]| {
+        let (candidate, candidate_view) = inspect(links);
+        assert!(verification::same_raster_appearance(&original_view.view, &candidate_view.view).unwrap());
+        backend.verify_reflow_link_targets(
+            (&before, &original_view.view),
+            (&candidate, &candidate_view.view),
+            0,
+            &cancel,
+        )
+    };
+    compare([&[uri], &[&moved, &moved]]).unwrap();
+    for invalid in [
+        [&[uri, different_page.as_str()][..], &[original.as_str()][..]],
+        [&[uri, different_coordinates.as_str()][..], &[original.as_str()][..]],
+        [&[uri, different_view.as_str()][..], &[original.as_str()][..]],
+        [&[uri, original.as_str()][..], &[][..]],
+        [&[original.as_str(), uri][..], &[original.as_str()][..]],
+    ] {
+        assert!(compare(invalid).unwrap_err().contains("link destinations or annotation order"));
+    }
 }
