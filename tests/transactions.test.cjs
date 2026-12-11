@@ -35,10 +35,10 @@ async function setup({tracing=false,presentation=false,includedSources={}}={}){
  const {applyTextInputAppearance,renderProtectedCommands}=await import('../web/core/text-input-appearance.js');
  const {positionDialogNear,clearDialogPosition}=await import('../web/core/dialog-anchor.js');
  const elements=new Map();
- function element(id){if(!elements.has(id))elements.set(id,{id,get ownerDocument(){return context.document},value:'',checked:false,disabled:false,open:false,textContent:'',style:{},dataset:{},classList:{add(){},remove(){},toggle(){},contains(){return false}},setAttribute(){},getAttribute(){return null},replaceChildren(){},append(){},listeners:new Map(),addEventListener(name,fn){this.listeners.set(name,fn)},removeEventListener(name,fn){if(this.listeners.get(name)===fn)this.listeners.delete(name)},contains(){return false},focus(){},showModal(){this.open=true},close(){this.open=false}});return elements.get(id)}
+ function element(id){if(!elements.has(id))elements.set(id,{id,get ownerDocument(){return context.document},value:'',checked:false,disabled:false,open:false,textContent:'',style:{},dataset:{},children:[],childNodes:[],classList:{add(){},remove(){},toggle(){},contains(){return false}},attributes:new Map(),setAttribute(name,value){this.attributes.set(name,String(value))},getAttribute(name){return this.attributes.get(name)??null},removeAttribute(name){this.attributes.delete(name)},replaceChildren(...children){this.children=children},append(...children){this.children.push(...children)},before(){},after(){},remove(){},matches(){return false},closest(){return null},scrollIntoView(){},listeners:new Map(),addEventListener(name,fn){this.listeners.set(name,fn)},removeEventListener(name,fn){if(this.listeners.get(name)===fn)this.listeners.delete(name)},contains(){return false},focus(){context.document.activeElement=this},showModal(){this.open=true},close(){this.open=false}});return elements.get(id)}
  const model={setValue(){},setEOL(){},getValue:()=>'',getOffsetAt:p=>p.column-1};
  const composition={};
- const editor={onDidChangeModelContent(fn){control.onEdit=fn},onDidChangeCursorPosition(){},onDidChangeCursorSelection(fn){control.onSelection=fn},addCommand(){},
+ const editor={onDidChangeModelContent(fn){control.onEdit=fn},onDidChangeCursorPosition(){},onDidChangeCursorSelection(fn){control.onSelection=fn;return {dispose(){}}},getSelections(){const selection=this.getSelection?.();return selection?[selection]:[]},addCommand(){},
   createContextKey(name,value){const key={value,set(next){this.value=next}};(control.contextKeys??=new Map()).set(name,key);return key},
   addAction(action){(control.actions??=[]).push(action)},hasTextFocus:()=>false,updateOptions(){},onDidCompositionStart(fn){composition.compositionstart=fn},onDidCompositionEnd(fn){composition.compositionend=fn}};
  const control={frames:new Map(),frameId:0,compile:async()=>({ok:true,log:'',seconds:0,engine:'pdflatex',build_id:'new-pdf',objects:[]}),prepare:async result=>({result,pdf:{destroy:async()=>{}},pageCount:1,objects:new Map(),unclosed:new Set(),pageSizes:new Map()})};
@@ -53,10 +53,10 @@ async function setup({tracing=false,presentation=false,includedSources={}}={}){
    affinityAt(){return null}
    position(){}adoptPage(){}drawSelection(){}clearSelection(){}refresh(){}dispose(){}offsetAt(row,x){return row.offsets[inlineText.caretOffset(row.stops,x)]}select(i){this.element.range=[i,i]}insert(s){const el=this.element,pos=el.range[0];el.value=el.value.slice(0,pos)+s+el.value.slice(el.range[1]);this.select(pos+s.length);el.oninput({})}},
   ...transactions,...selectionProof,...inlineText,...rangeBindings,...bidiGeometry,inlineSelectionMark,bindPDFScrolling,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,validateSelectionProbe:(...args)=>control.prove?control.prove(...args):selectionProof.validateSelectionProbe(...args),DocumentClient,editorText,sameSources,VisualCommitRefused,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,renderProjectRecents,HomeLauncher,canParkProject,ProjectSessions,PDFSearch,PDFPageActions,SetupHelp,installPerformanceDiagnostics,performanceOutcome,initialSnapshot:native.snapshot(),inside:()=>true,PDFPageView:class{},EventBus:class{},SimpleLinkService:class{},self:{},EditorWorker:class{},pdfWorkerURL:'test-worker',
-  CanvasController:class{clear(){}bind(){}selectObject(){}},
+  CanvasController:class{clear(){}bind(){}selectObject(){}alignZoomFocus(){}beginZoom(){}endZoom(){}},
   monaco:{languages:{register(){},setMonarchTokensProvider(){},setLanguageConfiguration(){}},editor:{defineTheme(){},createModel:()=>model,create:()=>editor,EndOfLineSequence:{LF:0}},KeyMod:{CtrlCmd:1,Shift:2},KeyCode:{KeyS:1,Enter:2,KeyZ:3,KeyY:4}},
-  pdfjs:{GlobalWorkerOptions:{}},structuredClone,AbortController,crypto:require('node:crypto').webcrypto,
-  document:{getElementById:element,createElement:()=>element('generated-'+Math.random()),getSelection:()=>null,querySelector:()=>null,querySelectorAll:()=>[],addEventListener(){}},window:{addEventListener(){}},
+  pdfjs:{GlobalWorkerOptions:{}},navigator:{clipboard:{}},structuredClone,AbortController,crypto:require('node:crypto').webcrypto,
+  document:{get activeElement(){return this.focused},set activeElement(node){if(node){node.matches??=()=>false;node.closest??=()=>null}this.focused=node},getElementById:element,createElement:()=>element('generated-'+Math.random()),getSelection:()=>null,querySelector:()=>null,querySelectorAll:()=>[],addEventListener(){}},window:{addEventListener(){}},
   draftRecoveryEnabled:false,getCurrentWindow:()=>({onCloseRequested(fn){control.onClose=fn}}),open:async()=>null,save:async()=>control.save?.()??null,confirm:async()=>false,
   installPerformanceDiagnostics:()=>installPerformanceDiagnostics({enabled:tracing,document:{visibilityState:'visible'},
     ...(presentation?{requestFrame:fn=>{control.frames.set(++control.frameId,fn);return control.frameId},cancelFrame:id=>control.frames.delete(id)}:{})}),
@@ -64,15 +64,34 @@ async function setup({tracing=false,presentation=false,includedSources={}}={}){
   setTimeout:(fn,ms)=>{const t=setTimeout(fn,ms);t.unref();return t},clearTimeout,console,
   preparePDFView:async(_pdfjs,result)=>control.prepare(result)
  });
+ context.document.body=element("body");
  let script=source.replace(/^import .*;\r?$/gm,'');
  script=script.replace(/\nvoid launchApp\(\);\s*$/,'\n');vm.runInContext(script,context);
  const run=s=>vm.runInContext(s,context);
  context.performance=performance;context.document.defaultView=context.window;
  run('self.realPublishPrepared=publishPrepared');
- run("state.project={id:'test',main:'main.tex'};state.compileApproved=true;state.sources=structuredClone(initialSnapshot.sources);state.saved=structuredClone(state.sources);state.file='main.tex';state.revision=0;state.compiled=0;state.result={build_id:'last-good'};state.view={pageCount:1,pages:[],scale:1,prepareSelectionProof:async()=>{}};syncEditor=()=>{};publishPrepared=(prepared,result)=>{state.pdf=prepared.pdf;state.result=result;state.compiled=state.revision};");
+ run("state.project={id:'test',main:'main.tex'};homeLauncher.onHome=false;state.compileApproved=true;state.sources=structuredClone(initialSnapshot.sources);state.saved=structuredClone(state.sources);state.file='main.tex';state.revision=0;state.compiled=0;state.result={build_id:'last-good'};state.view={pageCount:1,pages:[],scale:1,prepareSelectionProof:async()=>{}};syncEditor=()=>{};publishPrepared=(prepared,result)=>{state.pdf=prepared.pdf;state.result=result;state.compiled=state.revision};");
  run("state.client=new DocumentClient(invoke,'test',initialSnapshot,{changed:acceptDocument,failed:syncFailed});projectSessions.remember(state.project,state.client);");
  run("globalThis.commitCurrentBuild = (sources, options) => commitSources(sources, { baselineBuildId: state.result?.build_id, operation: { kind: 'append_paragraph', content: sources[state.file] }, ...options });");
  return {run,control,native,model,composition,elements};
+}
+
+function focusEditablePassage(test, context) {
+ test.run(`context=>{
+  const {entry,surface}=context;
+  entry.file='main.tex';
+  entry.start=0;
+  entry.text??=surface.value;
+  entry.content??=entry.text;
+  entry.end??=entry.content.length;
+  entry.rows??=[{line:{page:1},start:0,end:entry.text.length}];
+  entry.expected_source=state.sources[entry.file];
+  surface.element=$('inline-text');
+  state.view.inlineIndex={entries:[entry],bySource:new Map([[entry.file,new Map([[entry.start,entry]])]])};
+  inlineSessions.add(context);
+  inlineEditContext=context;
+  document.activeElement=surface.element;
+ }`)(context);
 }
 
 for (const command of ["image", "layout", "append", "text"]) {
@@ -104,7 +123,8 @@ for (const command of ["image", "layout", "append", "text"]) {
         image:
           "projectControls.insertImage({ file: 'main.tex', source: state.sources['main.tex'], selection: [0, 0] }, 'images/test.png')",
         layout: `(() => {
-        layoutContext = { identity: sessionIdentity(state), sources: state.sources, main: state.project.main,
+        layoutContext = { client: state.client, generation: homeLauncher.generation, origin: $('layout-controls'),
+          identity: sessionIdentity(state), sources: state.sources, main: state.project.main,
           file: 'main.tex', source: state.sources['main.tex'], applying: false };
         $('controls-dialog').showModal();
         return applyLayoutControl(layoutContext, { control: 'gap', key: 'value', value: '4', selection: null });
@@ -953,9 +973,10 @@ test('Shift+Enter inserts a line break inside a PDF list item', async()=>{
  const t=await setup(),inserted=[],ranges=[];
  const context={entry:{listItem:true},surface:{
    value:'Quiet here.',selection:{anchor:5,head:5},
-   rowAt(){return 0;},select(end,row,start){ranges.push([end,row,start]);},
+   rowAt(){return 0;},affinityAt(){return null;},select(end,row,start){ranges.push([end,row,start]);},
    insert(value){inserted.push(value);}
  }};
+ focusEditablePassage(t,context);
  const keydown=t.run('inlineKeydown');
  let prevented=0;
  for(const modifiers of [{shiftKey:true},{shiftKey:false}]){
@@ -973,6 +994,7 @@ test('Enter previews a bullet split before any compile and checks grapheme bound
    value:literal,selection:{anchor:7,head:7},caretBoundaries:null,
    insert(text){this.value=this.value.slice(0,7)+text+this.value.slice(7);}
  }};
+ focusEditablePassage(t,context);
  t.run(`context=>{
    inlineSessions.add(context);$('auto').checked=true;
    self.timers=[];setTimeout=(fn,delay)=>{self.timers.push({fn,delay});return self.timers.length};
@@ -1006,7 +1028,13 @@ test('Backspace queues a bullet join without compiling and Ctrl+Z cancels the pe
  const context={entry:{listItem:true,ordinaryBullet:true,text:'Second.'},surface:{
    value:'Second.',selection:{anchor:0,head:0}
  }};
- t.run('(candidate,context)=>{adjacentBulletJoin=()=>candidate;inlineSessions.add(context);}')(
+ focusEditablePassage(t,context);
+ t.run(`(candidate,context)=>{
+  candidate.second=context.entry;
+  Object.assign(candidate.first,{file:context.entry.file,start:20});
+  state.view.inlineIndex.bySource.get(context.entry.file).set(candidate.first.start,candidate.first);
+  adjacentBulletJoin=()=>candidate;
+ }`)(
    join,context);
  t.run("$('auto').checked=false;flushInlineEdit=()=>{throw Error('unexpected compile')}");
  const keydown=t.run('inlineKeydown');
@@ -1024,9 +1052,10 @@ test('Shift+Enter leaves an explicit line break pending with Auto compile off', 
  t.run('flushInlineEdit=()=>{throw Error("unexpected compile");}');
  const context={entry:{listItem:false},surface:{
    value:'Quiet prose.',selection:{anchor:5,head:5},
-   rowAt(){return 0;},select(end,row,start){ranges.push([end,row,start]);},
+   rowAt(){return 0;},affinityAt(){return null;},select(end,row,start){ranges.push([end,row,start]);},
    insert(value){inserted.push(value);}
  }};
+ focusEditablePassage(t,context);
  const keydown=t.run('inlineKeydown');
  keydown({key:'Enter',shiftKey:true,preventDefault(){}},context);
  assert.deepEqual(ranges,[[6,0,5]]);
@@ -1039,6 +1068,7 @@ test('inline style shortcuts send complete selected ranges through the shared dr
  const context={entry:{text:'Original source'},surface:{
    value:'Original source',selection:{anchor:8,head:0},caretBoundaries:new Set([0,8,15])
  }};
+ focusEditablePassage(t,context);
  const intercept=t.run('(spy) => { flushInlineEdit = spy; }');
  intercept((target,format)=>{assert.equal(target,context);requests.push({...format})});
  const keydown=t.run('inlineKeydown');
@@ -1071,7 +1101,7 @@ test('inline style shortcuts send complete selected ranges through the shared dr
  context.surface.selection={anchor:8,head:0};
  t.run('inlineTransaction=Promise.resolve()');
  assert.equal(press('u'),true);
- assert.equal(notice.textContent,'Let the current PDF edit finish before formatting.');
+ assert.equal(notice.textContent,'Formatting needs a current selection in one editable PDF passage.');
  assert.equal(requests.length,4);
 });
 
@@ -1264,7 +1294,7 @@ test('bounded minipage alternatives require separate proofs and discard each rej
 
 async function literalSetup(){
  const t=await setup();t.control.describeText=async()=>({runs:[{id:0,text:'An',styles:[]},{id:1,text:'office',styles:['Bold']}],protected:['\\textbf']});
- await t.run("editText({kind:'source',file:'main.tex',content:'An \\\\textbf{office}',plain_text:null,start:0,end:18})");return t;
+ await t.run("state.objectSelection={kind:'source',file:'main.tex',content:'An \\\\textbf{office}',plain_text:null,start:0,end:18};editText()");return t;
 }
 test('the protected editor submits only changed run IDs and plain text',async()=>{
  const t=await literalSetup();assert.equal(t.run('state.dialog.literalMode'),true);
@@ -1279,7 +1309,7 @@ test('switching to LaTeX retains protected field edits through the native previe
 });
 test('a stale text model cannot open a dialog against a newer revision',async()=>{
  const t=await setup();let finish;t.control.describeText=()=>new Promise(r=>finish=r);
- const pending=t.run("editText({kind:'source',file:'main.tex',content:'Original source',plain_text:null})");await new Promise(setImmediate);t.run('state.revision++');finish({runs:[]});await pending;
+ const pending=t.run("state.objectSelection={kind:'source',file:'main.tex',content:'Original source',plain_text:null};editText()");await new Promise(setImmediate);t.run('state.revision++');finish({runs:[]});await pending;
  assert.equal(t.run('state.dialog'),null);
 });
 test('mode switching blocks submission until edits are transferred',async()=>{
@@ -1291,7 +1321,7 @@ test('mode switching blocks submission until edits are transferred',async()=>{
 
 async function spacingSetup(){
  const t=await setup();t.control.describeText=async()=>({runs:[{id:0,text:'Name',styles:['Bold']}],protected:[],spacing:[{id:0,value:2,unit:'pt',source:'2pt',reason:null},{id:1,value:null,unit:'em',source:'1em',reason:'Use source editing'}]});
- await t.run("editText({kind:'source',file:'main.tex',content:'Name',plain_text:'Name',start:0,end:4})");return t;
+ await t.run("state.objectSelection={kind:'source',file:'main.tex',content:'Name',plain_text:'Name',start:0,end:4};editText()");return t;
 }
 test('explicit spacing has numeric controls even for a simple text template',async()=>{
  const t=await spacingSetup();assert.equal(t.run('state.dialog.literalMode'),true);assert.equal(t.run('state.dialog.spacingInputs.length'),1);
@@ -1553,7 +1583,7 @@ for(const interrupted of [false,true]){
     document.activeElement=element;
     const context={entry:{text:'word'},surface:{value:'word',element}};
     inlineSessions.add(context);inlineEditContext=context;
-    closeInlineEdit=closed=>{inlineSessions.delete(closed);inlineEditContext=null};
+    closeInlineEdit=closed=>{inlineSessions.delete(closed);inlineEditContext=null;surfaceElements.scroller.focus()};
     capturePdfSelection=()=>selection;
     restorePdfSelection=saved=>{globalThis.restoredSelection=saved};
     document.addEventListener=(name,listener)=>{if(name==='pointerdown')globalThis.pointerAfterCompile=listener};
@@ -2481,7 +2511,7 @@ test('PDF clipboard Cut waits for an existing clipboard write before another cut
  await f.input.oncut(f.event());
  assert.equal(writes,1);
  assert.equal(f.input.value,f.original);
- assert.match(f.t.elements.get('toast').textContent,/clipboard write is still running/);
+ assert.match(f.t.elements.get('toast').textContent,/clipboard action is still running/);
  finish();
  await cutting;
  assert.equal(f.input.value,'Original');
@@ -3281,6 +3311,11 @@ test('forward Delete delegates only at the end of a bullet',async()=>{
  const second={listItem:true,ordinaryBullet:true,text:'Second bullet.'};
  const join={first,second,selection:{}};
  const context={entry:first,surface:{value:first.text,selection:{anchor:3,head:3}}};
+ focusEditablePassage(t,context);
+ t.run(`entry=>{
+  Object.assign(entry,{file:'main.tex',start:20});
+  state.view.inlineIndex.bySource.get(entry.file).set(entry.start,entry);
+ }`)(second);
  t.run('(candidate,calls)=>{adjacentBulletJoin=(index,entry,forward)=>{calls.push({entry,forward});return candidate}}')(join,calls);
  t.run('target=>inlineSessions.add(target)')(context);
  t.run("$('auto').checked=false;flushInlineEdit=()=>{throw Error('unexpected compile')}");
@@ -3504,7 +3539,7 @@ test('Cut copies across mapped pages before queueing an exact source range',asyn
    const index={entries:[a,b],sourceSlices:new Map()};
    state.sources['main.tex']=raw;state.view.inlineIndex=index;
    inlineSessions.add(owner);inlineEditContext=owner;document.activeElement=owner.surface.element;
-   pdfTextRange={owner,anchor,head,view:state.view,range:inlineRangeParts(index,anchor,head),layers:new Map()};
+   pdfTextRange={owner,anchor,head,view:state.view,revision:state.revision,range:inlineRangeParts(index,anchor,head),layers:new Map()};
    $('auto').checked=false;
    navigator={clipboard:{writeText:async text=>{self.clipboard=text}}};
    return owner;
@@ -3630,7 +3665,7 @@ test('Ctrl-click uses a macro use site only if the displayed build confirms its 
 test('a refused layout change stays open and an accepted retry closes it',async()=>{
  const t=await setup(), dialog=t.elements.get('controls-dialog');
  const requests=[];
- const context=t.run(`layoutContext={identity:sessionIdentity(state),file:state.file,
+ const context=t.run(`layoutContext={client:state.client,generation:homeLauncher.generation,origin:$("layout-controls"),identity:sessionIdentity(state),file:state.file,
    main:state.project.main,source:state.sources[state.file],sources:state.sources}`);
  dialog.open=true;
  const invoke=t.native.invoke.bind(t.native);
@@ -3653,7 +3688,7 @@ test('a refused layout change stays open and an accepted retry closes it',async(
 test('closing Layout controls during planning prevents a pending submission',async()=>{
  const t=await setup(),dialog=t.elements.get('controls-dialog');
  t.run('self.commitCount=0;commitSources=async()=>{self.commitCount++;return true}');
- const context=t.run('layoutContext={identity:sessionIdentity(state),file:state.file,main:state.project.main,source:state.sources[state.file],sources:state.sources}');
+ const context=t.run('layoutContext={client:state.client,generation:homeLauncher.generation,origin:$("layout-controls"),identity:sessionIdentity(state),file:state.file,main:state.project.main,source:state.sources[state.file],sources:state.sources}');
  dialog.open=true;
  let resolvePlan,plans=0;
  t.native.invoke=async(name)=>{
@@ -3700,7 +3735,7 @@ for(const {file,control,key,value,selection} of adapterCases)test(`a ${key} edit
   intent={kind:'insert_image',cursor:1,asset:value};
   await t.run('(...args)=>projectControls.insertImage(...args)')({file,source:before[file],selection},value);
  }else{
-  const context=t.run('file=>layoutContext={identity:sessionIdentity(state),file,main:state.project.main,source:state.sources[file],sources:state.sources}')(file);
+  const context=t.run('file=>{state.file=file;return layoutContext={client:state.client,generation:homeLauncher.generation,origin:$("layout-controls"),identity:sessionIdentity(state),file,main:state.project.main,source:state.sources[file],sources:state.sources}}')(file);
   t.elements.get('controls-dialog').open=true;
   await t.run('applyLayoutControl')(context,{control,key,value,selection});
   assert.equal(t.elements.get('controls-dialog').open,false);
@@ -3718,7 +3753,7 @@ test('Layout controls favor one source parameter at the caret but ask for a choi
  const source='Ordinary prose.\nNext line carrying a parameter.';
  const control={id:2,kind:'paragraph-spacing',label:'Extra space (pt)',line:2,
    parameters:[{key:'break_length',label:'Length',value:'2',reason:null}],reason:null};
- t.run("raw=>{state.sources['main.tex']=raw;editor.getPosition=()=>({lineNumber:2})}")(source);
+ t.run("raw=>{state.sources['main.tex']=raw;editor.getPosition=()=>({lineNumber:2});editor.getSelection=()=>({isEmpty:()=>true})}")(source);
  const calls=[];
  t.native.invoke=async(name,args)=>{calls.push({name,args});return [control]};
  await t.run('openLayoutControls()');
@@ -3731,6 +3766,41 @@ test('Layout controls favor one source parameter at the caret but ask for a choi
  await t.run('openLayoutControls()');
  assert.equal(t.elements.get('controls-choice').value,'');
  assert.equal(t.elements.get('controls-dialog').open,true);
+});
+
+test('Layout controls label each parameter and Apply button without losing disabled reasons',async()=>{
+ const t=await setup();
+ t.run("editor.getPosition=()=>({lineNumber:1});editor.getSelection=()=>({isEmpty:()=>true})");
+ const invoke=t.native.invoke.bind(t.native);
+ t.native.invoke=async (name,args)=>{
+   if(name!=='describe_adapters')return invoke(name,args);
+   return [{
+     id:1, kind:'image', label:'Image', line:1, reason:null,
+     parameters:[
+       {key:'width',label:'Width',value:'35mm',reason:null},
+       {key:'keepaspectratio',label:'Keep proportions',value:'true',reason:'Width only is available.'}
+     ]
+   }];
+ };
+ await t.run('openLayoutControls()');
+ assert.equal(t.elements.get('controls-dialog').open,true,t.elements.get('toast')?.textContent);
+ const [fieldset]=t.elements.get('controls-list').children;
+ const [, width, keepAspectRatio]=fieldset.children;
+ const ids=[];
+ for(const [row,name] of [[width,'Width'],[keepAspectRatio,'Keep proportions']]){
+   const [label,input,apply]=row.children;
+   assert.equal(label.htmlFor,input.id);
+   assert.equal(label.textContent,name);
+   assert.equal(input.getAttribute('aria-label'),`Image ${name}`);
+   assert.equal(apply.getAttribute('aria-label'),`Apply Image ${name}`);
+   ids.push(input.id);
+ }
+ assert.notEqual(ids[0],ids[1]);
+ assert.equal(width.children[1].value,'35mm');
+ assert.deepEqual(keepAspectRatio.children[1].children.map(option=>option.value),['true','false']);
+ assert.equal(keepAspectRatio.children[1].disabled,true);
+ assert.equal(keepAspectRatio.children[1].title,'Width only is available.');
+ assert.equal(keepAspectRatio.children[2].disabled,true);
 });
 
 test('PDF typing commits one history entry with the old caret and verified new caret',async()=>{
@@ -4356,13 +4426,14 @@ for(const interaction of ['none','wheel','focus away and back','failed flush']){
    document.addEventListener=observe;
    window.addEventListener=observe;
    const caret={id:'pdf-caret',blur(){document.activeElement=self.focusAfterClose}};
-   self.focusAfterClose={id:'preview'};
+   self.focusAfterClose=surfaceElements.scroller;
+   surfaceElements.scroller.addEventListener=(type,callback,options)=>observe('preview:'+type,callback,options);
    document.activeElement=caret;
    const context={entry:{text:'Original source'},surface:{value:'Original source',element:caret}};
    inlineSessions.add(context);
    inlineEditContext=context;
    capturePdfSelection=()=>({view:state.view});
-   closeInlineEdit=closed=>{inlineSessions.delete(closed);inlineEditContext=null};
+   closeInlineEdit=closed=>{inlineSessions.delete(closed);inlineEditContext=null;surfaceElements.scroller.focus()};
    self.restorations=0;
    restorePdfSelection=()=>{self.restorations++};
    const publish=publishPrepared;
@@ -4380,9 +4451,8 @@ for(const interaction of ['none','wheel','focus away and back','failed flush']){
   if(interaction==='wheel')listeners.get('wheel')?.({type:'wheel'});
   if(interaction==='focus away and back'){
    t.run('document.activeElement={id:"other"}');
-   listeners.get('focusin')?.({target:t.run('document.activeElement')});
+   listeners.get('preview:blur')?.({relatedTarget:t.run('document.activeElement')});
    t.run('document.activeElement=self.focusAfterClose');
-   listeners.get('focusin')?.({target:t.run('document.activeElement')});
   }
   t.run(interaction==='failed flush'?'self.failFlush()':'self.finishFlush()');
   await compiling;

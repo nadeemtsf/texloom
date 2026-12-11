@@ -53,15 +53,18 @@ export class ProjectControls {
   }
   path(){const path=this.$('project-path').value.trim().replace(/^"(.*)"$/u,'$1');if(!path)throw Error('Enter a project file or folder path.');return path;}
   canCompileOpened(project){return !!project&&!project.source_only&&!project.restored&&!project.recovery_error&&!project.recoveries?.length&&typeof project.main==='string'&&project.main.endsWith('.tex');}
-  async switchProject(load,{compileOnOpen=false}={}) {
+  async switchProject(load, { compileOnOpen = false, isCurrent = () => true } = {}) {
     this.ready();
     this.lock();let project=null,adopted=false,reused=false,client=null,shouldCompile=false;
     try{
       await this.flush();
+      if (!isCurrent()) return;
       project=await load();shouldCompile=compileOnOpen&&this.canCompileOpened(project);reused=await this.adopt(project,{compileOnOpen:shouldCompile})===true;adopted=reused||this.getState().project?.id===project.id;
       if(reused)shouldCompile=false;
       client=this.getState().client;
-      if(!adopted)throw Error('The project could not be displayed.');this.$('project-dialog').close();this.$('encoding-dialog').close();
+      if (!adopted) throw Error('The project could not be displayed.');
+      this.$('encoding-dialog').close();
+      this.$('project-dialog').close();
     }finally{if(project&&!adopted)await this.invoke('close_document',{projectId:project.id}).catch(()=>{});this.unlock()}
     if(shouldCompile){
       // Native loading/adoption must succeed, and the switching lock must be
@@ -92,29 +95,127 @@ export class ProjectControls {
     }finally{this.unlock()}
   }
   async reviewEncoding() {
-    this.ready();const path=this.path();const review=await this.invoke('review_encoding',{path});this.review=review;this.choices.clear();
+    this.ready();
+    const projects = this.$('project-dialog');
+    const encodingDialog = this.$('encoding-dialog');
+    if (!projects.open || encodingDialog.open) return;
+
+    const pathInput = this.$('project-path');
+    const pathValue = pathInput.value;
+    const path = this.path();
+    const origin = this.document.activeElement;
+    const projectDialogSerial = this.serial;
+    this.encodingRequest?.abort();
+    const request = new AbortController();
+    const { signal } = request;
+    this.encodingRequest = request;
+    const invalidate = () => request.abort();
+    origin?.addEventListener('blur', invalidate, { once: true, signal });
+    pathInput.addEventListener('input', invalidate, { signal });
+    projects.addEventListener('close', invalidate, { once: true, signal });
+    const ownsReview = () => !signal.aborted && this.encodingRequest === request &&
+      this.serial === projectDialogSerial && projects.open && !encodingDialog.open &&
+      !this.blocked() && this.document.activeElement === origin && pathInput.value === pathValue;
+
+    let review;
+    try {
+      review = await this.invoke('review_encoding', { path });
+      if (!ownsReview()) return;
+    } catch (error) {
+      if (ownsReview()) throw error;
+      return;
+    } finally {
+      if (this.encodingRequest === request) {
+        this.encodingRequest = null;
+      }
+      invalidate();
+    }
+
+    this.review = review;
+    this.choices.clear();
     const list=this.$('encoding-files');list.replaceChildren();this.$('encoding-preview').value='';this.$('encoding-message').textContent='';
+    let latestPreview = null;
     for(const issue of review.files){const row=this.document.createElement('label');row.className='parameter-row';const name=this.document.createElement('span');name.textContent=issue.file;
       const select=this.document.createElement('select');select.setAttribute('aria-label',issue.file+' encoding');
       for(const [value,label] of [['','Choose original encoding'],['utf-8','UTF-8'],['windows-1252','Western Windows'],['iso-8859-1','Latin-1'],['windows-1256','Arabic Windows'],['windows-1255','Hebrew Windows'],['utf-16le','UTF-16 little endian'],['utf-16be','UTF-16 big endian'],['shift_jis','Japanese Shift JIS'],['gb18030','Chinese GB18030'],['big5','Chinese Big5']]){
         const option=this.document.createElement('option');option.value=value;option.textContent=label;select.append(option)}
-      select.value=issue.detected||'';select.onchange=()=>{this.choices.delete(issue.file);this.conversionReady()};
-      const preview=this.document.createElement('button');preview.type='button';preview.textContent='Preview';preview.onclick=()=>this.run(async()=>{
-        if(!select.value)throw Error('Choose the original source encoding.');const encoding=select.value,context=this.review;
-        const text=await this.invoke('preview_encoding',{path:context.root,file:issue.file,encoding});
-        if(this.review!==context||select.value!==encoding)return;
-        this.$('encoding-preview').value=text;this.$('encoding-message').textContent=issue.file+' · '+encoding+' · read-only preview';
-        this.choices.set(issue.file,{file:issue.file,encoding,sha256:issue.sha256});this.conversionReady();
-      });row.append(name,select,preview);list.append(row);
+      select.value = issue.detected || '';
+      let previewRequest = null;
+      select.onchange = () => {
+        previewRequest = null;
+        this.choices.delete(issue.file);
+        this.conversionReady();
+      };
+      const preview = this.document.createElement('button');
+      preview.type = 'button';
+      preview.textContent = 'Preview';
+      preview.onclick = () => this.run(async () => {
+        const encoding = select.value;
+        if (!encoding) throw Error('Choose the original source encoding.');
+
+        const request = {};
+        previewRequest = request;
+        latestPreview = request;
+        const ownsPreview = () => encodingDialog.open && this.review === review &&
+          previewRequest === request && select.value === encoding;
+
+        let decoded;
+        try {
+          decoded = await this.invoke('preview_encoding', { path: review.root, file: issue.file, encoding });
+        } catch (error) {
+          if (ownsPreview() && latestPreview === request) throw error;
+          return;
+        }
+        if (!ownsPreview()) return;
+
+        this.choices.set(issue.file, { file: issue.file, encoding, sha256: issue.sha256 });
+        this.conversionReady();
+        if (latestPreview !== request) return;
+
+        this.$('encoding-preview').value = decoded;
+        this.$('encoding-message').textContent = issue.file + ' · ' + encoding + ' · read-only preview';
+      });
+      row.append(name, select, preview);
+      list.append(row);
     }
     if(!review.files.length)this.$('encoding-message').textContent='All source files are already valid UTF-8. Open the project normally.';
-    this.conversionReady();this.$('project-dialog').close();this.$('encoding-dialog').showModal();
+    this.conversionReady();
+    encodingDialog.showModal();
   }
   conversionReady(){this.$('encoding-convert').disabled=!this.review?.files.length||this.choices.size!==this.review.files.length;}
   async convert() {
-    this.ready();if(!this.review?.files.length||this.choices.size!==this.review.files.length)return;
-    const review=this.review,choices=[...this.choices.values()];const parent=await this.open({directory:true,multiple:false,title:'Choose a folder for the UTF-8 copy, outside the original project'});if(!parent)return;
-    await this.switchProject(async()=>{const copy=await this.invoke('convert_encoding',{path:review.root,parent,fingerprint:review.fingerprint,choices});return this.invoke('open_project',{path:copy.path})});
+    this.ready();
+    const dialog = this.$('encoding-dialog');
+    const review = this.review;
+    if (!dialog.open || !review?.files.length || this.choices.size !== review.files.length) return;
+
+    const request = {};
+    const choices = [...this.choices.values()];
+    this.encodingConversion = request;
+    const isCurrent = () => this.encodingConversion === request && dialog.open && this.review === review &&
+      choices.every(choice => this.choices.get(choice.file) === choice);
+
+    try {
+      const parent = await this.open({
+        directory: true,
+        multiple: false,
+        title: 'Choose a folder for the UTF-8 copy, outside the original project'
+      });
+      if (!parent || !isCurrent()) return;
+
+      await this.switchProject(async () => {
+        const copy = await this.invoke('convert_encoding', {
+          path: review.root, parent, fingerprint: review.fingerprint, choices
+        });
+        return this.invoke('open_project', { path: copy.path });
+      }, { isCurrent });
+    } catch (error) {
+      if (isCurrent()) throw error;
+    } finally {
+      if (this.encodingConversion === request) {
+        this.encodingConversion = null;
+      }
+    }
   }
   async image() {
     this.ready();

@@ -4,7 +4,7 @@ import {prepareLongPDF} from '../web/core/long-pdf.js';
 import {PDFSearch,pdfSearchKey,pdfSearchRange} from '../web/core/pdf-search.js';
 import {capturePDFScrollAnchor,restorePDFScrollAnchor} from '../web/core/pdf-surface.js';
 import {preparePagedPDF} from '../web/core/pdf-page-view.js';
-function element(){return {children:[],dataset:{},style:{setProperty(){}},classList:{add(){},remove(){}},addEventListener(){},setAttribute(){},append(...items){this.children.push(...items)},replaceChildren(...items){this.children=items},contains:()=>false,getContext:()=>({}),scrollIntoView(){this.scrolled=true},querySelectorAll:()=>[]};}
+function element(){return {isConnected:true,children:[],dataset:{},style:{setProperty(){}},classList:{add(){},remove(){}},addEventListener(){},setAttribute(){},append(...items){this.children.push(...items)},replaceChildren(...items){this.children=items},contains:()=>false,getContext:()=>({}),scrollIntoView(){this.scrolled=true},querySelectorAll:()=>[]};}
 test('zoom preserves the page and fraction at the reading viewport center',()=>{
  const scroller={scrollTop:74000,getBoundingClientRect:()=>({top:200,bottom:800})};
  const shell=(page,top,height)=>({dataset:{page:String(page)},getBoundingClientRect:()=>({top,bottom:top+height,height})});
@@ -127,7 +127,7 @@ test('a failed reading batch settles pending lookups and reports the first faili
 test('PDF search reaches unpainted pages and ignores an old document result',async()=>{
  const elements=new Map(['pdf-query','pdf-matches','pdf-find-next','pdf-find-prev'].map(id=>[id,{...element(),value:'needle'}]));let ensured=[];
  const pages=Array.from({length:30},(_,i)=>({shell:element(),number:i+1}));let current={pageCount:30,pages,ensurePage:async n=>ensured.push(n),pdf:{getPage:async n=>({getTextContent:async()=>({items:[{str:n===25?'needle twice needle':'ordinary text'}]})})}};
- const search=new PDFSearch({document:{getElementById:id=>elements.get(id),querySelectorAll:()=>[]},getView:()=>current,notify:error=>{throw Error(error)}});
+ const search=new PDFSearch({document:{activeElement:elements.get("pdf-query"),getElementById:id=>elements.get(id),querySelectorAll:()=>[],addEventListener(){}},getView:()=>current,notify:error=>{throw Error(error)}});
  await search.find();assert.equal(search.matches.length,2);assert.deepEqual(ensured,[25]);assert.equal(elements.get('pdf-matches').textContent,'1 / 2');await search.step(1);assert.equal(elements.get('pdf-matches').textContent,'2 / 2');
  elements.get('pdf-query').value='ordinary';await search.step(1);assert.equal(search.matches.length,29);assert.equal(search.matches[0].page,1,'Enter after changing a query must search the new text');
  let finish;
@@ -143,7 +143,7 @@ test('ordinary Arabic finds shaped PDF letters, with original highlight boundari
  assert.deepEqual(pdfSearchRange(shaped,'مرحبا'),[0,5]);
  const elements=new Map(['pdf-query','pdf-matches','pdf-find-next','pdf-find-prev'].map(id=>[id,{...element(),value:'مرحبا'}]));
  const view={pageCount:1,pages:[{shell:element()}],pdf:{getPage:async()=>({getTextContent:async()=>({items:[{str:shaped}]})})}};
- const search=new PDFSearch({document:{getElementById:id=>elements.get(id),querySelectorAll:()=>[]},getView:()=>view,notify:error=>{throw Error(error)}});
+ const search=new PDFSearch({document:{activeElement:elements.get("pdf-query"),getElementById:id=>elements.get(id),querySelectorAll:()=>[],addEventListener(){}},getView:()=>view,notify:error=>{throw Error(error)}});
  await search.find();assert.equal(search.matches.length,1);assert.equal(elements.get('pdf-matches').textContent,'1 / 1');
 });
 test('normalized search highlights complete ligatures and combining clusters without offset drift',()=>{
@@ -166,7 +166,7 @@ test('PDF Find key repeats share a pending scan and the last direction wins',asy
    requested.push(n);
    return {getTextContent:async()=>{await gate;return {items:[{str:'needle'}]}}};
  }}};
- const search=new PDFSearch({document:{getElementById:id=>elements.get(id),querySelectorAll:()=>[]},getView:()=>view,notify:error=>{throw Error(error)}});
+ const search=new PDFSearch({document:{activeElement:elements.get("pdf-query"),getElementById:id=>elements.get(id),querySelectorAll:()=>[],addEventListener(){}},getView:()=>view,notify:error=>{throw Error(error)}});
  const pending=search.find(),next=search.step(1),previous=search.step(-1);
  assert.deepEqual(requested,[1]);
  release();
@@ -191,7 +191,7 @@ test('ordinary Arabic finds shaped PDF letters, with original highlight boundari
  assert.deepEqual(pdfSearchRange(shaped,'مرحبا'),[0,5]);
  const elements=new Map(['pdf-query','pdf-matches','pdf-find-next','pdf-find-prev'].map(id=>[id,{...element(),value:'مرحبا'}]));
  const view={pageCount:1,pages:[{shell:element()}],pdf:{getPage:async()=>({getTextContent:async()=>({items:[{str:shaped}]})})}};
- const search=new PDFSearch({document:{getElementById:id=>elements.get(id),querySelectorAll:()=>[]},getView:()=>view,notify:error=>{throw Error(error)}});
+ const search=new PDFSearch({document:{activeElement:elements.get("pdf-query"),getElementById:id=>elements.get(id),querySelectorAll:()=>[],addEventListener(){}},getView:()=>view,notify:error=>{throw Error(error)}});
  await search.find();assert.equal(search.matches.length,1);assert.equal(elements.get('pdf-matches').textContent,'1 / 1');
 });
 
@@ -201,10 +201,11 @@ test('Ctrl+F uses the PDF keyboard scope and Escape returns focus',()=>{
  elements.get('pdf-preview').addEventListener=(key,fn)=>{assert.equal(key,'keydown');handler=fn};
  elements.get('preview-scroll').focus=()=>{focused='viewport'};
  const input=elements.get('pdf-query');
- input.focus=()=>{focused='input'};input.select=()=>{selections++};
- const origin={isConnected:true,closest:()=>null,focus:()=>{focused='original'}};
+ input.focus=()=>{focused='input';doc.activeElement=input};input.select=()=>{selections++};
+ const origin={isConnected:true,closest:()=>null,focus:()=>{focused='original';doc.activeElement=origin}};
  let view={};
- new PDFSearch({document:{getElementById:id=>elements.get(id),querySelectorAll:()=>[]},getView:()=>view,notify:()=>{}});
+ const doc={activeElement:origin,getElementById:id=>elements.get(id),querySelectorAll:()=>[],addEventListener(){}};
+ new PDFSearch({document:doc,getView:()=>view,notify:()=>{}});
  const event={key:'f',ctrlKey:true,target:origin,preventDefault(){this.prevented=true},stopPropagation(){this.stopped=true}};
  handler({...event,isComposing:true});
  assert.equal(selections,0);
