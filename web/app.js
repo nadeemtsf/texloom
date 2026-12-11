@@ -754,7 +754,16 @@ function saveWorkspace() {
   };
 }
 
-async function saveProject() {
+function saveProject() {
+  const trace = diagnostics.begin('save-project');
+  if (!trace) return saveProjectSources();
+  return saveProjectSources(trace).catch(error => {
+    trace.finish(performanceOutcome(error));
+    throw error;
+  }).finally(() => trace.finish('refused'));
+}
+
+async function saveProjectSources(trace) {
   const { client, project, current } = saveWorkspace();
   const canStart = () => client && project && current() &&
     !state.saving && !state.opening && !state.mutating && !state.composing;
@@ -765,8 +774,11 @@ async function saveProject() {
   state.saving = true; editorReadOnly(); updateControls();
   try {
     await client.flush();
+    trace?.mark('sync-flushed');
     if (!current()) return;
     const saved = await client.save();
+    trace?.mark('native-saved');
+    trace?.finish('saved');
     if (state.client !== client || state.project !== project) return;
     state.saved = { ...saved.sources };
     state.savedProfile = { main: saved.main, engine: saved.engine };
@@ -775,6 +787,7 @@ async function saveProject() {
     status();
     if (current()) toast('Project source saved.');
   } catch (error) {
+    trace?.finish(performanceOutcome(error));
     if (current()) {
       toast(message(error));
       $('save-copy').classList.remove('hidden');
@@ -1330,7 +1343,22 @@ async function compile(reason = 'manual') {
       const view = state.view;
       published = view;
       state.compileFeedback = compiledFeedback(candidate.result, view.pageCount);
-      trace?.mark('published'); trace?.finish('published', { paint: !view.lazy, isCurrent: () => state.view === view && state.client === client && state.revision === revision && !job.cancelled });
+      if (trace) {
+        const buildEpoch = state.buildEpoch;
+        const generation = homeLauncher.generation;
+        trace.mark('published');
+        trace.finish('published', {
+          paint: !view.lazy,
+          isCurrent: () =>
+            state.view === view &&
+            state.client === client &&
+            state.revision === revision &&
+            state.buildEpoch === buildEpoch &&
+            homeLauncher.generation === generation &&
+            !homeLauncher.onHome &&
+            !job.cancelled,
+        });
+      }
     } else {
       publishParkedPreview(session, destination, prepared, candidate.result);
       trace?.finish('compiled-in-inactive-tab');
@@ -2131,6 +2159,9 @@ function openInlineEdit(line, page, x, { extend = false, drag = false, word = fa
     surface.initialize(entry);
     surface.position(page, entry, state.view.scale, surfaceElements.scroller);
     const ownsInput = () => inlineSessions.has(context) && document.activeElement === node;
+    let draftKey = null;
+    let draftInput = null;
+    let latestDraftFeedback = null;
     let compositionEndNeedsBlur = false, finalCompositionText = null, sameHostCompositionInput = null;
     const matchesFinalCompositionInput = event => event.isTrusted && event.inputType === 'insertText' &&
       context.composing && context.compositionEnd != null && finalCompositionText !== null &&
@@ -2154,11 +2185,18 @@ function openInlineEdit(line, page, x, { extend = false, drag = false, word = fa
       if (!pdfTextRange) surface.drawSelection();
     };
     node.onbeforeinput = event => {
+      const key = draftKey;
+      draftKey = null;
+      draftInput = null;
       context.selectionInput = null;
       if (!acceptsInput(event)) { event.preventDefault(); return }
       if (!event.isComposing && !context.composing) capturePdfDraftSelection(context);
       if (selectionOnly || context.pendingAdjacentDelete || pdfTextRange?.owner === context) {
         event.preventDefault(); return;
+      }
+      if (key && event.isTrusted && event.inputType === 'insertText' && event.data === key.text &&
+        !event.isComposing && !context.composing) {
+        draftInput = key;
       }
       if (!event.isTrusted || event.inputType !== 'insertText' || !event.data || event.isComposing ||
         context.composing || !fresh() || hasInlineDrafts()) return;
@@ -2167,6 +2205,10 @@ function openInlineEdit(line, page, x, { extend = false, drag = false, word = fa
       if (change) context.selectionInput = { entry: context.entry, selection, change, identity: sessionIdentity(state) };
     };
     node.oninput = event => {
+      const key = draftInput;
+      draftInput = null;
+      latestDraftFeedback = null;
+      context.diagnosticDraft = null;
       if (!acceptsInput(event)) return;
       if (matchesFinalCompositionInput(event)) finalCompositionText = null;
       if (context.composing && event.isTrusted && event.isComposing && event.inputType === 'insertCompositionText') {
@@ -2180,7 +2222,39 @@ function openInlineEdit(line, page, x, { extend = false, drag = false, word = fa
         return;
       }
       surface.verticalX = null;
-      surface.refresh();
+      const trace = key && event.isTrusted && event.inputType === 'insertText' && event.data === key.text &&
+        !event.isComposing && !context.composing && ownsInput() ?
+        diagnostics.begin('pdf-draft-feedback', key.timeStamp) : null;
+      const previousText = trace ? surface.boundaryText : null;
+      trace?.mark('input-received');
+      try {
+        surface.refresh();
+      } catch (error) {
+        trace?.finish(performanceOutcome(error));
+        throw error;
+      }
+      if (trace) {
+        const text = surface.boundaryText;
+        if (text === previousText) {
+          trace.finish('unchanged');
+        } else {
+          const { client, revision, view } = state;
+          const { entry } = context;
+          const scale = view?.scale;
+          latestDraftFeedback = trace;
+          if (text !== entry.text) {
+            context.diagnosticDraft = { timeStamp: key.timeStamp, entry, text };
+          }
+          trace.mark('feedback-updated');
+          trace.finish('feedback', {
+            paint: true,
+            isCurrent: () => latestDraftFeedback === trace && ownsInput() && !homeLauncher.onHome &&
+              state.mode === 'inline' && state.client === client && state.revision === revision &&
+              state.view === view && view?.scale === scale && context.entry === entry &&
+              surface.boundaryText === text,
+          });
+        }
+      }
       if (surface.value === context.entry.text) {
         context.historyBefore = null;
         context.pendingPlainDelete = null;
@@ -2210,6 +2284,10 @@ function openInlineEdit(line, page, x, { extend = false, drag = false, word = fa
     };
     context.onCompositionStart = event => {
       if (event?.isTrusted === false || !ownsInput()) return;
+      draftKey = null;
+      draftInput = null;
+      latestDraftFeedback = null;
+      context.diagnosticDraft = null;
       context.trustedCompositionInput = null;
       sameHostCompositionInput = null;
       context.compositionBlurred = false;
@@ -2304,6 +2382,9 @@ function openInlineEdit(line, page, x, { extend = false, drag = false, word = fa
       inlineEditContext = context; updateControls();
     };
     node.onblur = event => {
+      draftKey = null;
+      draftInput = null;
+      latestDraftFeedback = null;
       if (context.composing && event?.isTrusted) context.compositionBlurred = true;
       context.selectionInput = null;
       if (pdfTextRange?.owner === context) clearPdfTextRange();
@@ -2318,7 +2399,15 @@ function openInlineEdit(line, page, x, { extend = false, drag = false, word = fa
         else if (!context.composing) queueInlineEdit(context);
       }, 0);
     };
-    node.onkeydown = event => inlineKeydown(event, context);
+    node.onkeydown = event => {
+      draftKey = diagnostics.isEnabled() && event.isTrusted && !event.defaultPrevented &&
+        !event.isComposing && !context.composing && !event.ctrlKey && !event.metaKey &&
+        !event.altKey && event.key.length === 1 && ownsInput() ?
+        { text: event.key, timeStamp: event.timeStamp } : null;
+      const result = inlineKeydown(event, context);
+      if (event.defaultPrevented || result === false) draftKey = null;
+      return result;
+    };
     node.oncopy = event => copyInlineText(event, context);
     node.oncut = event => cutInlineText(event, context);
     node.onpaste = event => pasteInlineText(event, context);
@@ -3410,11 +3499,20 @@ async function flushInlineEdit(context, format = null, { automatic = false, spli
   // describes the entire surviving passage at the original source start.
   const recoveryText = !format && policy.kind === 'inline-text' &&
     (!exact || exact.joined === text && !policy.emptyPlainParagraph) ? text : null;
+  const measuredDraft = context.diagnosticDraft;
+  const applyTrace = automatic && !format && !structure && policy.kind === 'inline-text' &&
+    measuredDraft?.entry === entry && measuredDraft.text === draft ?
+    diagnostics.begin('pdf-draft-apply', measuredDraft.timeStamp) : null;
+  if (applyTrace) {
+    context.diagnosticDraft = null;
+    applyTrace.mark('draft-apply-started');
+  }
+
   context.inFlight = true;
   inlineTransaction = (async () => {
     if (!await textOperation(continuation?.selection || paragraphSplit?.selection || exact?.selection || join?.selection || entry, {
-      content,plain:true,inlinePolicy:policy,inlineFormat:format,historySelection,historyDestination,historyCaret
-    })) {
+      content, plain: true, inlinePolicy: policy, inlineFormat: format, historySelection, historyDestination, historyCaret
+    }, applyTrace ?? undefined)) {
       if (!format) context.error = cut ? 'Text copied. The cut could not be verified. Your draft is still on the page.' :
         'Texloom could not verify this edit. Your draft is still on the page.';
       return false;
@@ -3532,8 +3630,25 @@ editor.onDidChangeModelContent(event => {
   state.lastHistory = Date.now();
   const changes = event.changes.map(c => ({ offset: c.rangeOffset, length: c.rangeLength, text: c.text }));
   state.client.edit(state.file, changes, state.typingGroup).catch(() => { }); sourceChanged();
-  trace?.mark('feedback-updated'); const revision = state.revision, client = state.client;
-  trace?.finish('feedback', { paint: true, isCurrent: () => state.client === client && state.revision === revision });
+  if (!trace) {
+    return;
+  }
+  trace.mark('feedback-updated');
+  const { client, file, revision, buildEpoch } = state;
+  const generation = homeLauncher.generation;
+  const modelVersion = model.getVersionId();
+  trace.finish('feedback', {
+    paint: true,
+    isCurrent: () =>
+      state.client === client &&
+      state.file === file &&
+      state.revision === revision &&
+      state.buildEpoch === buildEpoch &&
+      homeLauncher.generation === generation &&
+      !homeLauncher.onHome &&
+      editor.getModel() === model &&
+      model.getVersionId() === modelVersion,
+  });
 });
 // Monaco's context-menu and accessibility undo paths reach the model methods.
 // Route those through the same native history as keyboard and toolbar actions.

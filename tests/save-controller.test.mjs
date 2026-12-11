@@ -2,13 +2,15 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import vm from 'node:vm';
+import {createPerformanceDiagnostics, performanceOutcome} from '../web/core/performance-diagnostics.js';
 
 const app=await readFile(new URL('../web/app.js',import.meta.url),'utf8');
 const begin = app.search(/^function saveWorkspace\(\)\s*\{/m);
 const end = app.search(/^const selectionProofs\s*=\s*new WeakMap\(\);/m);
 assert.ok(begin>=0&&end>begin);
-function setup({failure=null,parent='COPY-PARENT',busy=false,drafts=[],confirmed=true}={}){
+function setup({failure=null,parent='COPY-PARENT',busy=false,drafts=[],confirmed=true,tracing=false}={}){
   const events=[],classes=[],elements=new Map();
+  const diagnostics=createPerformanceDiagnostics({enabled:tracing});
   const element=id=>{
     if(!elements.has(id))elements.set(id,{value:'',open:false,textContent:'',children:[],
       classList:{remove:name=>{if(id==='save-copy')classes.push(name)},toggle(){}},
@@ -21,7 +23,7 @@ function setup({failure=null,parent='COPY-PARENT',busy=false,drafts=[],confirmed
   const saved=state.saved;
   const acknowledged={revision:2,main:'main.tex',engine:'pdflatex',sources:{...state.sources}};
   state.client.snapshot=acknowledged;
-  const context={state,inlineEditContext:null,clone:structuredClone,editorReadOnly:()=>events.push(['readonly',!!state.saving]),updateControls:()=>{},
+  const context={state,diagnostics,performanceOutcome,inlineEditContext:null,clone:structuredClone,editorReadOnly:()=>events.push(['readonly',!!state.saving]),updateControls:()=>{},
     status:()=>events.push('status'),toast:text=>events.push(['toast',text]),message:error=>error.message||String(error),
     $:element,document:{createElement:()=>({}),addEventListener(){},
       querySelector:selector=>selector==='dialog[open]'&&element('recovery-dialog').open?element('recovery-dialog'):null},
@@ -51,6 +53,17 @@ test('Save marks only acknowledged source as saved and releases editor locking',
   assert.deepEqual({...t.state.savedProfile},{main:'main.tex',engine:'pdflatex'});
   assert.equal(t.state.saving,false);assert.equal(t.events.filter(e=>Array.isArray(e)&&e[0]==='save_document').length,1);
   assert.deepEqual(t.events.filter(e=>Array.isArray(e)&&e[0]==='readonly'),[['readonly',true],['readonly',false]]);
+});
+test('Save traces finish at native acknowledgement or refusal without requesting a frame', async()=>{
+  for (const busy of [false,true]) {
+    const t=setup({tracing:true,busy});
+    await t.context.saveProject();
+    const [record]=t.context.diagnostics.snapshot().records;
+    assert.equal(record.kind,'save-project');
+    assert.equal(record.outcome,busy?'refused':'saved');
+    assert.equal(record.frame_status,'not-requested');
+    assert.deepEqual(record.phases.map(phase=>phase.name),busy?[]:['sync-flushed','native-saved']);
+  }
 });
 test('a refused Save preserves editor work and exposes a project-copy escape',async()=>{
   const t=setup({failure:'Save conflict: main.tex changed'});await t.context.saveProject();
