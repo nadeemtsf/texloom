@@ -1763,11 +1763,13 @@ fn inline_list_item_real_engine_workflow() {
 #[test]
 #[ignore = "requires the pinned native PDFium verifier and three local TeX engines"]
 fn inline_format_real_engine_workflow() {
+    // Construct the override at TeX runtime so this fixture still exercises the
+    // rendered proof when the source guard cannot identify the command name.
     for (engine, style, command, preamble) in [
         ("pdflatex", "bold", r"\textbf", ""),
         ("xelatex", "italic", r"\textit", ""),
         ("lualatex", "bold", r"\textbf", ""),
-        ("pdflatex", "bold", r"\textbf", "\\renewcommand{\\textbf}[1]{#1}\n"),
+        ("pdflatex", "bold", r"\textbf", "\\expandafter\\def\\csname textbf\\endcsname#1{#1}\n"),
     ] {
         let source = format!(
             "\\documentclass{{article}}\n\\usepackage{{lmodern,microtype}}\n{preamble}\
@@ -2015,7 +2017,7 @@ fn inline_underline_real_engine_workflow() {
 #[test]
 #[ignore = "requires installed pdfLaTeX and the pinned Windows verifier"]
 fn inline_underline_no_op_override_real_engine_workflow() {
-    let source = "\\documentclass{article}\n\\renewcommand{\\underline}[1]{#1}\n\
+    let source = "\\documentclass{article}\n\\expandafter\\def\\csname underline\\endcsname#1{#1}\n\
                   \\pagestyle{empty}\n\\begin{document}\nMark this word today.\n\
                   \nAnother paragraph contains \\rule{12pt}{0.4pt} near text.\n\\end{document}\n";
     let mut fixture = Fixture::new(source);
@@ -2220,7 +2222,7 @@ fn inline_heading_format_real_engine_workflow() {
         ("pdflatex", "italic", r"\textit", "", true),
     ] {
         let override_bookmark = if altered_bookmark {
-            r"\pdfstringdefDisableCommands{\def\textit#1{Altered #1}}"
+            r"\pdfstringdefDisableCommands{\expandafter\def\csname textit\endcsname#1{Altered #1}}"
         } else { "" };
         let original = format!(
             "{common}{override_bookmark}\n\\begin{{document}}\n\\section{{Opening}}\n             Preceding prose stays here.\n\\subsection{star}{{A quiet heading}}\\label{{sec:heading}}\n             Following prose stays here.\n\\section{{Later}}\nFinal paragraph.\n\\end{{document}}\n",

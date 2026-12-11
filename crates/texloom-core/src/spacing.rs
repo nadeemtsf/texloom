@@ -131,10 +131,34 @@ pub fn apply(fragment: &str, expected: &str, document: &str, edits: &[Edit]) -> 
     if fragment != expected {
         return Err("The selected content changed. Reopen its editor.".into());
     }
+    apply_after_literal_edit(fragment, fragment, document, edits)
+}
+
+/// Preserve the ordered options shown in the dialog when literal patches have
+/// moved their offsets. A new option must not change which parameter an ID edits.
+pub fn apply_after_literal_edit(
+    original: &str,
+    fragment: &str,
+    document: &str,
+    edits: &[Edit],
+) -> Result<String> {
     if edits.len() > 64 {
         return Err("Too many spacing edits".into());
     }
     let parameters = describe(fragment, document)?;
+    if original != fragment && (original.contains("\\\\") || !parameters.is_empty()) {
+        let before = describe(original, document)?;
+        if before
+            .iter()
+            .map(|option| option.source.as_str())
+            .ne(parameters.iter().map(|option| option.source.as_str()))
+        {
+            return Err(
+                "The text edit would change a protected line-break option. Use LaTeX mode.".into(),
+            );
+        }
+    }
+
     let mut seen = HashSet::new();
     let mut patches = Vec::new();
     for edit in edits {
