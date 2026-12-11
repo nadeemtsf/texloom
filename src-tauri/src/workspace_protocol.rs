@@ -12,15 +12,22 @@ record!(PathRequest { path: String });
 record!(CreateProjectRequest{template:String,name:String,parent:Option<String>});
 record!(ProjectRequest { project_id: String });
 record!(DraftRequest { draft_id: String });
-record!(SourceControlsRequest { source: String });
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(feature="typegen",derive(ts_rs::TS))]
+pub struct SourceControlsRequest {
+    #[cfg_attr(feature="typegen", ts(optional))]
+    pub source: Option<String>,
+    #[cfg_attr(feature="typegen", ts(optional))]
+    pub project: Option<InlineProjectRequest>,
+    #[cfg_attr(feature="typegen", ts(optional))]
+    pub file: Option<String>,
+}
 record!(AdapterCommandRequest {
     request: AdapterRequest
 });
 record!(ObjectCommandRequest {
     request: ObjectEditRequest
-});
-record!(TransformCommandRequest {
-    request: TransformRequest
 });
 record!(TextModelRequest {
     content: String,

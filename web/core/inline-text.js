@@ -1,0 +1,529 @@
+import {buildPlainProjection} from './inline-plain-source.js';
+import {bindBidiGlyphLayout,measureBidiOrders} from './bidi-geometry.js';
+
+// Map the text that TeX actually painted to UTF-16 positions in the native
+// source projection. Each offset is a caret boundary, including soft wraps.
+const space = character => character === ' ' || character === '\t' || character === '\u00a0';
+const whitespace = character => space(character) || character === '\n';
+const ligatures = {'ﬀ':'ff','ﬁ':'fi','ﬂ':'fl','ﬃ':'ffi','ﬄ':'ffl'};
+const quotes = {'’':"'", '‘':'`'};
+
+const graphemeSegmenter=new Intl.Segmenter(undefined,{granularity:'grapheme'});
+const wordSegmenter=new Intl.Segmenter(undefined,{granularity:'word'});
+
+export function graphemeBoundaries(text){
+  if(!/[^\x00-\x7f]|\r\n/u.test(text))return null;
+  const boundaries=new Set([text.length]);
+  for(const {index} of graphemeSegmenter.segment(text))boundaries.add(index);
+  return boundaries.size===text.length+1?null:boundaries;
+}
+
+export function wordRangeAt(text,offset,boundaries=graphemeBoundaries(text)){
+  if(!Number.isInteger(offset)||offset<0||offset>=text.length)return null;
+  const word=wordSegmenter.segment(text).containing(offset);
+  if(!word?.isWordLike)return null;
+  const start=word.index,end=start+word.segment.length;
+  if(boundaries&&(!boundaries.has(start)||!boundaries.has(end)))return null;
+  return {start,end};
+}
+
+/** Walk in logical order to the closest word edge used by an edit command. */
+export function wordDeletionBoundary(text,offset,backward){
+  const words=wordSegmenter.segment(text);
+  for(let i=backward?offset-1:offset;i>=0&&i<text.length;){
+    const part=words.containing(i);
+    const edge=backward?part.index:part.index+part.segment.length;
+    if(part.isWordLike)return edge;
+    i=backward?edge-1:edge;
+  }
+  return backward?0:text.length;
+}
+
+const canonicalSpelling=text=>text.normalize('NFC');
+function normalizedDisplay(text){
+  // XeLaTeX can expose contextual Arabic letters as presentation forms.
+  // Only map one displayed letter to one logical letter. Expanded ligatures
+  // need independent cluster geometry before their interior can be edited.
+  return canonicalSpelling(text.replace(/[ﭐ-﷿ﹰ-ﻼ]/gu,character=>{
+    const logical=character.normalize('NFKC');
+    return /^(?=\p{Letter}$)\p{Script=Arabic}$/u.test(logical)?logical:character;
+  }));
+}
+
+// Compare canonical spelling at grapheme boundaries and carry the authored
+// UTF-16 positions through normalization in both directions.
+function canonicalProjection(raw,normalize=canonicalSpelling){
+  const text=normalize(raw);
+  if(text===raw)return {text};
+  const toRaw=[0],fromRaw=[0];
+  let normalizedOffset=0;
+  for(const {segment,index} of graphemeSegmenter.segment(raw)){
+    const normalized=normalize(segment),same=normalized===segment;
+    for(let n=0;n<normalized.length;n++)toRaw[normalizedOffset+n]=index+(same?n:0);
+    for(let n=0;n<segment.length;n++)fromRaw[index+n]=normalizedOffset+(same?n:0);
+    normalizedOffset+=normalized.length;
+  }
+  toRaw[normalizedOffset]=raw.length;
+  fromRaw[raw.length]=normalizedOffset;
+  return {text,toRaw,fromRaw};
+}
+
+function initialKey(text) {
+  const first = (text ?? '').trimStart()[0];
+  return (ligatures[first] || quotes[first] || first)?.[0];
+}
+
+// Native ranges use the editor's normalized offsets. The expected bytes must
+// still match the original source, including a BOM and CRLF line endings.
+export function sourceReader(source) {
+  const bom=Number(source.startsWith('\uFEFF'));
+  const breaks=Array.from(source.matchAll(/\r\n/gu),(match,i)=>match.index-bom-i);
+  const raw=offset=>{
+    let lo=0,hi=breaks.length;
+    while(lo<hi){const mid=(lo+hi)>>>1;if(breaks[mid]<offset)lo=mid+1;else hi=mid}
+    return bom+offset+lo;
+  };
+  return (start,end)=>source.slice(raw(start),raw(end));
+}
+
+const displayProjection=text=>canonicalProjection(text,normalizedDisplay);
+
+export function inlineRows(lines,text,first=0){
+  return matchRows(lines,lines.map(line=>displayProjection(line.text||'')),canonicalProjection(text),first);
+}
+
+function matchRows(lines,rendered,source,first,title=null){
+  const {text,toRaw}=source;
+  let index = 0;
+  const rows = [];
+  for (let n = first; n < lines.length; n++) {
+    const line=n===first&&title?title.line:lines[n];
+    const {text:visible,fromRaw}=n===first&&title?title.rendered:rendered[n];
+    if (!visible) return null;
+    while (whitespace(text[index])) index++;
+    const start = index, offsets = [start];
+    for (let col = 0; col < visible.length; col++) {
+      const char = visible[col], literal = ligatures[char] || char;
+      if (space(char)) {
+        // PDF.js sometimes splits a word at a font change. The geometry
+        // groups the runs with a synthetic space; it has no source offset.
+        while (space(text[index])) index++;
+      } else if (quotes[char] && text[index] === quotes[char]) {
+        index++;
+      } else if (text.startsWith(literal,index)) {
+        index += literal.length;
+      } else if (!(char === '-' && col === visible.length-1 && n+1 < lines.length
+        && /\p{L}/u.test(text[index] || ' '))) return null;
+      offsets.push(index);
+    }
+    const columns=fromRaw?fromRaw.map(offset=>offsets[offset]):offsets;
+    rows.push({line,start:toRaw?.[start]??start,end:toRaw?.[index]??index,
+      offsets:toRaw?columns.map(offset=>toRaw[offset]):columns});
+    let next = index;
+    while (whitespace(text[next])) next++;
+    if (next === text.length) return rows;
+    if (next === index && !line.text.endsWith('-')) return null;
+  }
+  return null;
+}
+
+const listLabel=/^(?:\d+\.|[•·∙‧▪◦–−∗\u0088])$/u;
+const joinedListLabel=/^(\s*(?:\d+\.|[•·∙‧▪◦–−∗\u0088])\s+)(\S[\s\S]*)$/u;
+
+function withoutLeadingLabel(line,measure){
+  const counter=line.runs?.[0];
+  if(typeof counter?.text!=='string')return null;
+  const label=counter.text.trim();
+  const heading=/^\d+(?:\.\d+)*\.?$/u.test(label);
+  let list=listLabel.test(label);
+  let runs=line.runs.slice(1);
+  let joined=false;
+  if((heading||list)&&runs.length){
+    if(runs[0].x<=counter.x+counter.width)return null;
+  }else{
+    // PDF.js can combine a list label and the item text into one font run.
+    const match=joinedListLabel.exec(counter.text);
+    if(!match)return null;
+    const x=measuredCaretStops({runs:[counter]},measure)[match[1].length];
+    const width=counter.x+counter.width-x;
+    if(!(width>0))return null;
+    runs.unshift({...counter,text:match[2],x,width});
+    list=true;
+    joined=true;
+  }
+  const x=runs[0].x;
+  const right=Math.max(...runs.map(run=>run.x+run.width));
+  return {heading,list,joined,line:{...line,x,width:right-x,text:runs.map(run=>run.text).join(' '),runs,originalLine:line}};
+}
+
+function alignWrappedListLabel(rows){
+  const [first,second]=rows;
+  if(!second)return;
+  const line=first.line,x=second.line.x,run=line.runs[0],right=run.x+run.width;
+  // For a merged PDF run the first body position is estimated. An aligned
+  // continuation supplies the measured text column of the same item.
+  if(x<=line.originalLine.x||x>=right||Math.abs(x-line.x)>line.height||
+      rows.slice(2).some(row=>Math.abs(row.line.x-x)>0.5))return;
+  first.line={...line,x,width:line.x+line.width-x,runs:[{...run,x,width:right-x},...line.runs.slice(1)]};
+}
+
+const wordKey=word=>word.replace(/[ﬀﬁﬂﬃﬄ]/gu,char=>ligatures[char]).normalize('NFC');
+const initialWord=text=>text.match(/^[\p{L}\p{N}\p{M}]+/u)?.[0];
+
+function clipLineStart(line,offset,measure){
+  const runs=line.runs||[line];
+  let start=0;
+  for(const [index,run] of runs.entries()){
+    const end=start+run.text.length;
+    if(offset>=start&&offset<end){
+      const x=measuredCaretStops(line,measure)[offset],width=run.x+run.width-x;
+      if(!(width>0))return null;
+      const text=line.text.slice(offset);
+      return {...line,text,x,width:line.x+line.width-x,originalLine:line,prefixLength:offset,
+        runs:[{...run,x,width,text:run.text.slice(offset-start)},...runs.slice(index+1)]};
+    }
+    start=end+1; // groupTextRuns joins font runs with one synthetic space.
+  }
+  return null;
+}
+
+const rtlScript=/[\p{Script=Hebrew}\p{Script=Arabic}]/u;
+const mixedLine=line=>!isRTLLine(line)&&rtlScript.test(line.text||'');
+const glyphBag=text=>Array.from(normalizedDisplay(text).replace(/\s+/gu,'')).sort().join('');
+
+export function findBidiCandidates(view,groups){
+  const lineByBag=new Map(),seenLines=new Set();
+  for(const page of view.pages||[]){
+    if(page.inlineReason||page.selectionReason&&!view.lazy)continue;
+    for(const line of page.lines){
+      if(line.text.length>320||!rtlScript.test(line.text))continue;
+      const key=glyphBag(line.text);
+      if(seenLines.has(key))lineByBag.delete(key);
+      else if(mixedLine(line))lineByBag.set(key,line);
+      seenLines.add(key);
+    }
+  }
+  const sourcesByBag=new Map(),seenSources=new Set();
+  for(const [order,{file,primary,paragraphs}] of groups.entries()){
+    for(const flow of paragraphs.length?paragraphs:[primary]){
+      if(flow.text.length>320||!rtlScript.test(flow.text)||/[\r\n\t]/u.test(flow.text))continue;
+      const key=glyphBag(flow.text);
+      if(!lineByBag.has(key))continue;
+      if(seenSources.has(key)){sourcesByBag.delete(key);continue}
+      seenSources.add(key);
+      if(flow.list_item||flow.numbered_heading!==undefined||flow.partial_start||flow.literal_text!==undefined)continue;
+      sourcesByBag.set(key,{file,flow,order});
+    }
+  }
+  const byPage=new Map();
+  for(const [key,source] of sourcesByBag){
+    const line=lineByBag.get(key);
+    if(!byPage.has(line.page))byPage.set(line.page,[]);
+    byPage.get(line.page).push({...source,line});
+  }
+  return byPage;
+}
+
+function editableBidiLayout(document,flow,line,layout){
+  const first=line.runs?.[0];
+  const plain=buildPlainProjection({text:flow.text,content:flow.expected,start:0});
+  if(plain?.length!==1||!first?.font||!Number.isFinite(line.baseline)||
+      line.runs.some(run=>run.font!==first.font||Math.abs(run.size-first.size)>0.05||
+        Math.abs(run.baseline-line.baseline)>0.5))return null;
+  // Some rows have the same glyph order in either base direction. Preserve
+  // that proven order and use the first strong letter for local draft alignment.
+  const {clusters}=layout;
+  const initial=flow.text.match(/\p{Letter}/u)?.[0];
+  const base=layout.base??(initial&&rtlScript.test(initial)?'rtl':'ltr');
+  const font=first.size+'px '+JSON.stringify(first.font)+', Arial, serif';
+  const [original]=measureBidiOrders(document,flow.text,{font,bases:[base]});
+  if(original?.length!==clusters.length)return null;
+  const advance=original.at(-1).right;
+  const ratio=line.width/advance;
+  if(!Number.isFinite(ratio)||ratio<0.8||ratio>1.25)return null;
+  const left=line.x,right=left+line.width;
+  if(original.some((glyph,i)=>glyph.start!==clusters[i].start||
+      Math.abs((glyph.left+glyph.right)*ratio/2+left-(clusters[i].left+clusters[i].right)/2)>1.5))return null;
+  return {base,font,ratio,left,right};
+}
+
+export function bindBidiPage(index,sources,document,candidates,glyphs){
+  const mapped=[];
+  for(const {file,flow,order,line} of candidates){
+    const [start,end]=flow.range;
+    if(index.byLine.has(line)||index.entries.some(entry=>entry.file===file&&entry.start<end&&start<entry.end))continue;
+    const glyphsOnLine=glyphs.filter(({x,y,width,height})=>x+width/2>=line.x-1&&x+width/2<=line.x+line.width+1&&
+      y+height/2>=line.y-1&&y+height/2<=line.y+line.height+1);
+    const layout=bindBidiGlyphLayout(measureBidiOrders(document,flow.text),glyphsOnLine);
+    if(!layout)continue;
+    const bidiLayout=editableBidiLayout(document,flow,line,layout);
+    const row={line,start:0,end:flow.text.length,clusters:layout.clusters};
+    const entry={file,kind:'source',start,end,content:flow.expected,expected_source:sources[file],
+      text:flow.text,rows:[row],page:line.page,readOnly:!bidiLayout,bidiLayout,order};
+    const item={entry,row};
+    index.byLine.set(line,item);
+    if(!index.bySource.has(file))index.bySource.set(file,new Map());
+    index.bySource.get(file).set(start,entry);
+    const at=index.entries.findIndex(existing=>existing.order>order||existing.order===order&&existing.start>start);
+    if(at<0)index.entries.push(entry);
+    else index.entries.splice(at,0,entry);
+    mapped.push(line);
+  }
+  return mapped;
+}
+
+export function buildInlineIndex(view, groups, sources, measure=null) {
+  const byLine = new Map(), bySource = new Map(), entries=[];
+  const lines = (view.pages || []).flatMap(page=>
+    ('inlineReason' in page?page.inlineReason:page.selectionReason)?[]:page.lines);
+  const rendered=lines.map(line=>displayProjection(line.text||''));
+  const byInitial = new Map(),labelledByInitial=new Map();
+  const continuationStarts=new Map();
+  for(const {primary,paragraphs} of groups){
+    for(const range of [primary,...paragraphs]){
+      const word=range.partial_start&&initialWord(range.text);
+      if(word)continuationStarts.set(wordKey(word),[]);
+    }
+  }
+  for (const [index,projection] of rendered.entries()) {
+    const initial = initialKey(projection.text);
+    if (!byInitial.has(initial)) byInitial.set(initial,[]);
+    byInitial.get(initial).push(index);
+    if(continuationStarts.size){
+      for(const token of (lines[index].text||'').matchAll(/[\p{L}\p{N}\p{M}]+/gu)){
+        if(token.index>0&&space(lines[index].text[token.index-1]))
+          continuationStarts.get(wordKey(normalizedDisplay(token[0])))?.push({index,offset:token.index});
+      }
+    }
+    const labelled=withoutLeadingLabel(lines[index],measure);
+    if(labelled){
+      const body=displayProjection(labelled.line.text),key=initialKey(body.text);
+      if(!labelledByInitial.has(key))labelledByInitial.set(key,[]);
+      labelledByInitial.get(key).push({n:index,...labelled,rendered:body});
+    }
+  }
+  const matchText=(flow,text,literalPunctuation)=>{
+    const source=canonicalProjection(text),result=[];
+    const initial=initialKey(source.text);
+    const add=(n,title=null)=>{
+      const rows=matchRows(lines,rendered,source,n,title);
+      if(!rows)return;
+      const firstPage=rows[0].line.page,lastPage=rows.at(-1).line.page;
+      const multiPage=firstPage!==lastPage;
+      // Only a uniquely matched ordinary paragraph may continue onto a
+      // consecutive page. A rendered heading, label, or unmapped line between
+      // the pieces still prevents matchRows from consuming the passage.
+      if(multiPage&&(title||flow.numbered_heading!==undefined||flow.list_item||flow.partial_start||text.includes('\n')||
+          rows.some(({line},i)=>i&&line.page-rows[i-1].line.page>1)))return;
+      // A visual run order alone cannot locate the logical caret in mixed text.
+      if(rows.some(({line})=>!isRTLLine(line)&&line.runs?.some(run=>
+        run.direction==='rtl'||/[\p{Script=Hebrew}\p{Script=Arabic}]/u.test(run.text))))return;
+      if(title?.offset){
+        const clipped=clipLineStart(lines[n],title.offset,measure);
+        if(!clipped)return;
+        rows[0].line=clipped;
+      }
+      if(flow.list_item&&title?.joined)alignWrappedListLabel(rows);
+      result.push({n,end:n+rows.length,rows,text,literalPunctuation,multiPage});
+    };
+    if(!flow.list_item)for(const n of byInitial.get(initial)||[])add(n);
+    if(flow.partial_start){
+      const word=initialWord(text);
+      for(const {index,offset} of word&&continuationStarts.get(wordKey(word))||[]){
+        const line=lines[index],text=line.text.slice(offset);
+        add(index,{line:{...line,text},rendered:displayProjection(text),offset});
+      }
+      result.sort((a,b)=>a.n-b.n);
+    }
+    if(flow.numbered_heading===true||flow.list_item===true){
+      for(const labelled of labelledByInitial.get(initial)||[]){
+        if((flow.numbered_heading&&labelled.heading)||(flow.list_item&&labelled.list))add(labelled.n,labelled);
+      }
+      result.sort((a,b)=>a.n-b.n);
+    }
+    return result;
+  };
+  const match=flow=>{
+    if(flow.literal_text===undefined)return matchText(flow,flow.text,undefined);
+    // Both readings belong to the same source range. Resolve their locations
+    // together so a standard-font copy cannot hide an ambiguous literal copy.
+    return [...matchText(flow,flow.text,false),...matchText(flow,flow.literal_text,true)]
+      .sort((a,b)=>a.n-b.n);
+  };
+  const candidates=groups.flatMap(({file,primary,paragraphs},order)=>{
+    const options=match(primary);
+    if(options.length)return [{file,flow:primary,options,order}];
+    return paragraphs.map(flow=>({file,flow,primary,options:match(flow),order}));
+  });
+  const matches=candidates.map(item=>item.options);
+  // Reading order resolves repeated occurrences when the entire sequence has
+  // a unique alignment. Keep ambiguous rendered copies out of the index.
+  const earliest=[],latest=[];
+  let lower=0,upper=lines.length;
+  for (const options of matches) {
+    const first=options.find(m=>m.n>=lower);
+    earliest.push(first);
+    if(first) lower=first.end;
+  }
+  for (let i=matches.length-1;i>=0;i--) {
+    const last=matches[i].findLast(m=>m.end<=upper);
+    latest[i]=last;
+    if(last) upper=last.n;
+  }
+  const slices=new Map();
+  for (const [i,{file,flow,primary,order}] of candidates.entries()) {
+    if (!earliest[i] || earliest[i]!==latest[i]) continue;
+    const {rows,text,literalPunctuation,multiPage}=earliest[i];
+    const generatedAnchors=flow.generated_anchors?.map(([from,to,literal,position])=>
+      literalPunctuation?[literal,literal+to-from,position]:[from,to,position]);
+    const entry={file,kind:'source',start:flow.range[0],end:flow.range[1],content:flow.expected,
+      ...(generatedAnchors?{generatedAnchors}:{}),
+      expected_source:sources[file],text,rows,page:rows[0].line.page,literalPunctuation,order,
+      ...(matches[i].length>1 ? {repeatedText:true} : {}),
+      ...(multiPage ? {multiPage:true} : {}),
+      ...(flow.heading_after===undefined ? {} : {headingAfter:flow.heading_after}),
+      ...(flow.list_item ? {listItem:true} : {}),
+      ...(flow.ordinary_bullet ? {ordinaryBullet:true} : {}),
+      ...(flow.numbered_tail ? {numberedTail:true} : {})};
+    // A page break can split a source flow, but adjacent paragraphs on either
+    // page still share an editable passage when both mappings are unique.
+    const previous=entries.at(-1);
+    if(primary&&previous&&candidates[i-1]?.primary===primary&&earliest[i-1]?.end===earliest[i].n&&
+        previous.file===file&&previous.page===entry.page&&!previous.multiPage&&!entry.multiPage&&
+        (previous.literalPunctuation===undefined||literalPunctuation===undefined||
+          previous.literalPunctuation===literalPunctuation)){
+      if(!slices.has(file))slices.set(file,sourceReader(sources[file]));
+      const source=slices.get(file),gap=source(previous.end,entry.start);
+      if(/^[\t \r\n]*$/u.test(gap)&&gap.split('\n').length>=3){
+        const shift=previous.text.length+1;
+        if(generatedAnchors){
+          (previous.generatedAnchors??=[]).push(...generatedAnchors.map(([from,to,position])=>
+            [from+shift,to+shift,position]));
+        }
+        previous.text+='\n'+entry.text;
+        previous.end=entry.end;
+        previous.literalPunctuation??=literalPunctuation;
+        if(entry.repeatedText)previous.repeatedText=true;
+        previous.content=source(previous.start,entry.end);
+        previous.rows.push(...rows.map(row=>({...row,start:row.start+shift,end:row.end+shift,
+          offsets:row.offsets.map(offset=>offset+shift)})));
+        continue;
+      }
+    }
+    entries.push(entry);
+  }
+  for(const entry of entries){
+    const {file,rows}=entry;
+    if(entry.multiPage){
+      entry.rowsByPage=new Map();
+      for(const row of rows){
+        const number=row.line.page;
+        if(!entry.rowsByPage.has(number))entry.rowsByPage.set(number,[]);
+        entry.rowsByPage.get(number).push(row);
+      }
+    }
+    if(!bySource.has(file))bySource.set(file,new Map());
+    bySource.get(file).set(entry.start,entry);
+    for(const row of rows) {
+      row.stops=measuredCaretStops(row.line,measure);
+      byLine.set(row.line.originalLine||row.line,{entry,row});
+    }
+  }
+  return {byLine,bySource,entries,sourceSlices:slices};
+}
+
+export function findInlineFlow(view,policy) {
+  const entry=view.inlineIndex?.bySource.get(policy.file)?.get(policy.start);
+  if(entry && !entry.readOnly && !entry.multiPage && entry.text===policy.text)
+    return {page:view.pages.find(p=>p.number===entry.page),rows:entry.rows,entry};
+  throw Error('The typeset result could not be matched to the edited passage.');
+}
+
+// Only transfer an insertion at the split point. The rest of the draft
+// still refers to the original item until the private compile has finished.
+export function insertedAtInlineChange(original, draft, at) {
+  const before = original.slice(0, at), after = original.slice(at);
+  if (draft.length < original.length || !draft.startsWith(before) || !draft.endsWith(after))
+    return null;
+  return draft.slice(at, draft.length - after.length);
+}
+
+export function adjacentBulletJoin(index, entry, forward=false) {
+  const position = index?.entries.indexOf(entry) ?? -1;
+  if (position < 0) return null;
+  const first = forward ? entry : index.entries[position - 1];
+  const second = forward ? index.entries[position + 1] : entry;
+  if (!first?.ordinaryBullet || !second?.ordinaryBullet || first.file !== second.file || first.page !== second.page
+      || first.expected_source !== second.expected_source
+      || first.content !== first.text || second.content !== second.text)
+    return null;
+  const read = sourceReader(entry.expected_source);
+  if (!/^[ \t\r\n]+\\item[ \t\r\n]+$/u.test(read(first.end, second.start))) return null;
+  return {first, second, selection:{...first, end:second.end, content:read(first.start,second.end)}};
+}
+
+export function findSplitBullet(view, policy) {
+  const {entry} = findInlineFlow(view, policy);
+  const second = view.inlineIndex.bySource.get(policy.file)?.get(policy.secondStart);
+  if (entry.ordinaryBullet && second?.ordinaryBullet && second.page === entry.page
+      && second.file === entry.file && second.text === policy.second)
+    return {page:view.pages.find(page=>page.number===second.page), entry:second};
+  throw Error('Both bullet items need a unique mapping on the same page.');
+}
+
+export function measuredCaretStops(line,measure) {
+  if(line.prefixLength)return measuredCaretStops(line.originalLine,measure).slice(line.prefixLength);
+  // Use the individual PDF font and width of each run, including mixed style.
+  const stops=[],rtl=isRTLLine(line);
+  for(const run of line.runs || [line]) {
+    const text=run.text??line.text,x=run.x??line.x,width=run.width??line.width;
+    stops.push(rtl?x+width:x);
+    if(measure) measure.font=run.size+'px '+(run.font?JSON.stringify(run.font)+', serif':'serif');
+    const advance=s=>measure?.measureText(s).width??s.length,total=advance(text)||1;
+    for(let i=1;i<=text.length;i++){
+      const fraction=advance(text.slice(0,i))/total;
+      stops.push(x+width*(rtl?1-fraction:fraction));
+    }
+  }
+  return stops;
+}
+
+export function caretOffset(stops,x,allowed=null) {
+  if(!Number.isFinite(x)||!stops.length)return null;
+  const descending=stops[0]>stops.at(-1);
+  let right=stops.findIndex(stop=>descending?stop<x:stop>x);
+  if(right<0)right=stops.length;
+  let left=right-1;
+  if(allowed){
+    while(left>=0&&!allowed(left))left--;
+    while(right<stops.length&&!allowed(right))right++;
+  }
+  if(left<0)return right<stops.length?right:null;
+  if(right===stops.length)return left;
+  return Math.abs(x-stops[left])<=Math.abs(stops[right]-x)?left:right;
+}
+
+/** Return the logical start of the glyph interval hit by a pointer. */
+export function caretInterval(stops,offsets,x,allowed=null){
+  if(!Number.isFinite(x))return null;
+  let previous=-1;
+  for(const [index,stop] of stops.entries()){
+    if(allowed&&!allowed(index))continue;
+    if(previous>=0&&offsets[previous]!==offsets[index]&&
+      x>=Math.min(stops[previous],stop)&&x<Math.max(stops[previous],stop))return offsets[previous];
+    previous=index;
+  }
+  return null;
+}
+
+export function isRTLLine(line) {
+  const runs=line?.runs;
+  if(!runs?.length)return false;
+  // A row with only right-to-left runs has one logical direction even when
+  // a font change splits it. Overlap leaves the run order ambiguous.
+  const script=/[\p{Script=Hebrew}\p{Script=Arabic}]/u;
+  const characters=/^[\p{Script_Extensions=Hebrew}\p{Script_Extensions=Arabic}\p{Mark}\p{Punctuation}\p{White_Space}]+$/u;
+  return runs.every(({text,direction,x,width},i)=>direction==='rtl'&&typeof text==='string'&&
+    !/\p{N}/u.test(text)&&characters.test(text)&&(!i||x+width<=runs[i-1].x))&&
+    runs.some(({text})=>script.test(text));
+}

@@ -139,6 +139,15 @@ struct HistoryEntry {
     last_revision: Revision,
 }
 
+/// Checked source coordinates for one visual history entry.
+#[derive(Clone, Debug)]
+#[cfg_attr(feature = "recovery-serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "recovery-serde", serde(deny_unknown_fields))]
+pub struct VisualHistorySelection {
+    pub before: Option<Selection>,
+    pub after: Option<Selection>,
+}
+
 /// Only the creating session can commit this immutable candidate. The service
 /// must validate compiler/PDF results before committing a visual candidate.
 pub struct Prepared {
@@ -235,17 +244,25 @@ impl Session {
         self.selection.as_ref()
     }
     pub fn set_selection(&mut self, selection: Selection) -> EditResult<()> {
-        validate_selection(&self.sources, &selection)?;
+        self.replace_selection(Some(selection))
+    }
+    pub fn replace_selection(&mut self, selection: Option<Selection>) -> EditResult<()> {
+        if let Some(selection) = &selection {
+            validate_selection(&self.sources, selection)?;
+        }
+        self.record_selection(selection);
+        Ok(())
+    }
+    fn record_selection(&mut self, selection: Option<Selection>) {
         if let Some(entry) = self
             .cursor
             .checked_sub(1)
             .and_then(|i| self.history.get_mut(i))
             .filter(|e| e.last_revision == self.revision)
         {
-            entry.after_selection = Some(selection.clone());
+            entry.after_selection = selection.clone();
         }
-        self.selection = Some(selection);
-        Ok(())
+        self.selection = selection;
     }
 
     pub fn prepare(&self, patch: Patch) -> EditResult<Prepared> {
@@ -275,6 +292,34 @@ impl Session {
         origin: Origin,
         group: Option<TypingGroup>,
     ) -> EditResult<Revision> {
+        self.commit_with_selection(prepared, origin, group, None, true)
+    }
+
+    pub fn commit_visual(
+        &mut self,
+        prepared: Prepared,
+        history: VisualHistorySelection,
+    ) -> EditResult<Revision> {
+        self.commit_with_selection(prepared, Origin::Canvas, None, Some(history), true)
+    }
+
+    /// Commit an operation's final selection decision, including invalidation.
+    pub fn commit_visual_with_resolved_selection(
+        &mut self,
+        prepared: Prepared,
+        history: VisualHistorySelection,
+    ) -> EditResult<Revision> {
+        self.commit_with_selection(prepared, Origin::Canvas, None, Some(history), false)
+    }
+
+    fn commit_with_selection(
+        &mut self,
+        prepared: Prepared,
+        origin: Origin,
+        group: Option<TypingGroup>,
+        history: Option<VisualHistorySelection>,
+        map_after: bool,
+    ) -> EditResult<Revision> {
         if !Arc::ptr_eq(&self.owner, &prepared.owner) {
             return Err(EditError::ForeignSession);
         }
@@ -285,8 +330,28 @@ impl Session {
             return Ok(self.revision);
         }
         let revision = self.next_revision()?;
-        let after_selection = self.selection.as_ref().and_then(|selection| {
-            let selected_change = prepared.forward.files.iter().find(|change| change.file() == selection.file);
+        let (before, after) = match history {
+            Some(history) => {
+                if let Some(selection) = &history.before {
+                    validate_selection(&self.sources, selection)?;
+                }
+                if let Some(selection) = &history.after {
+                    validate_selection(&prepared.sources, selection)?;
+                }
+                (history.before, history.after)
+            }
+            None => (self.selection.clone(), None),
+        };
+        let after_selection = after.or_else(|| {
+            if !map_after {
+                return None;
+            }
+            let selection = before.as_ref()?;
+            let selected_change = prepared
+                .forward
+                .files
+                .iter()
+                .find(|change| change.file() == selection.file);
             match selected_change {
                 Some(FileChange::Edit { file, edits }) => position::ChangeMap::from_prepared(
                     self.sources.get(file)?, prepared.sources.get(file)?, edits,
@@ -301,6 +366,7 @@ impl Session {
             origin,
             group,
             revision,
+            before,
             after_selection.clone(),
         );
         self.sources = prepared.sources;
@@ -316,9 +382,9 @@ impl Session {
         origin: Origin,
         group: Option<TypingGroup>,
         revision: Revision,
+        before_selection: Option<Selection>,
         after_selection: Option<Selection>,
     ) {
-        let before_selection = self.selection.clone();
         let bytes = change_bytes(&forward) + change_bytes(&inverse);
         let coalesce = origin == Origin::Source
             && group.is_some()
@@ -363,6 +429,14 @@ impl Session {
             self.history.remove(0);
             self.cursor -= 1;
         }
+    }
+
+    /// Identify the canvas entry that the next history action would traverse.
+    /// Canvas entries do not coalesce, so their commit revisions stay stable.
+    pub fn next_visual_history_revision(&self, redo: bool) -> Option<Revision> {
+        let index = if redo { self.cursor } else { self.cursor.checked_sub(1)? };
+        self.history.get(index).filter(|entry| entry.origin == Origin::Canvas)
+            .map(|entry| entry.last_revision)
     }
 
     /// Undo is a new revision. An outstanding visual candidate remains stale even

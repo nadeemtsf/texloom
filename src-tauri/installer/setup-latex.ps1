@@ -35,14 +35,14 @@ try {
         $file.Dispose()
     }
 
-    Write-Output 'MiKTeX wizard closed. Setting up packages and compiling the Texloom templates.'
+    Write-Output 'MiKTeX wizard closed. Setting up packages and compiling the Texloom Article.'
     # Include paths added by MiKTeX while the Texloom installer was running.
     $env:Path = @([Environment]::GetEnvironmentVariable('Path', 'Machine'),
         [Environment]::GetEnvironmentVariable('Path', 'User'), $env:Path) -join ';'
     $probe = Start-Process -FilePath $TexloomPath -ArgumentList '--prepare-latex-for-setup' -WindowStyle Hidden -PassThru
     try {
         $probe.WaitForExit()
-        if ($probe.ExitCode -ne 0) { throw 'LaTeX could not compile the Texloom templates after setup.' }
+        if ($probe.ExitCode -ne 0) { throw 'LaTeX could not compile the Texloom Article after setup.' }
     } finally {
         $probe.Dispose()
     }

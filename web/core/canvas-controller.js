@@ -1,10 +1,11 @@
 import {intersects,normalizedRectangle} from './geometry.js';
 import {performanceOutcome} from './performance-diagnostics.js';
+import {measuredCaretStops} from './inline-text.js';
 
 /** DOM gestures are isolated from source edits and compilation. */
 export class CanvasController {
-  constructor({getSession,resolve,move,edit,selected,notify,eventWindow=globalThis.window,diagnostics=null}) {
-    Object.assign(this,{getSession,resolve,move,edit,onSelected:selected,notify,eventWindow,diagnostics});
+  constructor({getSession,resolve,move,reorder,edit,inlineEdit,restoreInlineRangePage,releaseInlineRangePage,revealSource,selected,notify,eventWindow=globalThis.window,diagnostics=null}) {
+    Object.assign(this,{getSession,resolve,move,reorder,edit,inlineEdit,restoreInlineRangePage,releaseInlineRangePage,revealSource,onSelected:selected,notify,eventWindow,diagnostics});
     this.view=null;this.selection=null;this.pending=0;this.hits=[];
     this.cancelGesture=null;this.pageHandlers=new Map();
     this.onEscape=e=>{if(e.key==='Escape'){this.cancelGesture?.();this.clear()}};
@@ -17,31 +18,188 @@ export class CanvasController {
   clear(){this.cancelGesture?.();this.pending++;this.selection=null;this.hits=[];this.drawFrame();this.onSelected(null)}
   bind(view) {
     this.cancelGesture?.();this.unbindPages();this.view=view;this.pending++;this.hits=[];
-    for(const {shell,lines,number} of view.pages){
-      for(const line of lines){
-        const hit=document.createElement('button');hit.type='button';hit.className='line-hit';hit.tabIndex=-1;
-        hit.setAttribute('aria-label','Select text: '+line.text);
-        this.position(hit,line,view.scale);shell.append(hit);
-        hit.onclick=e=>{e.stopPropagation();this.lastClick={time:performance.now(),x:e.clientX,y:e.clientY};this.selectHits(e.shiftKey?[...this.hits,line]:[line],number)};
-        hit.ondblclick=e=>{e.stopPropagation();this.selectHits([line],number,true)};
-      }
-      const handler=event=>this.marquee(event,shell,lines,number);
-      shell.addEventListener('pointerdown',handler);this.pageHandlers.set(shell,handler);
+    if(!view){
+      this.selection=null;this.onSelected(null);return;
     }
+    if(view.loadDirectionalPage)view.pageVisible=page=>{
+      void view.loadDirectionalPage(page.number).then(lines=>{
+        if(this.view!==view)return;
+        for(const line of lines){
+          const item=view.inlineIndex.byLine.get(line);
+          if(item)page.inlineLineHits?.get(line)?.setAttribute('data-inline-source',item.entry.file);
+        }
+      });
+    };
+    if(view.lazy){
+      const measure=document.createElement('canvas').getContext?.('2d');
+      view.pagePainted=page=>{
+        if(this.view!==view)return;
+        for(const line of page.lines){
+          const mapped=view.inlineIndex?.byLine.get(line);
+          if(mapped&&!mapped.row.clusters)mapped.row.stops=measuredCaretStops(mapped.row.line,measure);
+        }
+        this.bindPage(view,page);
+        this.restoreInlineRangePage?.(view,page);
+      };
+      view.pageEvicted=page=>{
+        this.unbindPage(page.shell);
+        this.releaseInlineRangePage?.(view,page);
+      };
+      for(const page of view.pages)if(page.paintedVersion>=0)view.pagePainted(page);
+    }else for(const page of view.pages)this.bindPage(view,page);
     if(this.selection?.kind==='object'){
       const object=(view.result.objects||[]).find(o=>o.id===this.selection.id),bounds=view.objects.get(this.selection.id);
       this.selection=object&&bounds?{...object,...bounds,kind:'object'}:null;
     }else this.selection=null;
     this.drawFrame();this.onSelected(this.selection);
   }
+  bindPage(view,page) {
+    const {shell,lines,number}=page;
+    if(this.pageHandlers.has(shell))return;
+    page.inlineLineHits=new WeakMap();
+      for(const line of lines){
+        const hit=document.createElement('button');hit.type='button';hit.className='line-hit';hit.tabIndex=-1;
+        hit.setAttribute('aria-label','Select text: '+line.text);
+        const editable=view.inlineIndex?.byLine.get(line);
+        if(editable)hit.setAttribute('data-inline-source',editable.entry.file);
+        page.inlineLineHits.set(line,hit);
+        this.position(hit,line,view.scale);shell.append(hit);
+        let plainClicks=0;
+        const unmodified=e=>!e.ctrlKey&&!e.metaKey&&!e.shiftKey&&!e.altKey;
+        hit.onpointerdown=e=>{
+          if(this.getSession().mode!=='inline')return;
+          e.preventDefault();
+          if(e.button!==0||e.pointerType!=='mouse'||!unmodified(e))plainClicks=0;
+          if(e.button===0&&e.pointerType==='mouse'&&!e.ctrlKey&&!e.metaKey&&this.view===view){
+            const handled=this.beginInlineSelection(e,line,page,view,hit,released=>{
+              plainClicks=released&&unmodified(e)&&unmodified(released)?plainClicks+1:0;
+            });
+            // A refused plain click still moves focus to its destination.
+            // Otherwise typing would continue in the previously active draft.
+            if(!handled&&unmodified(e))hit.focus({preventScroll:true});
+          }
+        };
+        hit.onclick=e=>{
+          e.stopPropagation();
+          if(this.getSession().mode==='inline'){
+            if(this.view!==view)return;
+            const x=e.detail===0?line.x:(e.clientX-shell.getBoundingClientRect().left)/view.scale;
+            if(e.ctrlKey||e.metaKey)void this.revealSource(line,page,Math.max(line.x,Math.min(x,line.x+line.width)));
+            else if(e.detail===0||e.pointerType!=='mouse')this.inlineEdit(line,page,x,{extend:e.shiftKey});
+            return;
+          }
+          this.lastClick={time:performance.now(),x:e.clientX,y:e.clientY};
+          this.selectHits(e.shiftKey?[...this.hits,line]:[line],number);
+        };
+        hit.ondblclick=e=>{
+          e.stopPropagation();
+          const mode=this.getSession().mode;
+          if(mode==='select')this.selectHits([line],number,true);
+          if(mode==='inline'&&this.view===view&&e.button===0&&unmodified(e)&&plainClicks>=2){
+            e.preventDefault();
+            const x=(e.clientX-shell.getBoundingClientRect().left)/view.scale;
+            this.inlineEdit(line,page,x,{word:true});
+          }
+          plainClicks=0;
+        };
+      }
+      const handler=event=>this.marquee(event,shell,lines,number);
+      shell.addEventListener('pointerdown',handler);this.pageHandlers.set(shell,{handler,page});
+  }
+  unbindPage(shell) {
+    if(this.inlineSelectionShell===shell)this.cancelGesture?.();
+    const binding=this.pageHandlers.get(shell);
+    if(!binding)return;
+    shell.removeEventListener('pointerdown',binding.handler);
+    delete binding.page.inlineLineHits;
+    shell.querySelectorAll('.line-hit').forEach(hit=>hit.remove());
+    this.pageHandlers.delete(shell);
+  }
   unbindPages(){
-    for(const [shell,handler] of this.pageHandlers){shell.removeEventListener('pointerdown',handler);shell.querySelectorAll('.line-hit').forEach(hit=>hit.remove())}
-    this.pageHandlers.clear();
+    if(this.view?.pageVisible)this.view.pageVisible=null;
+    if(this.view?.lazy){this.view.pagePainted=null;this.view.pageEvicted=null}
+    for(const shell of this.pageHandlers.keys())this.unbindPage(shell);
+  }
+  beginInlineSelection(event,line,page,view,hit,recordClick){
+    this.cancelGesture?.();
+    const {pointerId,clientX,clientY}=event,{shell}=page;
+    const x=(clientX-shell.getBoundingClientRect().left)/view.scale;
+    const select=this.inlineEdit(line,page,x,{extend:event.shiftKey,drag:true});
+    if(typeof select!=='function'){recordClick();return select===true}
+    const scroller=shell.closest?.('#preview-scroll');
+    const animation=this.eventWindow;
+    let moved=false,lastPoint=null,frame=null;
+    const selectPoint=(x,y)=>{
+      if(this.view!==view){cancel();return}
+      // Pointer capture keeps events on the first page. Hit-test the actual
+      // position to choose another mounted page under the drag.
+      const underPointer=document.elementFromPoint?.(x,y)?.closest?.('.pdf-page');
+      const destination=this.pageHandlers.get(underPointer)?.page??page;
+      const rect=destination.shell.getBoundingClientRect();
+      if(!select((x-rect.left)/view.scale,(y-rect.top)/view.scale,destination))cancel();
+    };
+    const scrollFrame=()=>{
+      frame=null;
+      if(this.cancelGesture!==cancel||!lastPoint)return;
+      const {x,y}=lastPoint,viewport=scroller.getBoundingClientRect();
+      const edge=Math.min(36,(viewport.bottom-viewport.top)/3);
+      if(edge<=0||x<viewport.left||x>=viewport.right||y<viewport.top-edge||y>=viewport.bottom+edge)return;
+      const distance=y<viewport.top+edge?y-viewport.top-edge:
+        y>viewport.bottom-edge?y-viewport.bottom+edge:0;
+      if(!distance)return;
+      const before=scroller.scrollTop;
+      scroller.scrollTop+=Math.sign(distance)*Math.min(18,Math.ceil(18*Math.abs(distance)/edge));
+      if(scroller.scrollTop===before)return;
+      selectPoint(x,Math.min(viewport.bottom-1,Math.max(viewport.top+1,y)));
+      scheduleScroll();
+    };
+    const scheduleScroll=()=>{
+      if(scroller&&frame===null&&this.cancelGesture===cancel&&animation?.requestAnimationFrame)
+        frame=animation.requestAnimationFrame(scrollFrame);
+    };
+    const move=e=>{
+      if(e.pointerId!==pointerId)return;
+      if(!moved&&Math.hypot(e.clientX-clientX,e.clientY-clientY)<3)return;
+      moved=true;
+      lastPoint={x:e.clientX,y:e.clientY};
+      selectPoint(lastPoint.x,lastPoint.y);
+      scheduleScroll();
+    };
+    const up=e=>{
+      if(e.pointerId!==pointerId)return;
+      move(e);
+      if(this.cancelGesture===cancel){
+        recordClick(!moved?e:null);
+        clean();
+      }
+    };
+    const cancel=e=>{
+      if(e&&e.pointerId!==pointerId)return;
+      recordClick();
+      clean();
+    };
+    const clean=()=>{
+      lastPoint=null;
+      if(frame!==null)animation?.cancelAnimationFrame?.(frame);
+      frame=null;
+      view.inlineDragOrigin=null;
+      for(const [name,handler] of listeners)shell.removeEventListener(name,handler);
+      if(this.cancelGesture===cancel){this.cancelGesture=null;this.inlineSelectionShell=null}
+      if(hit.hasPointerCapture?.(pointerId))hit.releasePointerCapture(pointerId);
+    };
+    const listeners=[['pointermove',move],['pointerup',up],['pointercancel',cancel],['lostpointercapture',cancel]];
+    this.cancelGesture=cancel;this.inlineSelectionShell=shell;
+    view.inlineDragOrigin=page.number;
+    for(const [name,handler] of listeners)shell.addEventListener(name,handler);
+    // Capture on the hit so Chromium keeps the click target on the line.
+    hit.setPointerCapture(pointerId);
+    return true;
   }
   position(el,r,scale){Object.assign(el.style,{left:r.x*scale+'px',top:r.y*scale+'px',width:Math.max(3,r.width*scale)+'px',height:Math.max(8,r.height*scale)+'px'})}
   fresh(){const s=this.getSession();return !!this.view&&s.result?.verification_eligible!==false&&!s.previewZooming&&!s.busy&&s.revision===s.compiled&&!s.client?.pending&&!s.client?.error&&!s.mutating&&!s.composing&&!s.opening}
   async selectHits(hits,page,edit=false){
-    if(this.getSession().mode==='read')return;
+    const mode=this.getSession().mode;
+    if(mode!=='select')return;
     if(!this.fresh())return this.notify('Compile the current source before selecting layout objects. Read text remains available.');
     const reason=this.view.pages.find(p=>p.number===page)?.selectionReason;if(reason)return this.notify(reason);
     hits=[...new Map(hits.filter(h=>h.page===page).map(h=>[h.id,h])).values()];
@@ -52,12 +210,13 @@ export class CanvasController {
     try{
       const resolved=await this.resolve({buildId,page,hits,trace,points:hits.map(h=>({x:h.x+Math.min(h.width/2,15),y:h.baseline-h.height*0.35}))});
       const now=this.getSession();
-      if(serial!==this.pending||revision!==now.revision||now.result?.build_id!==buildId||now.mode==='read'){trace?.finish('stale');return}
+      if(serial!==this.pending||revision!==now.revision||now.result?.build_id!==buildId||now.mode!==mode){trace?.finish('stale');return}
       if(now.sources[resolved.file]!==resolved.expected_source)throw new Error('The source changed. Select the text again.');
       const proof=resolved.proof;
       if(proof?.schema!==1||proof.build_id!==buildId||proof.page!==page)throw new Error('This selection has no current layout proof.');
       const mapped=proof.lines;
-      this.hits=mapped;this.selection={...resolved,x:proof.x,y:proof.y,width:proof.width,height:proof.height,baselineRuns:proof.runs,page,kind:'source',unitKind:resolved.kind};
+      const selection={...resolved,x:proof.x,y:proof.y,width:proof.width,height:proof.height,baselineRuns:proof.runs,baselineLines:proof.lines,page,kind:'source',unitKind:resolved.kind};
+      this.hits=mapped;this.selection=selection;
       const frame=this.drawFrame();this.onSelected(this.selection);frame?.focus({preventScroll:true});
       trace?.mark('selection-ready');trace?.finish('selected',{paint:true,isCurrent:()=>serial===this.pending&&this.fresh()});
       this.notify(`Selected ${resolved.kind}${mapped.length>1?' · '+mapped.length+' visible lines':''}. Drag its frame or double-click to edit.`);
@@ -102,17 +261,50 @@ export class CanvasController {
     frame.ondblclick=event=>{event.stopPropagation();this.edit(selection)};
     frame.onkeydown=event=>{
       const step=event.shiftKey?10:1,directions={ArrowLeft:[-step,0],ArrowRight:[step,0],ArrowUp:[0,-step],ArrowDown:[0,step]};
-      if(directions[event.key]){event.preventDefault();this.move(selection,...directions[event.key])}
+      if(event.altKey&&(event.key==='ArrowUp'||event.key==='ArrowDown')){
+        event.preventDefault();this.reorderNearby(event.key==='ArrowUp');
+      }else if(directions[event.key]){event.preventDefault();this.move(selection,...directions[event.key])}
       else if(event.key==='Enter'){event.preventDefault();this.edit(selection)}
     };
     page.shell.append(frame);return frame;
+  }
+  reorderDestinations(selection){
+    if(!this.reorder||selection?.kind!=='source'||selection.unitKind!=='paragraph')return [];
+    const page=this.view?.pages?.find(item=>item.number===selection.page);
+    const selected=selection.baselineLines;
+    if(!page||!selected?.length)return [];
+    const first=selected[0],last=selected.at(-1);
+    const firstIndex=page.lines.indexOf(first),lastIndex=page.lines.indexOf(last);
+    if(firstIndex<0||lastIndex<0)return [];
+    const candidates=[
+      ...page.lines.slice(0,firstIndex).reverse().map(line=>({line,before:true})),
+      ...page.lines.slice(lastIndex+1).map(line=>({line,before:false})),
+    ];
+    return candidates.map(({line,before})=>{
+      const y=before?line.y-4:line.y+line.height+4;
+      return {line,before,y};
+    });
+  }
+  reorderNearby(before){
+    if(!this.fresh())return;
+    const selection=this.selection;
+    const destination=this.reorderDestinations(selection).find(item=>item.before===before);
+    if(destination)return this.reorder(selection,{...destination,wholeParagraph:true});
+    this.notify('There is no neighboring paragraph in that direction.');
   }
   drag(event,frame,selection){
     if(event.button!==0||!this.fresh()||this.getSession().mode==='read')return;
     this.cancelGesture?.();const pointerId=event.pointerId;
     event.preventDefault();event.stopPropagation();frame.focus({preventScroll:true});frame.setPointerCapture(event.pointerId);
-    const origin={x:event.clientX,y:event.clientY};let delta=null,previewMeasured=false;
+    const origin={x:event.clientX,y:event.clientY};let delta=null,previewMeasured=false,destination=null,cue=null;
     const factor=this.view.scale;
+    const destinations=this.reorderDestinations(selection);
+    const shell=this.view.pages?.find(page=>page.number===selection.page)?.shell;
+    const destinationAt=e=>{
+      if(e.altKey||!destinations.length||!shell)return null;
+      const rect=shell.getBoundingClientRect(),x=(e.clientX-rect.left)/factor,y=(e.clientY-rect.top)/factor;
+      return destinations.find(item=>Math.abs(y-item.y)<=6&&x>=item.line.x-20&&x<=item.line.x+item.line.width+20)||null;
+    };
     const move=e=>{
       if(e.pointerId!==pointerId)return;
       const snap=v=>e.altKey?Math.round(v*100)/100:Math.round(v/2)*2;
@@ -121,17 +313,37 @@ export class CanvasController {
       delta={x:snap((e.clientX-origin.x)/factor),y:snap((e.clientY-origin.y)/factor)};
       frame.style.transform=`translate(${delta.x*this.view.scale}px,${delta.y*this.view.scale}px)`;
       frame.classList.add('dragging');
+      if(destinations.length&&shell){
+        destination=destinationAt(e);
+        if(destination){
+          if(!cue){
+            cue=document.createElement('div');cue.className='paragraph-drop-line';
+            shell.append(cue);
+          }
+          const {line,y:dropY}=destination;
+          Object.assign(cue.style,{left:line.x*factor+'px',top:dropY*factor+'px',width:Math.max(40,line.width*factor)+'px'});
+        }else{cue?.remove();cue=null}
+      }
       trace?.mark('preview-updated');trace?.finish('feedback',{paint:true,isCurrent:()=>this.cancelGesture===cancel&&this.fresh()});
     };
     // A moving outline is honest feedback until target-only paint is proven.
     // Cropping the page would copy background ink; masking would erase it.
-    const clean=()=>{frame.style.transform='';frame.classList.remove('dragging');if(this.cancelGesture===cancel)this.cancelGesture=null};
+    const clean=()=>{cue?.remove();frame.style.transform='';frame.classList.remove('dragging');if(this.cancelGesture===cancel)this.cancelGesture=null};
     const unbind=()=>{frame.removeEventListener('pointermove',move);frame.removeEventListener('pointerup',up);frame.removeEventListener('pointercancel',cancel);frame.removeEventListener('lostpointercapture',cancel)};
-    const cancel=e=>{if(e&&e.pointerId!==pointerId)return;unbind();clean()};const up=async e=>{if(e.pointerId!==pointerId)return;const trace=delta&&(delta.x||delta.y)?this.diagnostics?.begin('text-move'):null;unbind();this.lastClick=null;try{if(delta&&(delta.x||delta.y))await this.move(selection,delta.x,delta.y,trace)}finally{clean()}};
+    const cancel=e=>{if(e&&e.pointerId!==pointerId)return;unbind();clean()};const up=async e=>{
+      if(e.pointerId!==pointerId)return;
+      unbind();this.lastClick=null;
+      const dropped=delta&&(Number.isFinite(e.clientX)?destinationAt(e):destination);
+      try{
+        if(!this.fresh())return;
+        if(dropped)await this.reorder(selection,dropped);
+        else if(delta&&(delta.x||delta.y))await this.move(selection,delta.x,delta.y,this.diagnostics?.begin('text-move'));
+      }finally{clean()}
+    };
     this.cancelGesture=cancel;frame.addEventListener('pointermove',move);frame.addEventListener('pointerup',up);frame.addEventListener('pointercancel',cancel);frame.addEventListener('lostpointercapture',cancel);
   }
   marquee(event,shell,lines,page){
-    if(event.button!==0||event.target.closest('button,.block,.text-object-frame')||!this.fresh()||this.getSession().mode==='read')return;
+    if(event.button!==0||event.target.closest('button,.block,.text-object-frame')||!this.fresh()||['inline','read'].includes(this.getSession().mode))return;
     this.cancelGesture?.();const pointerId=event.pointerId;
     const rect=shell.getBoundingClientRect(),scale=this.view.scale;
     const point=e=>({x:(e.clientX-rect.left)/scale,y:(e.clientY-rect.top)/scale}),origin=point(event);

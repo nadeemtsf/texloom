@@ -35,7 +35,7 @@ Three new pre-fix regressions reproduced wrong retained offsets after a prefix i
 
 The domain tests include a separate tagged-character splice oracle: original-character tags distinguish equal bytes from replacement text, and expected preserved ranges are derived without coordinate-delta formulas. Tests enumerate forward/reversed ranges over mixed Unicode and structural characters, plus explicit affinity, inverse-deletion, typed-conversion, history and checkpoint cases. These are development regressions, not independent final-document trials.
 
-The dated engineering receipt records completed checks and exact hashes. Actual Windows selection/caret/input behavior remains owner-pending. The initial coordinate fix was included in the later r9 binary; its [navigation receipt](../evidence/pdf-navigation-2026-11-10.json) records the distinct source/artifact and pending owner checks. No engine/PDF, latency, usability or final-evaluation result follows from source-coordinate tests.
+The dated engineering receipt records completed checks and exact hashes. Actual Windows selection/caret/input behavior remains owner-pending. The initial coordinate fix was included in the later r9 binary; its navigation receipt records the distinct source/artifact and pending owner checks. No engine/PDF, latency, usability or final-evaluation result follows from source-coordinate tests.
 
 ## Later 10 November: snapshot-bound source anchors
 
@@ -47,4 +47,34 @@ The original anchor remains stale after a real change; advancing requires an act
 
 Two valid mapped endpoints do not prove preservation of the interval between them. Use the intact-range map/canonical selection policy and the required structural/render evidence; entity references retain their own stricter revision checks. A cross-module negative control keeps a replaced entity stale even when both source point endpoints survive.
 
-Owned maps can outlive input buffers and retain that file's before/after text; callers must release obsolete maps. They are not added to history, and the normal typing path still borrows text without opting into extra snapshots. No memory/latency benchmark is inferred. These newer anchor APIs are core-only and are not in the already prepared r9 executable or native IPC/UI. Native transport, grapheme/bidi navigation, rendered identity and operation verification remain open.
+## Revision-bound source selections
+
+`Session::source_selection` captures a validated primary and secondary
+selection without changing the active editor selection. A
+`SourceChangeReceipt` can advance the whole selection from its previous
+revision using the same intact-range policy as canonical history. Selection
+direction and every unchanged range survive together. Losing any selected
+interval invalidates the captured selection.
+
+A one-file receipt advances captures in other files without changing
+their offsets. A no-op keeps the revision. Undo, Redo and recovery use
+canonical history and session identity, so an older external capture
+requires a new capture after those transitions. This API supplies
+source-byte coordinates for callers of the guarded source-edit lane.
+
+`IntentPlan::candidate_selection` can also project a captured selection onto
+the prospective candidate. For a planned paragraph move, an interval within
+one moved body follows its exact occurrence. A caret at a body's ending
+boundary follows the ordinary source change map. Unchanged separators retain
+their source-slot coordinates. A range crossing a moved body boundary
+invalidates the whole capture. The result supplies coordinates for the
+candidate and leaves the current session selection and history intact.
+
+Applying a guarded paragraph move as a source draft uses the same mapping
+for the current selection. Undo restores its original coordinates and Redo
+restores the moved selection. When draft recovery is enabled and the
+identity mapping differs from ordinary patch mapping, the native command
+protects the mapped selection and its history in a checkpoint before
+publishing the draft.
+
+Owned maps can outlive input buffers and retain that file's before/after text, so callers must release obsolete maps. They are not added to history, and the normal typing path still borrows text without opting into extra snapshots. No memory/latency benchmark is inferred. External receipt and captured selection APIs remain in core. Grapheme/bidi navigation, rendered identity and operation verification remain open.

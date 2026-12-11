@@ -10,19 +10,25 @@ pub struct TextObject {
     pub bounds: [f64; 4],
     pub selected: bool,
 }
-pub fn marked(
+pub struct MarkMatch<'a> {
+    pub selected: bool,
+    pub underline: Option<(&'a str, usize)>,
+}
+pub fn marked<'a>(
     api: &Pdfium,
     object: Handle,
     name: &str,
+    rules: &BTreeSet<&'a str>,
     page: i32,
     instances: &mut BTreeSet<(i32, usize)>,
-) -> Result<bool> {
+) -> Result<MarkMatch<'a>> {
     let count = unsafe { (api.FPDFPageObj_CountMarks)(object) };
     check(
         (0..=64).contains(&count),
         "Invalid or excessive marked-content stack",
     )?;
     let (mut hit, mut texloom) = (false, 0);
+    let mut underline = None;
     for index in 0..count {
         let mark = unsafe { (api.FPDFPageObj_GetMark)(object, index as u32) };
         check(!mark.is_null(), "Missing marked-content handle")?;
@@ -60,12 +66,18 @@ pub fn marked(
             hit = true;
             instances.insert((page, mark as usize));
         }
+        if let Some(rule) = rules.get(value.as_str()) {
+            check(hit && underline.is_none(), "Underline marker is not nested in one text target")?;
+            underline = Some((*rule, mark as usize));
+        } else if !rules.is_empty() && hit && value.starts_with("TexloomUnderline_") {
+            return Err("Unexpected underline marker inside the selected passage".into());
+        }
     }
     check(
         !hit || texloom == 1,
         "Nested Texloom identities are unsupported",
     )?;
-    Ok(hit)
+    Ok(MarkMatch { selected: hit, underline })
 }
 pub fn attribute(records: &mut [Value], objects: &[TextObject], height: f64) -> Result<usize> {
     check(

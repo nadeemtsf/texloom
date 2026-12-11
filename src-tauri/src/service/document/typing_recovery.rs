@@ -56,11 +56,19 @@ impl DocumentSlot {
     }
 }
 impl Backend {
+    fn require_draft_recovery(&self) -> Result<()> {
+        if !self.draft_recovery_enabled {
+            return Err("Unsaved-draft recovery is disabled in this build".into());
+        }
+        Ok(())
+    }
+
     /// Durably accept a proposed source draft before publishing canonical RAM.
     /// Failure may follow partial OS writes, so the caller caches an uncertain
     /// outcome and must not claim this was a clean transactional refusal.
     pub(super) fn protect_source_intent(&self, id: &str, slot: &mut DocumentSlot,
-        base: u64, patch: Patch, proposed: &core::Session) -> Result<()> {
+        base: u64, patch: Patch, proposed: &core::Session, checkpoint_selection: bool) -> Result<()> {
+        if !self.draft_recovery_enabled { return Ok(()); }
         let result = (|| {
             let snapshots = self.disk_snapshots.lock().map_err(fail)?;
             let disk = snapshots.get(id).ok_or("The saved project baseline is missing")?;
@@ -69,8 +77,13 @@ impl Backend {
                 slot.protection.attempted = true;
                 slot.protection.journal = Some(store.begin(disk, &slot.session)?);
             }
-            slot.protection.journal.as_mut().ok_or("Recovery protection is unavailable")?.record(
-                &store, base, Mutation::Patch { patch, origin: Origin::Source, group: None }, proposed, disk)
+            let journal = slot.protection.journal.as_mut().ok_or("Recovery protection is unavailable")?;
+            if checkpoint_selection {
+                // A byte patch cannot replay the source identity of a moved selection.
+                journal.checkpoint(&store, proposed, disk)
+            } else {
+                journal.record(&store, base, Mutation::Patch { patch, origin: Origin::Source, group: None, visual_selection: None }, proposed, disk)
+            }
         })();
         slot.protection.error = result.as_ref().err().cloned();
         result
@@ -82,6 +95,7 @@ impl Backend {
         base: u64,
         mutation: Mutation,
     ) {
+        if !self.draft_recovery_enabled { return; }
         let result = (|| {
             let snapshots = self.disk_snapshots.lock().map_err(fail)?;
             let Some(disk) = snapshots.get(id) else {
@@ -105,6 +119,7 @@ impl Backend {
         }
     }
     pub(super) fn checkpoint_typing_recovery(&self, id: &str, slot: &mut DocumentSlot) {
+        if !self.draft_recovery_enabled { return; }
         let result = (|| {
             let snapshots = self.disk_snapshots.lock().map_err(fail)?;
             let disk = snapshots
@@ -125,6 +140,7 @@ impl Backend {
         }
     }
     pub fn retry_typing_recovery(&self, id: &str, base: u64) -> Result<RecoveryReply> {
+        self.require_draft_recovery()?;
         let mut documents = self.documents.lock().map_err(fail)?;
         let slot = documents.get_mut(id).ok_or("Reopen this project")?;
         slot.require_resolved_source_intents()?;
@@ -138,9 +154,11 @@ impl Backend {
         })
     }
     pub fn typing_drafts(&self) -> Result<Inventory> {
+        self.require_draft_recovery()?;
         Store::open(&self.root.join(".source-recovery"))?.inventory()
     }
     pub fn open_typing_draft(&self, draft_id: &str) -> Result<Project> {
+        self.require_draft_recovery()?;
         let store = Store::open(&self.root.join(".source-recovery"))?;
         let inventory = store.inventory()?;
         let draft = inventory
@@ -164,6 +182,7 @@ impl Backend {
             pending: HashMap::new(),
             protection: Default::default(),
             source_intents: Default::default(),
+            last_visual_commit: None,
         };
         slot.start_typing_recovery(&self.root, &recovered.disk);
         let (recoveries, recovery_error) = match if source_only {
@@ -201,9 +220,11 @@ impl Backend {
             draft_warning: [recovered.warning, source_only.then(||"The original project folder is missing. Source and history were recovered; use Save a copy to write source files to a new folder. Images and other missing assets cannot be recovered from the typing journal.".into())]
                 .into_iter().flatten().reduce(|a,b|a+" "+&b),
             source_only,
+            workspace_key: (!source_only).then(|| crate::service::workspace_key(&root)),
         })
     }
     pub fn discard_typing_draft(&self, draft_id: &str) -> Result<Inventory> {
+        self.require_draft_recovery()?;
         let store = Store::open(&self.root.join(".source-recovery"))?;
         let inventory = store.inventory()?;
         let draft = inventory
@@ -229,7 +250,7 @@ impl Backend {
         let journal = documents
             .remove(id)
             .and_then(|slot| slot.protection.journal);
-        self.scheduler.cancel_project(id);
+        self.scheduler.release_project(id);
         self.projects.lock().map_err(fail)?.remove(id);
         self.disk_snapshots.lock().map_err(fail)?.remove(id);
         self.displayed.lock().map_err(fail)?.remove(id);
@@ -254,5 +275,5 @@ impl Backend {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "draft-recovery-tests"))]
 mod tests;

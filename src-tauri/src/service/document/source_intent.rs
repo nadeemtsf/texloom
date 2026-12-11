@@ -1,7 +1,10 @@
 //! Explicit source drafts, never a visual approval or a Save operation.
 //! Handles and operation receipts belong to this open native document only.
 use super::*;
-use texloom_core::document::{intent::{IntentPlan, ParagraphPosition, PlanError, SourceIntent}, structure::EntityReference};
+use texloom_core::document::{
+    intent::{IntentPlan, ParagraphPosition, PlanError, SourceIntent},
+    structure::{EntityReference, OperationKind},
+};
 
 const MAX_OPERATIONS: usize = 128;
 const MAX_OPERATION_BYTES: usize = 4_000_000;
@@ -132,9 +135,9 @@ impl From<PlanError> for SourceDraftRefusalReason {
             PlanError::ParagraphBreakRequiresStructuralIntent => Self::ParagraphBreak,
             PlanError::ControlCharacter => Self::ControlCharacter,
             PlanError::LiteralTooLarge => Self::LiteralTooLarge,
-            PlanError::ExpectedAdjacentParagraphs => Self::ParagraphsNotAdjacent,
+            PlanError::ExpectedAdjacentParagraphs | PlanError::ExpectedContinuousParagraphs => Self::ParagraphsNotAdjacent,
             PlanError::Source(core::EditError::StaleRevision | core::EditError::ForeignSession) => Self::TargetUnavailable,
-            PlanError::Source(_) => Self::SourceGuardRejected,
+            PlanError::Source(_) | PlanError::MissingDocumentEnvironment => Self::SourceGuardRejected,
         }
     }
 }
@@ -298,19 +301,27 @@ impl Backend {
         let changed_file = changed.then(|| file.clone());
         let outcome = if changed {
             // Preflight every fallible core guard on the exact future state.
-            let proposed = (|| -> Result<core::Session> {
+            let proposed = (|| -> Result<(core::Session, bool)> {
                 let mut proposed = slot.session.fork_for_preflight();
                 let candidate = proposed.prepare_source_edit(Revision(base), file, edits.clone()).map_err(fail)?;
                 proposed.commit_source_edit(candidate, None).map_err(fail)?;
+                let mut checkpoint_selection = false;
+                if plan.kind() == OperationKind::ReorderContent && slot.session.selection().is_some() {
+                    let selection = plan.candidate_current_selection(&slot.session).map_err(fail)?;
+                    if proposed.selection() != selection.as_ref() {
+                        proposed.replace_selection(selection).map_err(fail)?;
+                        checkpoint_selection = true;
+                    }
+                }
                 safe_revision(proposed.revision().0)?;
                 self.mark_cache_unclean()?;
-                Ok(proposed)
+                Ok((proposed, checkpoint_selection))
             })();
-            let proposed = match proposed {
+            let (proposed, checkpoint_selection) = match proposed {
                 Ok(proposed) => proposed,
                 Err(_) => {let outcome=slot.refuse_source_intent(base,operation_id,intent,SourceDraftRefusalReason::SourceGuardRejected);return Ok(reply(slot,outcome,None));},
             };
-            match self.protect_source_intent(id, slot, base, patch, &proposed) {
+            match self.protect_source_intent(id, slot, base, patch, &proposed, checkpoint_selection) {
                 Ok(()) => {
                     match slot.session.apply_source_intent_draft(plan) {
                         Ok(receipt) => {

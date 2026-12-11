@@ -7,12 +7,14 @@ pub struct EditorProjection<'a> {
     source: &'a str,
     text: String,
     boundaries: Vec<usize>,
+    has_lone_cr: bool,
 }
 impl<'a> EditorProjection<'a> {
     pub fn new(source: &'a str) -> Self {
         let start = if source.starts_with('\u{feff}') { 3 } else { 0 };
         let mut text = String::new();
         let mut boundaries = vec![start];
+        let mut has_lone_cr = false;
         let mut chars = source
             .get(start..)
             .unwrap_or_default()
@@ -24,6 +26,8 @@ impl<'a> EditorProjection<'a> {
                 if chars.peek().is_some_and(|(_, c)| *c == '\n') {
                     chars.next();
                     end += 1;
+                } else {
+                    has_lone_cr = true;
                 }
                 text.push('\n');
             } else {
@@ -40,8 +44,21 @@ impl<'a> EditorProjection<'a> {
             source,
             text,
             boundaries,
+            has_lone_cr,
         }
     }
+    /// Count projected lines without allocating an editor buffer or offset map.
+    pub fn line_count(source: &str) -> usize {
+        let bytes = source.as_bytes();
+        1 + bytes
+            .iter()
+            .enumerate()
+            .filter(|(index, byte)| {
+                **byte == b'\n' || **byte == b'\r' && bytes.get(index + 1) != Some(&b'\n')
+            })
+            .count()
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -89,6 +106,46 @@ impl<'a> EditorProjection<'a> {
                 normalized.replace('\n', eol)
             },
         })
+    }
+
+    /// Preserve distinct editor line breaks at seams between raw replacements.
+    /// Editor offsets never split an existing CRLF. A newly adjacent lone CR
+    /// and LF therefore represent two logical breaks, even across deletions.
+    pub fn preserve_line_break_seams(&self, edits: &mut [Replacement]) -> EditResult<()> {
+        if !self.has_lone_cr || edits.is_empty() {
+            return Ok(());
+        }
+        edits.sort_by_key(|edit| (edit.range.start, edit.range.end));
+        let mut cursor = 0;
+        let mut previous_cr = false;
+        for index in 0..edits.len() {
+            let range = edits[index].range.clone();
+            if range.start < cursor || index > 0 && range.start == edits[index - 1].range.start {
+                return Err(EditError::OverlappingEdits);
+            }
+            let gap = self.source.get(cursor..range.start).ok_or(EditError::InvalidRange)?;
+            if !gap.is_empty() {
+                if previous_cr && gap.starts_with('\n') {
+                    edits[index - 1].text.push('\n');
+                }
+                previous_cr = gap.ends_with('\r');
+            }
+            let inserted = &mut edits[index].text;
+            if previous_cr && inserted.starts_with('\n') {
+                inserted.insert(0, '\r');
+            }
+            if !inserted.is_empty() {
+                previous_cr = inserted.ends_with('\r');
+            }
+            cursor = range.end;
+        }
+        let tail = self.source.get(cursor..).ok_or(EditError::InvalidRange)?;
+        if previous_cr && tail.starts_with('\n') {
+            if let Some(last) = edits.last_mut() {
+                last.text.push('\n');
+            }
+        }
+        Ok(())
     }
 }
 fn line_ending_at(source: &str, position: usize) -> &'static str {

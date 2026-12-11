@@ -6,6 +6,16 @@
 //! a bare comparison result is not itself document-commit authorization.
 use std::{borrow::Cow, collections::BTreeMap};
 
+mod underline_reference;
+pub use underline_reference::compare_inline_underline_reference;
+
+/// Recognize glyphs that can serve as ordinary list bullets in TeX PDFs.
+/// PDFium decodes the default pdfLaTeX Computer Modern bullet as U+0088.
+/// Callers also verify the tagged position and preserve the glyph identity.
+pub fn is_supported_bullet_label(value: char) -> bool {
+    matches!(value, '•' | '·' | '∙' | '‧' | '▪' | '◦' | '–' | '−' | '∗' | '\u{0088}')
+}
+
 pub type Result<T> = std::result::Result<T, &'static str>;
 const EPSILON: f64 = 0.000001;
 const NEIGHBOR_TOLERANCE: f64 = 0.02;
@@ -74,21 +84,39 @@ pub struct Graphic {
     pub bounds: Rect,
 }
 #[derive(Clone, Debug)]
-pub struct Raster {
+pub struct Raster<P = Vec<u8>> {
     pub width: usize,
     pub height: usize,
     pub stride: usize,
     pub channels: usize,
     pub scale: f64,
     /// The inspector must render onto opaque white, with identical settings.
-    pub pixels: Vec<u8>,
+    pub pixels: P,
 }
+impl<P> Raster<P> {
+    fn same_format(&self, other: &Self) -> bool {
+        self.width == other.width
+            && self.height == other.height
+            && self.stride == other.stride
+            && self.channels == other.channels
+            && self.scale == other.scale
+    }
+}
+/// SHA-256 over the visible bytes of each row, excluding stride padding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RasterDigest(pub(crate) String);
+impl RasterDigest {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Clone, Debug)]
-pub struct Inspection {
+pub struct Inspection<P = Vec<u8>> {
     pub pages: Vec<Page>,
     pub glyphs: Vec<Glyph>,
     pub graphics: Vec<Graphic>,
-    pub rasters: Vec<Raster>,
+    pub rasters: Vec<Raster<P>>,
 }
 #[derive(Clone, Copy, Debug)]
 pub enum Operation {
@@ -117,6 +145,15 @@ fn inside(r: Rect, p: &Page) -> bool {
         && r.y + r.height <= p.height + EPSILON
 }
 pub fn validate(view: &Inspection) -> Result<usize> {
+    validate_with(view, |raster, length| raster.pixels.len() == length)
+}
+pub(crate) fn validate_digests(view: &Inspection<RasterDigest>) -> Result<usize> {
+    validate_with(view, |_, _| true)
+}
+fn validate_with<P>(
+    view: &Inspection<P>,
+    raster_length_matches: impl Fn(&Raster<P>, usize) -> bool,
+) -> Result<usize> {
     require(
         !view.pages.is_empty() && view.pages.len() <= 20 && view.rasters.len() == view.pages.len(),
         "Invalid page/raster count",
@@ -172,7 +209,7 @@ pub fn validate(view: &Inspection) -> Result<usize> {
             r.width
                 .checked_mul(r.channels)
                 .is_some_and(|n| r.stride >= n)
-                && r.stride.checked_mul(r.height) == Some(r.pixels.len()),
+                && r.stride.checked_mul(r.height).is_some_and(|length| raster_length_matches(r, length)),
             "Truncated or invalid raster buffer",
         )?;
     }
@@ -195,7 +232,7 @@ pub fn validate(view: &Inspection) -> Result<usize> {
     Ok(pixels)
 }
 type Key<'a> = (&'a str, usize, bool);
-fn groups(view: &Inspection) -> BTreeMap<Key<'_>, Vec<usize>> {
+fn groups<P>(view: &Inspection<P>) -> BTreeMap<Key<'_>, Vec<usize>> {
     let mut groups = BTreeMap::new();
     for (i, g) in view.glyphs.iter().enumerate() {
         groups
@@ -206,10 +243,17 @@ fn groups(view: &Inspection) -> BTreeMap<Key<'_>, Vec<usize>> {
     groups
 }
 fn match_glyphs(a: &Inspection, b: &Inspection, dx: f64, dy: f64, identity: bool) -> Result<f64> {
+    match_glyphs_with_budget(a,b,dx,dy,identity,false)
+}
+fn match_glyphs_with_budget<P>(a: &Inspection<P>, b: &Inspection<P>, dx: f64, dy: f64, identity: bool, per_page: bool) -> Result<f64> {
     require(a.glyphs.len() == b.glyphs.len(), "Glyph count changed")?;
+    if per_page&&identity&&a.glyphs.iter().zip(&b.glyphs).all(|(old,new)|
+        old.text==new.text&&old.page==new.page&&old.target==new.target&&old.bounds.near(new.bounds,0.0)) {
+        return Ok(0.0);
+    }
     let old = groups(a);
     let new = groups(b);
-    let mut cost = 0usize;
+    let mut costs = vec![0usize;if per_page{a.pages.len()}else{1}];
     require(
         old.keys().eq(new.keys()),
         "Text, page or target identity changed",
@@ -218,7 +262,8 @@ fn match_glyphs(a: &Inspection, b: &Inspection, dx: f64, dy: f64, identity: bool
     for (key, before) in &old {
         let after = &new[key];
         require(before.len() == after.len(), "Glyph multiplicity changed")?;
-        cost = cost
+        let page=if per_page{key.1}else{0};
+        costs[page] = costs[page]
             .checked_add(
                 before
                     .len()
@@ -226,7 +271,7 @@ fn match_glyphs(a: &Inspection, b: &Inspection, dx: f64, dy: f64, identity: bool
                     .ok_or("Matching budget overflow")?,
             )
             .ok_or("Matching budget overflow")?;
-        require(cost <= 2_000_000, "Ambiguous text exceeds matching budget")?;
+        require(costs[page] <= 2_000_000, "Ambiguous text exceeds matching budget")?;
         let mut remaining = after.clone();
         for &i in before {
             let g = &a.glyphs[i];
@@ -270,7 +315,7 @@ fn match_glyphs(a: &Inspection, b: &Inspection, dx: f64, dy: f64, identity: bool
     }
     Ok(max_error)
 }
-fn match_graphics(a: &Inspection, b: &Inspection) -> Result<()> {
+fn match_graphics<P>(a: &Inspection<P>, b: &Inspection<P>) -> Result<()> {
     require(
         a.graphics.len() == b.graphics.len(),
         "Non-text object count changed",
@@ -349,6 +394,172 @@ fn isolated(w: Window, page: usize, raster: &Raster, a: &Inspection, b: &Inspect
 pub fn compare(a: &Inspection, b: &Inspection, operation: Operation) -> Result<Verified> {
     compare_impl(a,b,operation,None)
 }
+
+/// Compare physical pages before both independently marked edit positions and
+/// return the number of verified pages for other checks on the same prefix.
+pub fn compare_before_text_reflow(a: &Inspection, b: &Inspection) -> Result<usize> {
+    let old_page = first_text_target_page(a).ok_or("Missing original text reflow target")?;
+    let new_page = first_text_target_page(b).ok_or("Missing candidate text reflow target")?;
+    let prefix = old_page.min(new_page);
+    compare_earlier_rasters(a, b, prefix)?;
+    Ok(prefix)
+}
+
+/// An appended paragraph has no original mark. Its proved candidate page
+/// alone bounds the physical pages that must already exist unchanged. Return
+/// the number of verified earlier pages for other checks on the same prefix.
+pub fn compare_before_appended_text(a: &Inspection, b: &Inspection) -> Result<usize> {
+    let prefix = first_text_target_page(b).ok_or("Missing appended text target")?;
+    compare_earlier_rasters(a, b, prefix)?;
+    Ok(prefix)
+}
+
+fn first_text_target_page(view: &Inspection) -> Option<usize> {
+    view.glyphs.iter().filter(|glyph| glyph.target).map(|glyph| glyph.page).min()
+}
+
+/// Compare visible pages rendered by the same inspector, ignoring row padding.
+pub fn same_raster_appearance(before: &Inspection, after: &Inspection) -> Result<bool> {
+    validate(before)?;
+    validate(after)?;
+    Ok(before.rasters.len() == after.rasters.len()
+        && before.rasters.iter().zip(&after.rasters).all(|(old, new)| {
+            old.width == new.width
+                && old.height == new.height
+                && old.channels == new.channels
+                && old.scale == new.scale
+                && visible_rows_match(old, new)
+        }))
+}
+
+fn visible_rows_match(old: &Raster, new: &Raster) -> bool {
+    let row_bytes = old.width * old.channels;
+    old.pixels
+        .chunks_exact(old.stride)
+        .zip(new.pixels.chunks_exact(new.stride))
+        .all(|(old_row, new_row)| old_row[..row_bytes] == new_row[..row_bytes])
+}
+
+/// Reordering may translate a paragraph vertically on its original page.
+/// A paragraph entering or leaving the heading's first slot can reflow if its
+/// first glyph changes indentation. The caller must check that the two
+/// paragraphs exchanging that slot have opposite indentation changes.
+pub fn verify_reordered_glyph_geometry(
+    before: &Inspection,
+    after: &Inspection,
+    changes_heading_slot: bool,
+) -> Result<f64> {
+    let mut old = before.glyphs.iter().filter(|glyph| glyph.target).peekable();
+    let mut new = after.glyphs.iter().filter(|glyph| glyph.target).peekable();
+    let baseline = old.peek().ok_or("Missing original reorder glyphs")?;
+    let candidate = new.peek().ok_or("Missing candidate reorder glyphs")?;
+    let vertical_shift = candidate.bounds.y - baseline.bounds.y;
+    let indent_shift = candidate.bounds.x - baseline.bounds.x;
+    let allows_reflow = changes_heading_slot && indent_shift.abs() > NEIGHBOR_TOLERANCE;
+
+    for original in old {
+        let candidate = new.next().ok_or("Reordering omitted a marked glyph")?;
+        let geometry_matches = if allows_reflow {
+            (original.bounds.width - candidate.bounds.width).abs() <= NEIGHBOR_TOLERANCE
+                && (original.bounds.height - candidate.bounds.height).abs() <= NEIGHBOR_TOLERANCE
+        } else {
+            original.bounds.translated(0.0, vertical_shift).near(candidate.bounds, NEIGHBOR_TOLERANCE)
+        };
+        require(
+            original.page == candidate.page && geometry_matches,
+            "Reordering changed the marked paragraph layout",
+        )?;
+    }
+    require(new.next().is_none(), "Reordering added a marked glyph")?;
+    Ok(indent_shift)
+}
+
+pub fn verify_reordered_heading_indents(leaving: f64, entering: f64) -> Result<()> {
+    require(
+        leaving >= -NEIGHBOR_TOLERANCE
+            && entering <= NEIGHBOR_TOLERANCE
+            && (leaving + entering).abs() <= NEIGHBOR_TOLERANCE,
+        "The exchanged heading paragraphs disagree on indentation",
+    )
+}
+
+/// A same-page reorder permits paint changes only on the selected page.
+pub fn compare_outside_reorder_page(before: &Inspection, after: &Inspection, target_page: usize) -> Result<()> {
+    validate(before)?;
+    validate(after)?;
+    require(
+        before.rasters.len() == after.rasters.len() && target_page < before.rasters.len(),
+        "Reordering changed the PDF page count",
+    )?;
+    for (page, (old, new)) in before.rasters.iter().zip(&after.rasters).enumerate() {
+        if page != target_page {
+            require(
+                old.same_format(new) && visible_rows_match(old, new),
+                "Reordering changed the appearance of an unrelated PDF page",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn compare_earlier_rasters(a: &Inspection, b: &Inspection, prefix: usize) -> Result<()> {
+    if prefix == 0 {
+        return Ok(());
+    }
+    validate(a)?;
+    validate(b)?;
+    let old_pages = a.rasters.get(..prefix).ok_or("Missing original earlier-page raster")?;
+    let new_pages = b.rasters.get(..prefix).ok_or("Missing candidate earlier-page raster")?;
+    for (old, new) in old_pages.iter().zip(new_pages) {
+        require(
+            old.same_format(new) && visible_rows_match(old, new),
+            "Text reflow changed raster appearance on an earlier page",
+        )?;
+    }
+    Ok(())
+}
+/// The inline caller compares sealed link evidence before the usual
+/// geometry and visible-raster digest comparison of the same page window.
+pub fn compare_inline_probe(a: &Inspection<RasterDigest>, b: &Inspection<RasterDigest>) -> Result<Verified> {
+    let pixels = validate_digests(a)?;
+    validate_digests(b)?;
+    match_pages(a, b, true)?;
+    let max_geometry_error_bp = match_glyphs_with_budget(a, b, 0.0, 0.0, true, true)?;
+    match_graphics(a, b)?;
+    for (old, new) in a.rasters.iter().zip(&b.rasters) {
+        require(old.same_format(new), "Raster configuration changed")?;
+        require(old.pixels == new.pixels, "Raster appearance changed beyond the exact operation")?;
+    }
+    Ok(Verified {
+        glyphs: a.glyphs.len(),
+        target_glyphs: a.glyphs.iter().filter(|g| g.target).count(),
+        pixels,
+        max_geometry_error_bp,
+    })
+}
+
+/// Verify the difference between the ordinary pages and an independently
+/// rendered copy of the styled page with its one attributed rule disabled.
+pub fn compare_inline_rule(
+    plain: &Inspection<RasterDigest>,
+    mut styled: Inspection<RasterDigest>,
+    rule: &Graphic,
+    without_rule_sha256: &str,
+) -> Result<()> {
+    validate_digests(&styled)?;
+    require(rule.kind == 2, "The marked underline is not a path")?;
+    let matches_rule = |item: &Graphic| {
+        item.page == rule.page && item.kind == rule.kind && item.bounds.near(rule.bounds, EPSILON)
+    };
+    let position = styled.graphics.iter().position(matches_rule).ok_or("The marked underline is missing")?;
+    styled.graphics.swap_remove(position);
+    require(!styled.graphics.iter().any(matches_rule), "The marked underline overlaps duplicate paint")?;
+    let raster = styled.rasters.get_mut(rule.page).ok_or("The underline page is missing")?;
+    require(raster.pixels.as_str() != without_rule_sha256, "This underline did not change the appearance")?;
+    raster.pixels = RasterDigest(without_rule_sha256.to_owned());
+    compare_inline_probe(plain, &styled).map(|_| ())
+}
+
 /// `prediction` is a separately inspected baseline whose selected PDF text
 /// objects were translated by the pinned worker. No candidate pixel is used to
 /// construct it. Its original geometry and the complete resulting raster are
@@ -363,14 +574,7 @@ pub fn compare_prediction(a:&Inspection,b:&Inspection,dx:f64,dy:f64,prediction:&
 fn compare_impl(a: &Inspection, b: &Inspection, operation: Operation,prediction:Option<&Inspection>) -> Result<Verified> {
     let pixels = validate(a)?;
     validate(b)?;
-    require(a.pages.len() == b.pages.len(), "Page count changed")?;
-    for (p, q) in a.pages.iter().zip(&b.pages) {
-        require(p.annotations==0&&q.annotations==0,"Annotations require a separate movement adapter")?;
-        require(
-            (p.width - q.width).abs() <= EPSILON && (p.height - q.height).abs() <= EPSILON,
-            "Page dimensions changed",
-        )?;
-    }
+    match_pages(a, b, false)?;
     let (dx, dy, identity) = match operation {
         Operation::Identity => (0.0, 0.0, true),
         Operation::Displace { dx, dy } => (dx, dy, false),
@@ -398,7 +602,7 @@ fn compare_impl(a: &Inspection, b: &Inspection, operation: Operation,prediction:
             "Target crosses physical pages",
         )?;
     }
-    let max_geometry_error_bp = match_glyphs(a, b, dx, dy, identity)?;
+    let max_geometry_error_bp = match_glyphs(a,b,dx,dy,identity)?;
     match_graphics(a, b)?;
     let object_count = a.glyphs.len() + b.glyphs.len() + a.graphics.len() + b.graphics.len();
     require(
@@ -411,22 +615,11 @@ fn compare_impl(a: &Inspection, b: &Inspection, operation: Operation,prediction:
         "Target isolation budget exceeded",
     )?;
     for (page, (old, new)) in a.rasters.iter().zip(&b.rasters).enumerate() {
-        require(
-            old.width == new.width
-                && old.height == new.height
-                && old.stride == new.stride
-                && old.channels == new.channels
-                && old.scale == new.scale,
-            "Raster configuration changed",
-        )?;
+        require(old.same_format(new), "Raster configuration changed")?;
         let pixels = if let Some(prediction) = prediction {
             let raster = &prediction.rasters[page];
             require(
-                raster.width == old.width
-                    && raster.height == old.height
-                    && raster.stride == old.stride
-                    && raster.channels == old.channels
-                    && raster.scale == old.scale,
+                raster.same_format(old),
                 "Prediction raster configuration changed",
             )?;
             &raster.pixels
@@ -512,4 +705,99 @@ fn compare_impl(a: &Inspection, b: &Inspection, operation: Operation,prediction:
         pixels,
         max_geometry_error_bp,
     })
+}
+
+fn match_pages<P>(a: &Inspection<P>, b: &Inspection<P>, checked_links: bool) -> Result<()> {
+    require(a.pages.len() == b.pages.len(), "Page count changed")?;
+    for (p, q) in a.pages.iter().zip(&b.pages) {
+        if checked_links {
+            require(p.annotations == q.annotations, "Annotations changed in the inline probe")?;
+        } else {
+            require(p.annotations == 0 && q.annotations == 0, "Annotations require a separate movement adapter")?;
+        }
+        require(
+            (p.width - q.width).abs() <= EPSILON && (p.height - q.height).abs() <= EPSILON,
+            "Page dimensions changed",
+        )?;
+    }
+    Ok(())
+}
+
+
+#[cfg(test)]
+mod inline_rule_tests {
+    use super::*;
+
+    fn rule() -> Graphic {
+        Graphic {
+            kind: 2,
+            page: 0,
+            bounds: Rect { x: 4.0, y: 9.0, width: 6.0, height: 0.5 },
+        }
+    }
+
+    fn pair() -> (Inspection<RasterDigest>, Inspection<RasterDigest>) {
+        let page = Page { width: 16.0, height: 14.0, crop: [0.0, 0.0, 16.0, 14.0],
+            rotation: 0, annotations: 0 };
+        let raster = Raster { width: 32, height: 28, stride: 100, channels: 3, scale: 2.0,
+            pixels: RasterDigest("a".repeat(64)) };
+        let plain = Inspection {
+            pages: vec![page.clone(), page],
+            glyphs: vec![Glyph {
+                text: "Text".into(), page: 0, target: true,
+                bounds: Rect { x: 4.0, y: 4.0, width: 6.0, height: 4.0 },
+            }],
+            graphics: vec![],
+            rasters: vec![raster.clone(), raster],
+        };
+        let mut styled = plain.clone();
+        styled.graphics.push(rule());
+        styled.rasters[0].pixels = RasterDigest("b".repeat(64));
+        (plain, styled)
+    }
+
+    #[test]
+    fn underline_requires_one_attributed_visible_rule() {
+        let (plain, mut styled) = pair();
+        let original = plain.rasters[0].pixels.as_str();
+        assert!(compare_inline_rule(&plain, styled.clone(), &rule(), original).is_ok());
+        assert_eq!(compare_inline_probe(&plain, &styled).err(), Some("Non-text object count changed"));
+
+        let mut wrong = rule();
+        wrong.page = 1;
+        assert_eq!(compare_inline_rule(&plain, styled.clone(), &wrong, original),
+            Err("The marked underline is missing"));
+        let mut duplicate = styled.clone();
+        duplicate.graphics.push(rule());
+        assert_eq!(compare_inline_rule(&plain, duplicate, &rule(), original),
+            Err("The marked underline overlaps duplicate paint"));
+
+        styled.rasters[0].pixels = plain.rasters[0].pixels.clone();
+        assert_eq!(compare_inline_rule(&plain, styled, &rule(), original),
+            Err("This underline did not change the appearance"));
+    }
+
+    #[test]
+    fn underline_preserves_neighbor_geometry_and_exact_appearance() {
+        let (plain, styled) = pair();
+        let original = plain.rasters[0].pixels.as_str();
+        let mut other_page = styled.clone();
+        other_page.rasters[1].pixels = RasterDigest("c".repeat(64));
+        assert_eq!(compare_inline_rule(&plain, other_page, &rule(), original),
+            Err("Raster appearance changed beyond the exact operation"));
+
+        let mut other_graphic = styled.clone();
+        other_graphic.graphics.push(Graphic {
+            kind: 2, page: 1, bounds: Rect { x: 4.0, y: 4.0, width: 6.0, height: 0.5 },
+        });
+        assert_eq!(compare_inline_rule(&plain, other_graphic, &rule(), original),
+            Err("Non-text object count changed"));
+
+        assert_eq!(compare_inline_rule(&plain, styled.clone(), &rule(), &"c".repeat(64)),
+            Err("Raster appearance changed beyond the exact operation"));
+
+        let mut altered_glyph = styled;
+        altered_glyph.glyphs[0].bounds.x += 0.1;
+        assert!(compare_inline_rule(&plain, altered_glyph, &rule(), original).is_err());
+    }
 }

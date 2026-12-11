@@ -3,6 +3,18 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {acceptWorkspaceReply,createWorkspaceInvoke,WorkspaceProtocolError} from '../web/core/workspace-protocol.js';
 const wire=JSON.parse(await readFile(new URL('./fixtures/document-ipc.json',import.meta.url),'utf8'));
+test('the inline range contract checks optional punctuation and continuation metadata',()=>{
+  const args={main:'main.tex',sources:{'main.tex':'2--4'}};
+  const primary={range:[0,4],expected:'2--4',text:'2–4',literal_text:'2--4'};
+  const check=value=>acceptWorkspaceReply('inline_flows',args,[{file:'main.tex',primary:value,paragraphs:[]}]);
+  assert.equal(check(primary)[0].primary.literal_text,'2--4');
+  for(const literal_text of [null,17,'',primary.text])
+    assert.throws(()=>check({...primary,literal_text}),WorkspaceProtocolError);
+  assert.equal(check({...primary,partial_start:true})[0].primary.partial_start,true);
+  for(const partial_start of [false,null,'true'])
+    assert.throws(()=>check({...primary,partial_start}),WorkspaceProtocolError);
+  assert.throws(()=>check({...primary,partial_start:true,numbered_heading:true}),WorkspaceProtocolError);
+});
 for(const [command,key,args={}] of [
   ['open_project','project'],['open_recent','project'],['recover_document','project'],['open_typing_draft','project'],
   ['recent_projects','recent_projects'],['review_encoding','encoding_review'],['import_project_archive','imported_project'],
@@ -31,4 +43,43 @@ test('unit acknowledgements are exact and native errors propagate without becomi
   for(const name of ['mark_clean_exit','export_project_archive'])for(const value of [undefined,{},true,'ok'])assert.throws(()=>acceptWorkspaceReply(name,{},value),WorkspaceProtocolError);
   const failure=new Error('Disk is locked');const invoke=createWorkspaceInvoke(async()=>{throw failure});await assert.rejects(invoke('open_project',{}),e=>e===failure);
   assert.equal(await createWorkspaceInvoke(async()=>null)('mark_clean_exit',{}),null);
+});
+
+test('the launch path is either absent or a supported LaTeX source',()=>{
+ assert.equal(acceptWorkspaceReply('startup_project_path',{},null),null);
+ assert.equal(acceptWorkspaceReply('startup_project_path',{},'Draft folder/main.tex'),'Draft folder/main.tex');
+ for(const value of [undefined,'','main.text',{}])assert.throws(()=>acceptWorkspaceReply('startup_project_path',{},value),WorkspaceProtocolError);
+});
+
+test('direct PDF text plans can change only the selected source file',()=>{
+  const args={request:{sources:{'main.tex':'Main','part.tex':'Old'},main:'main.tex',file:'part.tex',id:'target',action:'replace_source'}};
+  const plan={sources:{...args.request.sources,'part.tex':'New'},file:'part.tex',object_id:'target',operation:'replace_source'};
+  assert.equal(acceptWorkspaceReply('plan_text_object',args,plan),plan);
+  for(const bad of [
+    {...plan,sources:{...plan.sources,'main.tex':'Changed'}},
+    {...plan,sources:{...plan.sources,'texloom-objects.sty':'Support file'}},
+    {...plan,object_id:'other'},
+    {...plan,operation:'wrap'},
+  ])assert.throws(()=>acceptWorkspaceReply('plan_text_object',args,bad),WorkspaceProtocolError);
+});
+
+test('only an eligible image control can offer source reference removal',()=>{
+  const args={source:'\\includegraphics[width=2cm]{image.png}\n\\vspace{2mm}'};
+  const [image]=structuredClone(wire.adapter_controls);
+  assert.equal(acceptWorkspaceReply('describe_adapters',args,[image])[0].removable_image,true);
+  for(const bad of [{...image,kind:'spacing'},{...image,reason:'Unsupported'},{...image,removable_image:false}])
+    assert.throws(()=>acceptWorkspaceReply('describe_adapters',args,[bad]),WorkspaceProtocolError);
+});
+
+test('generated anchors stay inside both projected text ranges and point to authored commands',()=>{
+  const authored='2--4 \\Name{}';
+  const args={main:'main.tex',sources:{'main.tex':authored}};
+  const primary={range:[0,authored.length],expected:authored,text:'2–4 Ada',literal_text:'2--4 Ada'};
+  const check=generated_anchors=>acceptWorkspaceReply('inline_flows',args,[
+    {file:'main.tex',primary:{...primary,generated_anchors},paragraphs:[]},
+  ]);
+  const anchors=[[4,7,5,5]];
+  assert.deepEqual(check(anchors)[0].primary.generated_anchors,anchors);
+  for(const bad of [[],[[4,8,5,5]],[[4,7,4,5]],[[4,7,5,6]],[[4,7,5,13]],[[4,7,5,5],[4,7,5,5]]])
+    assert.throws(()=>check(bad),WorkspaceProtocolError);
 });

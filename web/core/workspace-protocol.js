@@ -1,5 +1,5 @@
 // Generated from frontend/protocol/workspace-protocol.ts. Run npm run protocol:emit; do not edit.
-import { assertSnapshot, preparedReply } from './document-protocol.js';
+import { assertSnapshot, editorText, preparedReply } from './document-protocol.js';
 export class WorkspaceProtocolError extends Error {
     constructor(message) { super(message); this.name = 'WorkspaceProtocolError'; }
 }
@@ -35,7 +35,11 @@ function saves(v) {
     }
 }
 function project(v) {
-    record(v, ['id', 'name', 'main', 'sources', 'recoveries', 'recovery_error', 'restored', 'draft_warning', 'source_only']);
+    record(v);
+    const hasWorkspace = Object.hasOwn(v, 'workspace_key');
+    record(v, ['id', 'name', 'main', 'sources', 'recoveries', 'recovery_error', 'restored', 'draft_warning',
+        'source_only', ...(hasWorkspace ? ['workspace_key'] : [])]);
+    require(!hasWorkspace || (!v.source_only && text(v.workspace_key) && /^[0-9a-f]{64}$/u.test(v.workspace_key)));
     buffers(v.sources);
     saves(v.recoveries);
     require(nonempty(v.id) && nonempty(v.name) && text(v.main) && Object.hasOwn(v.sources, v.main) &&
@@ -58,7 +62,9 @@ function controls(v, source) {
     require(text(source) && Array.isArray(v) && v.length <= 2000);
     const lines = source.split('\n').length, ids = new Set();
     for (const c of v) {
-        record(c, ['id', 'kind', 'label', 'line', 'parameters', 'reason']);
+        const removable = Object.hasOwn(c, 'removable_image');
+        record(c, ['id', 'kind', 'label', 'line', 'parameters', 'reason', ...(removable ? ['removable_image'] : [])]);
+        require(!removable || (c.kind === 'image' && c.reason === null && c.removable_image === true));
         require(integer(c.id) && !ids.has(c.id) && nonempty(c.kind) && nonempty(c.label) && integer(c.line, 1) && c.line <= lines &&
             nullable(c.reason) && Array.isArray(c.parameters) && c.parameters.length <= 65);
         ids.add(c.id);
@@ -90,15 +96,17 @@ function model(v) {
     }
 }
 const commands = new Set([
-    'open_project', 'open_recent', 'recent_projects', 'create_project', 'import_project_archive', 'export_project_archive', 'import_image',
+    'startup_project_path', 'open_project', 'open_recent', 'recent_projects', 'create_project', 'import_project_archive', 'export_project_archive', 'import_image',
     'review_encoding', 'preview_encoding', 'convert_encoding', 'copy_document', 'project_recoveries', 'recover_document',
     'discard_document_recovery', 'typing_drafts', 'open_typing_draft', 'discard_typing_draft', 'close_document', 'mark_clean_exit',
-    'document_snapshot', 'document_prepare', 'describe_adapters', 'plan_adapter', 'transform', 'plan_text_object', 'describe_text_edit', 'preview_text_edit',
+    'document_snapshot', 'document_prepare', 'describe_adapters', 'plan_adapter', 'plan_text_object', 'describe_text_edit', 'preview_text_edit', 'inline_flows', 'inline_glyphs',
 ]);
 export function acceptWorkspaceReply(name, args, value) {
     const a = args;
     if (['open_project', 'open_recent', 'open_typing_draft', 'recover_document'].includes(name))
         project(value);
+    else if (name === 'startup_project_path')
+        require(value === null || nonempty(value) && value.endsWith('.tex'));
     else if (name === 'document_snapshot')
         assertSnapshot(value);
     else if (name === 'document_prepare') {
@@ -115,7 +123,7 @@ export function acceptWorkspaceReply(name, args, value) {
         record(value, ['warning']);
         require(nullable(value.warning));
     }
-    else if (name === 'preview_encoding' || name === 'copy_document' || name === 'transform' || name === 'preview_text_edit')
+    else if (name === 'preview_encoding' || name === 'copy_document' || name === 'preview_text_edit')
         require(text(value));
     else if (name === 'recent_projects') {
         require(Array.isArray(value) && value.length <= 20);
@@ -144,8 +152,92 @@ export function acceptWorkspaceReply(name, args, value) {
             files.add(f.file);
         }
     }
-    else if (name === 'describe_adapters')
-        controls(value, a.source);
+    else if (name === 'describe_adapters') {
+        if (a.project === undefined) {
+            controls(value, a.source);
+        }
+        else {
+            record(a.project, ['main', 'sources']);
+            buffers(a.project.sources);
+            const file = a.file, main = a.project.main;
+            require(a.source === undefined && nonempty(file) && nonempty(main) &&
+                Object.hasOwn(a.project.sources, main) && Object.hasOwn(a.project.sources, file));
+            controls(value, a.project.sources[file]);
+        }
+    }
+    else if (name === 'inline_glyphs') {
+        const request = a;
+        record(value, ['build_id', 'page', 'glyphs']);
+        require(nonempty(request.buildId) && integer(request.page, 1) && request.page <= 5000 &&
+            request.buildId === value.build_id && request.page === value.page &&
+            Array.isArray(value.glyphs) && value.glyphs.length <= 8192);
+        for (const glyph of value.glyphs) {
+            record(glyph, ['text', 'x', 'y', 'width', 'height']);
+            require(nonempty(glyph.text) && Array.from(glyph.text).length === 1 &&
+                [glyph.x, glyph.y, glyph.width, glyph.height].every(n => typeof n === 'number' && Number.isFinite(n)) &&
+                typeof glyph.width === 'number' && glyph.width >= 0 && typeof glyph.height === 'number' && glyph.height >= 0);
+        }
+    }
+    else if (name === 'inline_flows') {
+        buffers(a.sources);
+        require(nonempty(a.main) && Object.hasOwn(a.sources, a.main) && Array.isArray(value));
+        const ends = new Map();
+        for (const group of value) {
+            record(group, ['file', 'primary', 'paragraphs']);
+            require(text(group.file) && Object.hasOwn(a.sources, group.file) && Array.isArray(group.paragraphs));
+            const buffer = a.sources[group.file];
+            require(text(buffer));
+            const source = editorText(buffer);
+            const checkRange = (flow, previousEnd, limit) => {
+                record(flow);
+                const heading = Object.hasOwn(flow, 'numbered_heading');
+                const headingAfter = Object.hasOwn(flow, 'heading_after');
+                const item = Object.hasOwn(flow, 'list_item');
+                const bullet = Object.hasOwn(flow, 'ordinary_bullet');
+                const numberedTail = Object.hasOwn(flow, 'numbered_tail');
+                const literal = Object.hasOwn(flow, 'literal_text');
+                const partial = Object.hasOwn(flow, 'partial_start');
+                const generated = Object.hasOwn(flow, 'generated_anchors');
+                record(flow, ['range', 'expected', 'text', ...(heading ? ['numbered_heading'] : []),
+                    ...(headingAfter ? ['heading_after'] : []), ...(item ? ['list_item'] : []),
+                    ...(bullet ? ['ordinary_bullet'] : []), ...(numberedTail ? ['numbered_tail'] : []), ...(literal ? ['literal_text'] : []), ...(partial ? ['partial_start'] : []), ...(generated ? ['generated_anchors'] : [])]);
+                require(!literal || (nonempty(flow.literal_text) && flow.literal_text !== flow.text));
+                require(!partial || (!heading && !item && flow.partial_start === true));
+                require(!heading || typeof flow.numbered_heading === 'boolean');
+                require(!item || (!heading && flow.list_item === true));
+                require(!bullet || (item && flow.ordinary_bullet === true && flow.expected === flow.text));
+                require(!numberedTail || (item && !bullet && flow.numbered_tail === true && flow.expected === flow.text));
+                require(Array.isArray(flow.range) && flow.range.length === 2 && text(flow.expected) && text(flow.text));
+                const [start, end] = flow.range;
+                require(integer(start, previousEnd) && integer(end, start + 1) && end <= limit &&
+                    source.slice(start, end) === flow.expected.replace(/\r\n?/gu, '\n'));
+                require(!headingAfter || heading && integer(flow.heading_after, end + 1) && flow.heading_after <= source.length);
+                if (generated) {
+                    require(Array.isArray(flow.generated_anchors) && flow.generated_anchors.length > 0);
+                    const literalText = literal ? flow.literal_text : flow.text;
+                    require(text(literalText));
+                    let displayEnd = 0, literalEnd = 0, lastCommand = start - 1;
+                    for (const anchor of flow.generated_anchors) {
+                        require(Array.isArray(anchor) && anchor.length === 4);
+                        const [from, to, literalFrom, command] = anchor;
+                        require(integer(from, displayEnd) && integer(to, from + 1) && to <= flow.text.length &&
+                            integer(literalFrom, literalEnd) && literalFrom + to - from <= literalText.length &&
+                            flow.text.slice(from, to) === literalText.slice(literalFrom, literalFrom + to - from) &&
+                            integer(command, lastCommand + 1) && command < end && source[command] === '\\');
+                        displayEnd = to;
+                        literalEnd = literalFrom + to - from;
+                        lastCommand = command;
+                    }
+                }
+                return { start, end };
+            };
+            const { start, end } = checkRange(group.primary, ends.get(group.file) ?? 0, source.length);
+            let previous = start;
+            for (const part of group.paragraphs)
+                previous = checkRange(part, previous, end).end;
+            ends.set(group.file, end);
+        }
+    }
     else if (name === 'describe_text_edit')
         model(value);
     else if (name === 'plan_adapter' || name === 'plan_text_object') {
@@ -154,14 +246,19 @@ export function acceptWorkspaceReply(name, args, value) {
         buffers(a.request.sources);
         buffers(value.sources);
         require(value.file === a.request.file && Object.hasOwn(value.sources, String(value.file)), 'Source plan changed its target');
-        const allowed = new Set([String(a.request.file), String(a.request.main), 'texloom-objects.sty', 'texloom-blocks.sty']);
+        const direct = name === 'plan_text_object' && (a.request.action === 'replace_source' || a.request.action === 'append_paragraph' || a.request.action === 'move_source' || a.request.action === 'reorder_paragraph' || a.request.action === 'edit_plain_flow' || a.request.action === 'split_bullet_item' || a.request.action === 'join_bullet_items' || a.request.action === 'insert_inline_soft_break' || a.request.action === 'delete_plain_range' || a.request.action === 'replace_plain_range' || a.request.action === 'split_plain_paragraph' || a.request.action === 'insert_inline_continuation');
+        const allowed = new Set([String(a.request.file)]);
+        if (!direct) {
+            allowed.add(String(a.request.main));
+            allowed.add('texloom-objects.sty');
+        }
         for (const [file, source] of Object.entries(a.request.sources))
             require(Object.hasOwn(value.sources, file) &&
                 (allowed.has(file) || value.sources[file] === source), 'Source plan changed unrelated buffers');
         for (const file of Object.keys(value.sources))
             require(Object.hasOwn(a.request.sources, file) || allowed.has(file), 'Source plan added an unrelated file');
         if (name === 'plan_text_object')
-            require(nonempty(value.object_id) && nonempty(value.operation));
+            require(nonempty(value.object_id) && value.object_id === a.request.id && value.operation === a.request.action);
     }
     else
         throw new WorkspaceProtocolError('Missing project protocol validator');

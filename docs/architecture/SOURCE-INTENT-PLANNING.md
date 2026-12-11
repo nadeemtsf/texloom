@@ -24,6 +24,39 @@ An eventual native executor must recheck current source and user/target identity
 
 The existing source-edit lane can explicitly apply the same exact patch as a draft, with normal guarded history/recovery. That is source editing, not geometric acceptance. Operation IDs, acknowledgement resolution, idempotency, transport schema, structured targets and the final verifier integration remain open ARCH-04/05/09/10 work. Coordinate maps do not authorize reusing stale rendered geometry.
 
+## Add Paragraph
+
+The existing PDF toolbar dialog plans `AppendLiteralParagraph` for the active
+main document. Core derives a zero-width insertion at the main document's
+existing end boundary, escapes the literal input and supplies the inserted
+content range for the rendered check. The plan preserves original bytes,
+the file's newline convention and the build profile.
+
+Visual preparation rederives the plan against the live native session after
+checking the source revision and baseline build. It compares the proposed
+source bytes with the plan and carries its exact patch into the existing
+verified visual transaction and shared history. The dialog does not use the
+protected source-draft IPC. Compile and rendered approval still precede
+publication, and writing the original file requires Save.
+
+## Paragraph reorder
+
+PDF paragraph reorder carries the core planner's exact patch into the
+verified visual transaction. The planner changes individual paragraph slots
+and preserves the separators between them. Keeping the individual edits in
+history lets existing source-coordinate mapping retain a caret in an unchanged
+separator. The operation still has its own rendered paragraph-order check.
+
+## Verified exact PDF range edits
+
+The desktop sends a typed approval operation for exact replacement, deletion and
+paragraph split. It carries the file, editor range, expected selected bytes,
+intended visible text and PDF origin. The native planner reconstructs the edit
+from the current session sources and checks the selected bytes, visible result
+and operation-specific rendered proof before accepting it into shared history.
+Only deletion may identify a second consecutive page. Draft preparation still
+uses the same read-only text planner to show the proposed change.
+
 ## Development experiments
 
 `source_intent_candidate` is a read-only fixture CLI using the actual core planner. `research/tools/source_intent_portability.py` creates only a new directory below repository `artifacts/`, generates synthetic replacement/deletion source through that CLI, disables shell escape/automatic package installation, bounds subprocess time and preserves logs/PDFs/extracted text. It never opens Texloom or commits/saves a project.
@@ -47,3 +80,11 @@ The first 12 November source/reference pilot refused every actual plan, includin
 This is lexical source-model coverage, not evaluation of package behavior or a font/render proof. Before/after font options, computed/nested arguments, other languages/font switches/registers, dynamic definitions and body context changes still refuse. No generalized font or language editor was added. Preamble recognition cannot give a paragraph visual permission. Actual engine/font health and target/render identity remain separate obligations. See the amended, pre-execution corrective protocol in `research/SOURCE-INTENT-REFERENCE-PLAN.md`; the unavailable Hebrew/LuaTeX fixture package remains an observed setup limitation, not a pass or automatic installation.
 
 Primary syntax references: [fontspec maintained user-command documentation](https://latex3.github.io/fontspec/user.html) and [Polyglossia manual source](https://github.com/reutenauer/polyglossia/blob/master/doc/polyglossia.tex). The implemented subset is deliberately narrower than either package's full grammar.
+
+## Source context in a literal input
+
+The source planner can project paragraphs from a uniquely referenced project file with a standalone, blank-line-bounded `\input{path.tex}`. An included paragraph retains its file, byte range and project revision. Its context also carries the location of the input directive in the main file. Edits to either file invalidate the old handle.
+
+Only ordinary prose and explicit paragraph separators have this included-file context. A computed path, nested input, repeated inclusion or unresolved surrounding TeX leaves the fragment opaque. Replace and Delete operate on a literal paragraph range in its own file. Reordering still requires a separate context check for included files. The source projection preserves UTF-8 BOMs, line endings and surrounding trivia.
+
+Inside a recognized formatting group, the projection can also report the original byte ranges of literal runs and their inherited styles. The complete formatted paragraph has separate capabilities from a plain paragraph. Its braces and commands stay in the original file, and whole-paragraph Replace, Delete and Reorder do not use those runs as source targets.

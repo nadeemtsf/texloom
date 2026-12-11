@@ -1,5 +1,6 @@
 //! Typed candidate planning and explicit source drafts. No UI, compilation or visual commit.
 use super::{
+    position::{map_selection_ranges, SourceSelection},
     structure::{EntityReference, OperationKind, RegionKind},
     *,
 };
@@ -19,6 +20,9 @@ pub enum SourceIntent {
         neighbor: EntityReference,
         position: ParagraphPosition,
     },
+    AppendLiteralParagraph {
+        text: String,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +40,8 @@ pub enum PlanError {
     ControlCharacter,
     LiteralTooLarge,
     ExpectedAdjacentParagraphs,
+    ExpectedContinuousParagraphs,
+    MissingDocumentEnvironment,
 }
 impl From<EditError> for PlanError {
     fn from(value: EditError) -> Self {
@@ -48,6 +54,7 @@ impl From<EditError> for PlanError {
 pub enum RequiredProof {
     LiteralParagraphReplacement { requested_text: String },
     ParagraphContentDeletion,
+    LiteralParagraphInsertion { range: Range<usize> },
     ParagraphReorder {
         original_target: Range<usize>,
         original_neighbor: Range<usize>,
@@ -66,6 +73,14 @@ pub struct IntentPlan {
     kind: OperationKind,
     prepared: PreparedSourceEdit,
     required_proof: RequiredProof,
+    moved_ranges: Vec<(Range<usize>, Range<usize>)>,
+}
+
+/// Exact source ranges in visual order before and after a proposed move.
+pub struct ParagraphOrderPlan {
+    pub intent: IntentPlan,
+    pub original: Vec<Range<usize>>,
+    pub reordered: Vec<(usize, Range<usize>)>,
 }
 
 /// A source draft was applied through shared history. This does not attest to
@@ -108,15 +123,68 @@ impl IntentPlan {
     pub fn changed(&self) -> bool {
         self.prepared.changed()
     }
+    pub fn candidate_source(&self, session: &Session) -> EditResult<&str> {
+        self.prepared.validate_for(session)?;
+        Ok(self.prepared.text())
+    }
     /// Materialize a complete candidate only when a caller needs all files.
     pub fn candidate_sources(&self, session: &Session) -> EditResult<Sources> {
-        self.prepared.validate_for(session)?;
+        let text = self.candidate_source(session)?;
         let mut sources = session.sources().clone();
-        sources.insert(self.prepared.file().into(), self.prepared.text().into());
+        sources.insert(self.prepared.file().into(), text.into());
         Ok(sources)
     }
     pub fn source_patch(&self) -> Patch {
         self.prepared.recovery_patch()
+    }
+    /// Map a captured selection to this exact candidate's source bytes.
+    /// The result is a coordinate value for the prospective source.
+    pub fn candidate_selection(
+        &self,
+        session: &Session,
+        selection: &SourceSelection,
+    ) -> EditResult<Option<Selection>> {
+        self.prepared.validate_for(session)?;
+        let selection = session.resolve_source_selection(selection)?;
+        self.map_candidate_selection(session, selection)
+    }
+
+    /// Project the live selection through this plan without applying it.
+    pub fn candidate_current_selection(&self, session: &Session) -> EditResult<Option<Selection>> {
+        self.prepared.validate_for(session)?;
+        match session.selection() {
+            Some(selection) => self.map_candidate_selection(session, selection),
+            None => Ok(None),
+        }
+    }
+
+    fn map_candidate_selection(&self, session: &Session, selection: &Selection) -> EditResult<Option<Selection>> {
+        let file = self.prepared.file();
+        if selection.file != file || !self.changed() {
+            return Ok(Some(selection.clone()));
+        }
+        let source = session.sources().get(file).ok_or_else(|| EditError::MissingFile(file.into()))?;
+        let fallback = self.prepared.change_map(source).ok_or(EditError::InvalidRange)?;
+        let mapped = map_selection_ranges(selection, |anchor, head| {
+            let (start, end) = (anchor.min(head), anchor.max(head));
+            for (before, after) in &self.moved_ranges {
+                // A caret at the end of the text belongs to that paragraph, too.
+                if before.start <= start && end <= before.end {
+                    return Some((
+                        after.start + (anchor - before.start),
+                        after.start + (head - before.start),
+                    ));
+                }
+                if before.start < end && start < before.end {
+                    return None;
+                }
+            }
+            fallback.map_offsets(anchor, head)
+        });
+        if let Some(selection) = &mapped {
+            super::validate_selection_text(self.prepared.text(), selection)?;
+        }
+        Ok(mapped)
     }
     pub fn required_proof(&self) -> &RequiredProof {
         &self.required_proof
@@ -126,26 +194,66 @@ impl IntentPlan {
     }
 }
 
+pub(crate) fn validate_literal(text: &str) -> Result<(), PlanError> {
+    if text.len() > MAX_LITERAL_BYTES {
+        return Err(PlanError::LiteralTooLarge);
+    }
+    if text
+        .chars()
+        .any(|c| matches!(c, '\r' | '\n' | '\u{2028}' | '\u{2029}'))
+    {
+        return Err(PlanError::ParagraphBreakRequiresStructuralIntent);
+    }
+    if text.chars().any(char::is_control) {
+        return Err(PlanError::ControlCharacter);
+    }
+    if text.trim().is_empty() {
+        return Err(PlanError::EmptyLiteral);
+    }
+    Ok(())
+}
+
+/// User-facing errors for Add Paragraph, shared with the older string API.
+pub fn append_paragraph_error(error: PlanError) -> String {
+    match error {
+        PlanError::EmptyLiteral | PlanError::LiteralTooLarge | PlanError::ControlCharacter
+        | PlanError::ParagraphBreakRequiresStructuralIntent =>
+            "Enter one nonempty paragraph on a single line".into(),
+        PlanError::MissingDocumentEnvironment =>
+            "The main source must contain a complete document environment".into(),
+        other => format!("Could not plan the paragraph insertion: {other:?}"),
+    }
+}
+
 impl Session {
     /// Explicit source-draft lane, analogous to typing in the source editor.
     /// Callers must invalidate rendered editing capabilities, retain the last
-    /// good PDF, and journal the plan's source_patch before applying it. A
+    /// good PDF, and protect the candidate source and selection before applying it. A
     /// verified visual transaction must use its separate native approval lane.
     /// This consumes a privately constructed plan, never a raw replacement.
     pub fn apply_source_intent_draft(
         &mut self,
         plan: IntentPlan,
     ) -> EditResult<DraftIntentReceipt> {
+        let mapped_selection = if plan.changed() && !plan.moved_ranges.is_empty() && self.selection().is_some() {
+            Some(plan.candidate_current_selection(self)?)
+        } else {
+            None
+        };
         let IntentPlan {
             kind,
             prepared,
             required_proof,
+            ..
         } = plan;
         let from_revision = prepared.base();
         let changed = prepared.changed();
         // commit rechecks private session ownership and base revision before
         // any mutation; no-op plans must pass the same provenance guards.
         let revision = self.commit_source_edit(prepared, None)?;
+        if let Some(selection) = mapped_selection {
+            self.record_selection(selection);
+        }
         Ok(DraftIntentReceipt {
             kind,
             from_revision,
@@ -166,32 +274,31 @@ impl Session {
             } => {
                 return self.plan_adjacent_paragraph_move(target, neighbor, *position);
             }
+            SourceIntent::AppendLiteralParagraph { text } => {
+                let file = &self.profile().main;
+                let (replacement, range) =
+                    crate::append_paragraph_replacement(&self.sources()[file], text)?;
+                return Ok(IntentPlan {
+                    kind: OperationKind::InsertText,
+                    prepared: self.prepare_source_edit(self.revision(), file, vec![replacement])?,
+                    required_proof: RequiredProof::LiteralParagraphInsertion { range },
+                    moved_ranges: Vec::new(),
+                });
+            }
         };
         // Resolve ownership/revision first. No nearest equal-text lookup or
         // frontend-supplied raw range can authorize another occurrence.
         let resolved = self.resolve_entity_reference(target)?;
         let projection = self.source_projection(resolved.file())?;
+        let operation = if text.is_some() { OperationKind::ReplaceText } else { OperationKind::DeleteContent };
         if !projection.regions().iter().any(|region| {
-            region.kind() == RegionKind::PlainParagraph && region.range() == resolved.range()
+            region.range() == resolved.range()
+                && region.readiness(operation) == super::structure::Readiness::CandidateRequiringPlanAndProof
         }) {
             return Err(PlanError::UnsupportedTarget);
         }
         let (kind, replacement, required_proof) = if let Some(text) = text {
-            if text.len() > MAX_LITERAL_BYTES {
-                return Err(PlanError::LiteralTooLarge);
-            }
-            if text
-                .chars()
-                .any(|c| matches!(c, '\r' | '\n' | '\u{2028}' | '\u{2029}'))
-            {
-                return Err(PlanError::ParagraphBreakRequiresStructuralIntent);
-            }
-            if text.chars().any(char::is_control) {
-                return Err(PlanError::ControlCharacter);
-            }
-            if text.trim().is_empty() {
-                return Err(PlanError::EmptyLiteral);
-            }
+            validate_literal(text)?;
             (
                 OperationKind::ReplaceText,
                 crate::escape_text(text),
@@ -219,6 +326,7 @@ impl Session {
             kind,
             prepared,
             required_proof,
+            moved_ranges: Vec::new(),
         })
     }
 
@@ -228,49 +336,95 @@ impl Session {
         neighbor: &EntityReference,
         position: ParagraphPosition,
     ) -> Result<IntentPlan, PlanError> {
+        self.plan_paragraph_order(target, neighbor, position, 2)
+            .map(|plan| plan.intent)
+            .map_err(|error| match error {
+                PlanError::ExpectedContinuousParagraphs => PlanError::ExpectedAdjacentParagraphs,
+                other => other,
+            })
+    }
+
+    pub fn plan_visual_paragraph_order(
+        &self,
+        target: &EntityReference,
+        neighbor: &EntityReference,
+        position: ParagraphPosition,
+    ) -> Result<ParagraphOrderPlan, PlanError> {
+        self.plan_paragraph_order(target, neighbor, position, 8)
+    }
+
+    fn plan_paragraph_order(
+        &self,
+        target: &EntityReference,
+        neighbor: &EntityReference,
+        position: ParagraphPosition,
+        maximum_paragraphs: usize,
+    ) -> Result<ParagraphOrderPlan, PlanError> {
         let target = self.resolve_entity_reference(target)?;
         let neighbor = self.resolve_entity_reference(neighbor)?;
         let target_range = target.range();
         let neighbor_range = neighbor.range();
         if target.file() != neighbor.file() || target_range == neighbor_range {
-            return Err(PlanError::ExpectedAdjacentParagraphs);
+            return Err(PlanError::ExpectedContinuousParagraphs);
         }
-        let target_precedes_neighbor = target_range.start < neighbor_range.start;
-        let (earlier, later) = if target_precedes_neighbor {
-            (&target_range, &neighbor_range)
-        } else {
-            (&neighbor_range, &target_range)
-        };
         let projection = self.source_projection(target.file())?;
-        let adjacent = projection.regions().windows(3).any(|window| {
-            window[0].kind() == RegionKind::PlainParagraph
-                && window[0].range() == *earlier
-                && window[1].kind() == RegionKind::Trivia
-                && window[2].kind() == RegionKind::PlainParagraph
-                && window[2].range() == *later
-        });
-        if !adjacent {
-            return Err(PlanError::ExpectedAdjacentParagraphs);
+        let regions = projection.regions();
+        let index = |range: &Range<usize>| {
+            regions.iter().position(|region| region.kind() == RegionKind::PlainParagraph && region.range() == *range)
+                .ok_or(PlanError::ExpectedContinuousParagraphs)
+        };
+        let target_index = index(&target_range)?;
+        let neighbor_index = index(&neighbor_range)?;
+        if [target_index, neighbor_index].into_iter().any(|slot|
+            regions[slot].readiness(OperationKind::ReorderContent)
+                != super::structure::Readiness::CandidateRequiringPlanAndProof)
+        {
+            return Err(PlanError::ExpectedContinuousParagraphs);
         }
-        let move_required = target_precedes_neighbor != (position == ParagraphPosition::Before);
+        let first = target_index.min(neighbor_index);
+        let last = target_index.max(neighbor_index);
+        let run = &regions[first..=last];
+        if run.len() > maximum_paragraphs * 2 - 1 || run.iter().enumerate().any(|(i, region)| {
+            if i % 2 == 0 {
+                region.kind() != RegionKind::PlainParagraph
+            } else {
+                !matches!(region.kind(), RegionKind::Trivia | RegionKind::ParagraphBreak)
+            }
+        }) {
+            return Err(PlanError::ExpectedContinuousParagraphs);
+        }
+        let original: Vec<_> = run.iter().step_by(2).map(|region| region.range()).collect();
+        let target_slot = (target_index - first) / 2;
+        let neighbor_slot = (neighbor_index - first) / 2;
+        let mut order: Vec<_> = (0..original.len()).collect();
+        let moved = order.remove(target_slot);
+        let destination = neighbor_slot - usize::from(target_slot < neighbor_slot)
+            + usize::from(position == ParagraphPosition::After);
+        order.insert(destination, moved);
+
+        let source = projection.source();
         let mut edits = Vec::new();
-        if move_required && target.text() != neighbor.text() {
-            // Preserve the separator verbatim. Shared history treats both writes as one edit.
-            edits.extend([
-                Replacement {
-                    range: target_range.clone(),
-                    expected: target.text().into(),
-                    text: neighbor.text().into(),
-                },
-                Replacement {
-                    range: neighbor_range.clone(),
-                    expected: neighbor.text().into(),
-                    text: target.text().into(),
-                },
-            ]);
-            edits.sort_by_key(|edit| edit.range.start);
+        let mut reordered = Vec::with_capacity(original.len());
+        let mut start = original[0].start;
+        for (slot, identity) in order.into_iter().enumerate() {
+            let old_range = &original[slot];
+            let new_range = &original[identity];
+            let previous = &source[old_range.clone()];
+            let replacement = &source[new_range.clone()];
+            if previous != replacement {
+                edits.push(Replacement {
+                    range: old_range.clone(),
+                    expected: previous.into(),
+                    text: replacement.into(),
+                });
+            }
+            let end = start + replacement.len();
+            reordered.push((identity, start..end));
+            if let Some(next) = original.get(slot + 1) {
+                start = end + next.start - old_range.end;
+            }
         }
-        Ok(IntentPlan {
+        let intent = IntentPlan {
             kind: OperationKind::ReorderContent,
             prepared: self.prepare_source_edit(self.revision(), target.file(), edits)?,
             required_proof: RequiredProof::ParagraphReorder {
@@ -278,8 +432,13 @@ impl Session {
                 original_neighbor: neighbor_range,
                 position,
             },
-        })
+            moved_ranges: reordered.iter().map(|(index, after)| {
+                (original[*index].clone(), after.clone())
+            }).collect(),
+        };
+        Ok(ParagraphOrderPlan { intent, original, reordered })
     }
+
 }
 
 #[cfg(test)]

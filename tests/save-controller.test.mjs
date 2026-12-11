@@ -4,7 +4,8 @@ import {readFile} from 'node:fs/promises';
 import vm from 'node:vm';
 
 const app=await readFile(new URL('../web/app.js',import.meta.url),'utf8');
-const begin=app.indexOf('async function saveProject(){'),end=app.indexOf('const selectionProofs=new WeakMap();',begin);
+const begin = app.search(/^function saveWorkspace\(\)\s*\{/m);
+const end = app.search(/^const selectionProofs\s*=\s*new WeakMap\(\);/m);
 assert.ok(begin>=0&&end>begin);
 function setup({failure=null,parent='COPY-PARENT',busy=false,drafts=[],confirmed=true}={}){
   const events=[],classes=[],elements=new Map();
@@ -12,15 +13,20 @@ function setup({failure=null,parent='COPY-PARENT',busy=false,drafts=[],confirmed
     if(!elements.has(id))elements.set(id,{value:'',open:false,textContent:'',children:[],
       classList:{remove:name=>{if(id==='save-copy')classes.push(name)},toggle(){}},
       replaceChildren(){this.children=[];this.value=''},append(item){this.children.push(item);if(!this.value)this.value=item.value},
-      showModal(){this.open=true},close(){this.open=false}});
+      contains(){return false},showModal(){this.open=true},close(){this.open=false}});
     return elements.get(id);
   };
-  const state={project:{id:'project',recoveries:drafts},revision:2,sources:{'main.tex':'LOCAL'},saved:{'main.tex':'DISK'},busy,
+  const state={project:{id:'project',recoveries:drafts},revision:2,sources:{'main.tex':'LOCAL'},saved:{'main.tex':'DISK'},busy,opening:false,
     client:{flush:async()=>events.push('flush')}};
   const saved=state.saved;
-  const context={state,clone:structuredClone,editorReadOnly:()=>events.push(['readonly',!!state.saving]),updateControls:()=>{},
+  const acknowledged={revision:2,main:'main.tex',engine:'pdflatex',sources:{...state.sources}};
+  state.client.snapshot=acknowledged;
+  const context={state,inlineEditContext:null,clone:structuredClone,editorReadOnly:()=>events.push(['readonly',!!state.saving]),updateControls:()=>{},
     status:()=>events.push('status'),toast:text=>events.push(['toast',text]),message:error=>error.message||String(error),
-    $:element,document:{createElement:()=>({})},dirty:()=>JSON.stringify(state.saved)!==JSON.stringify(state.sources),
+    $:element,document:{createElement:()=>({}),addEventListener(){},
+      querySelector:selector=>selector==='dialog[open]'&&element('recovery-dialog').open?element('recovery-dialog'):null},
+    window:{addEventListener(){}},homeLauncher:{generation:0,onHome:false},AbortController,
+    hasInlineDrafts:()=>false,dirty:()=>JSON.stringify(state.saved)!==JSON.stringify(state.sources),
     confirm:async()=>confirmed,compile:async()=>events.push('compile'),
     openProject:async(_path,project)=>{events.push(['adopt',project.id]);state.project=project},
     open:async options=>{events.push(['dialog',options.directory]);return parent;},
@@ -31,7 +37,10 @@ function setup({failure=null,parent='COPY-PARENT',busy=false,drafts=[],confirmed
       if(name==='discard_document_recovery')return [];
       return 'COPY-PATH';
     }};
-  state.client.save=()=>context.invoke('save_document',{projectId:state.project.id,revision:state.revision});
+  state.client.save=async()=>{
+    await context.invoke('save_document',{projectId:state.project.id,revision:state.revision});
+    return acknowledged;
+  };
   vm.runInNewContext(app.slice(begin,end)+
     ';this.saveProject=saveProject;this.saveProjectCopy=saveProjectCopy;this.showSaveRecovery=showSaveRecovery;this.applySaveRecovery=applySaveRecovery;this.discardSaveRecovery=discardSaveRecovery;',context);
   return {context,state,events,saved,classes,element};
@@ -39,6 +48,7 @@ function setup({failure=null,parent='COPY-PARENT',busy=false,drafts=[],confirmed
 test('Save marks only acknowledged source as saved and releases editor locking',async()=>{
   const t=setup();await t.context.saveProject();
   assert.deepEqual({...t.state.saved},t.state.sources);assert.notEqual(t.state.saved,t.state.sources);
+  assert.deepEqual({...t.state.savedProfile},{main:'main.tex',engine:'pdflatex'});
   assert.equal(t.state.saving,false);assert.equal(t.events.filter(e=>Array.isArray(e)&&e[0]==='save_document').length,1);
   assert.deepEqual(t.events.filter(e=>Array.isArray(e)&&e[0]==='readonly'),[['readonly',true],['readonly',false]]);
 });

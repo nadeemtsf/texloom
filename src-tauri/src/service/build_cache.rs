@@ -214,8 +214,8 @@ impl Backend {
         Ok(())
     }
     pub fn close_document(&self, project: &str) -> Result<()> {
-        self.scheduler.cancel_project(project);
         self.documents.lock().map_err(fail)?.remove(project);
+        self.scheduler.release_project(project);
         self.projects.lock().map_err(fail)?.remove(project);
         self.disk_snapshots.lock().map_err(fail)?.remove(project);
         self.displayed.lock().map_err(fail)?.remove(project);
@@ -364,6 +364,7 @@ mod tests {
                 cancel: lease.cancel.clone(),
                 sequence: lease.id,
                 bytes: 1,
+                inline_probe: Default::default(),
             }),
         );
         drop(lease);

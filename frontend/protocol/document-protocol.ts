@@ -6,7 +6,7 @@ import type {
 
 export type Sources = Record<string, string>;
 export type Snapshot = DocumentSnapshot & { sources: Sources };
-export type Command = keyof DocumentRequests;
+export type Command = Exclude<keyof DocumentRequests, 'document_commit_status'>;
 export type NativeInvoke = (name: string, args: Record<string, unknown>) => Promise<unknown>;
 
 export class DocumentProtocolError extends Error {
@@ -74,8 +74,18 @@ function nextRevision(previous: number, next: number): void {
   require(next >= previous, 'Document acknowledgement moved backward');
   require(next === previous || next === previous + 1, 'Document acknowledgement skipped a revision');
 }
-export function acceptReply(name: Command, args: Record<string, unknown>, value: unknown, previous: Snapshot): { snapshot: Snapshot; sourceChanged: boolean } {
-  record(value); assertRevision(value.revision); nextRevision(previous.revision, value.revision);
+export function acceptReply(name: Command, args: Record<string, unknown>, value: unknown, previous: Snapshot): { snapshot: Snapshot; sourceChanged: boolean; visualEntryRevision?: number } {
+  record(value);
+  if (name === 'document_history' && Object.hasOwn(value, 'visual_entry_revision')) {
+    record(value, ['snapshot', 'visual_entry_revision']);
+    assertSnapshot(value.snapshot);
+    assertRevision(value.visual_entry_revision);
+    require(value.snapshot.revision === previous.revision + 1 &&
+      value.visual_entry_revision > 0 && value.visual_entry_revision <= previous.revision,
+      'Invalid visual history entry');
+    return {snapshot: value.snapshot, sourceChanged: true, visualEntryRevision: value.visual_entry_revision};
+  }
+  assertRevision(value.revision); nextRevision(previous.revision, value.revision);
   if (name === 'document_edit') {
     record(value, [...snapshotFields, 'kind', 'base_revision']);
     require(value.kind === 'source_delta' && value.base_revision === previous.revision, 'Invalid source edit acknowledgement; source synchronization stopped');
@@ -121,6 +131,28 @@ export function preparedReply(value: unknown, base: number): PreparedReply {
   record(value, ['token', 'revision']); assertRevision(value.revision); nextRevision(base, value.revision);
   require(typeof value.token === 'string' && value.token.length > 0, 'Invalid prepared candidate token');
   return { token: value.token, revision: value.revision };
+}
+
+type VisualCommitSnapshot = Pick<Snapshot, 'revision' | 'sources'>;
+
+export function assertVisualCommitSnapshot(value: Snapshot, previous: Snapshot, expected: VisualCommitSnapshot): void {
+  require(value.revision === expected.revision && value.main === previous.main &&
+    value.engine === previous.engine && sameSources(value.sources, expected.sources), 'The visual commit does not describe the current candidate');
+}
+
+export function committedSnapshot(
+  value: unknown,
+  request: Record<string, unknown>,
+  previous: Snapshot,
+  expected: VisualCommitSnapshot,
+): Snapshot {
+  record(value, ['status', 'token', 'build_id', 'from_revision', 'revision', 'snapshot']);
+  require(value.status === 'committed' && value.token === request.token && value.build_id === request.buildId &&
+    value.from_revision === previous.revision && value.revision === expected.revision &&
+    expected.revision === previous.revision + 1, 'Invalid visual commit receipt');
+  assertSnapshot(value.snapshot);
+  assertVisualCommitSnapshot(value.snapshot, previous, expected);
+  return value.snapshot;
 }
 
 const sourceId = (value: unknown): value is string => typeof value === 'string' && /^[0-9a-f]{32}$/u.test(value);

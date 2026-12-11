@@ -31,6 +31,151 @@ fn target(s: &Session, occurrence: usize) -> EntityReference {
 }
 
 #[test]
+fn append_intent_preserves_exact_main_boundary_and_uses_shared_history() {
+    let mut s = state("Existing paragraph.\r\n% keep this comment");
+    let original = s.sources().clone();
+    let source = &original["main.tex"];
+    let end = source.find("\\end{document}").unwrap();
+    let text = "שלום \\input{other} & 50%";
+    let escaped = "שלום \\textbackslash{}input\\{other\\} \\& 50\\%";
+    let inserted = format!("\r\n\r\n{escaped}\r\n\r\n");
+    let intent = || SourceIntent::AppendLiteralParagraph { text: format!("  {text}  ") };
+    let plan = s.plan_source_intent(intent()).unwrap();
+    let stale = s.plan_source_intent(intent()).unwrap();
+    assert_eq!(plan.kind(), OperationKind::InsertText);
+    assert_eq!(
+        plan.source_patch(),
+        Patch {
+            base: Revision(0),
+            files: vec![FileChange::Edit {
+                file: "main.tex".into(),
+                edits: vec![Replacement {
+                    range: end..end,
+                    expected: String::new(),
+                    text: inserted.clone(),
+                }],
+            }],
+            profile: None,
+        }
+    );
+    let candidate = plan.candidate_sources(&s).unwrap();
+    assert_eq!(candidate["main.tex"], format!("{}{inserted}{}", &source[..end], &source[end..]));
+    assert_eq!(candidate["keep.sty"], original["keep.sty"]);
+    assert_eq!(
+        plan.required_proof(),
+        &RequiredProof::LiteralParagraphInsertion { range: end + 4..end + 4 + escaped.len() }
+    );
+    assert_eq!(plan.candidate_source(&state("Different.")), Err(EditError::ForeignSession));
+    let receipt = s.apply_source_intent_draft(plan).unwrap();
+    assert_eq!(receipt.revision(), Revision(1));
+    assert_eq!(s.sources(), &candidate);
+    assert!(s.undo().unwrap());
+    assert_eq!(s.sources(), &original);
+    assert_eq!(stale.candidate_source(&s), Err(EditError::StaleRevision));
+    assert!(s.redo().unwrap());
+    assert_eq!(s.sources(), &candidate);
+}
+
+#[test]
+fn append_intent_refuses_invalid_payloads_and_incomplete_main_document() {
+    let s = state("Existing paragraph.");
+    for (text, error) in [
+        (" \t ".into(), PlanError::EmptyLiteral),
+        ("one\ntwo".into(), PlanError::ParagraphBreakRequiresStructuralIntent),
+        ("one\u{2028}two".into(), PlanError::ParagraphBreakRequiresStructuralIntent),
+        ("one\ttwo".into(), PlanError::ControlCharacter),
+        ("é".repeat(128_001), PlanError::LiteralTooLarge),
+    ] {
+        assert_eq!(s.plan_source_intent(SourceIntent::AppendLiteralParagraph { text }).err(), Some(error));
+    }
+    let incomplete = Session::new(
+        Sources::from([
+            ("main.tex".into(), "\\begin{document}\nExisting paragraph.".into()),
+            ("other.tex".into(), document("Another complete document.")),
+        ]),
+        s.profile().clone(),
+    ).unwrap();
+    assert_eq!(
+        incomplete.plan_source_intent(SourceIntent::AppendLiteralParagraph { text: "New paragraph.".into() }).err(),
+        Some(PlanError::MissingDocumentEnvironment)
+    );
+}
+
+#[test]
+fn paragraph_reordering_cannot_cross_a_structural_boundary() {
+    for boundary in [
+        r"\section{Title}",
+        r"\chapter{Title}\label{ch:title}",
+        r"\part*{Title}",
+        "\\section[Short]{Title}\r\n\\label{sec:title}",
+        r"\newpage",
+        r"\clearpage",
+    ] {
+        let s = state(&format!("Before.\r\n{boundary}\r\nAfter.\r\n\r\nNext."));
+        assert!(matches!(
+            s.plan_visual_paragraph_order(&target(&s, 0), &target(&s, 1), ParagraphPosition::After),
+            Err(PlanError::ExpectedContinuousParagraphs)
+        ));
+        assert!(s.plan_visual_paragraph_order(
+            &target(&s, 1), &target(&s, 2), ParagraphPosition::After
+        ).is_ok());
+    }
+}
+
+#[test]
+fn explicit_paragraph_breaks_keep_their_source_slots_during_reorder() {
+    let s = state("First.\r\n  \\par\t\r\nSecond.\r\n\r\nThird.");
+    let planned = s.plan_visual_paragraph_order(
+        &target(&s, 0), &target(&s, 2), ParagraphPosition::After
+    ).unwrap();
+    let candidate = planned.intent.candidate_sources(&s).unwrap();
+    assert_eq!(candidate["main.tex"], document("Second.\r\n  \\par\t\r\nThird.\r\n\r\nFirst."));
+    assert_eq!(candidate["keep.sty"], s.sources()["keep.sty"]);
+}
+
+#[test]
+fn paragraph_candidate_selection_follows_each_exact_occurrence_and_keeps_the_separator() {
+    let s = state("Same.\r\n\r\nMiddle שלום.\r\n\\par\r\nSame.\r\n\r\nTail.");
+    let source = &s.sources()["main.tex"];
+    let old_first = source.find("Same.").unwrap();
+    let old_last = source.rfind("Same.").unwrap();
+    let old_separator = source.find("\\par").unwrap() + 2;
+    let selected = Selection {
+        file: "main.tex".into(),
+        anchor: old_last + 4,
+        head: old_last + 1,
+        secondary: vec![(old_first + 1, old_first + 4), (old_separator, old_separator)],
+    };
+    let captured = s.source_selection(&selected).unwrap();
+    let plan = s.plan_visual_paragraph_order(
+        &target(&s, 2), &target(&s, 0), ParagraphPosition::Before,
+    ).unwrap();
+    let candidate = plan.intent.candidate_sources(&s).unwrap();
+    let after = &candidate["main.tex"];
+    let new_first = after.find("Same.").unwrap();
+    let new_second = after.rfind("Same.").unwrap();
+    let new_separator = after.find("\\par").unwrap() + 2;
+    assert_eq!(after, &document("Same.\r\n\r\nSame.\r\n\\par\r\nMiddle שלום.\r\n\r\nTail."));
+    assert_eq!(plan.intent.candidate_selection(&s, &captured).unwrap(), Some(Selection {
+        file: "main.tex".into(),
+        anchor: new_first + 4,
+        head: new_first + 1,
+        secondary: vec![(new_second + 1, new_second + 4), (new_separator, new_separator)],
+    }));
+    assert!(s.selection().is_none());
+    assert_eq!(s.resolve_source_selection(&captured), Ok(&selected));
+
+    let crossing = s.source_selection(&Selection {
+        secondary: vec![(old_first + 1, old_last + 2)],
+        ..selected.clone()
+    }).unwrap();
+    assert!(plan.intent.candidate_selection(&s, &crossing).unwrap().is_none());
+    let foreign = Session::from_checkpoint(s.checkpoint()).unwrap();
+    let foreign_selection = foreign.source_selection(&selected).unwrap();
+    assert_eq!(plan.intent.candidate_selection(&s, &foreign_selection), Err(EditError::ForeignSession));
+}
+
+#[test]
 fn typed_draft_intent_uses_shared_history_and_keeps_render_proof_unresolved() {
     let mut s = state("Same.\r\n\r\nSame.\r\n\r\nTail.");
     let original = s.sources().clone();
@@ -491,13 +636,15 @@ fn a_paragraph_moves_once_with_its_bytes_and_shared_undo() {
     );
     assert_eq!(s.sources()["main.tex"], expected);
     assert_eq!(s.sources()["keep.sty"], original["keep.sty"]);
-    assert!(s.selection().is_none());
+    let moved = s.selection().unwrap().clone();
+    assert_eq!((moved.anchor, moved.head), (neighbor, neighbor + "Same.".len()));
     assert_eq!(s.history_len(), 1);
     assert!(s.undo().unwrap());
     assert_eq!(s.sources(), &original);
     assert_eq!(s.selection().unwrap().anchor, offset);
     assert!(s.redo().unwrap());
     assert_eq!(s.sources()["main.tex"], expected);
+    assert_eq!(s.selection(), Some(&moved));
 }
 
 #[test]
@@ -609,4 +756,37 @@ fn identical_paragraph_bytes_do_not_create_an_undetectable_source_move() {
     assert!(!s.apply_source_intent_draft(plan).unwrap().changed());
     assert_eq!(s.revision(), Revision(0));
     assert!(!s.can_undo());
+}
+
+#[test]
+fn an_included_literal_intent_updates_only_its_own_file_and_checks_the_parent_revision() {
+    let main = document("Repeated text.\r\n\r\n\\input{notes.tex}\r\n\r\nClosing.");
+    let notes = "\u{feff}  Repeated text.\r\n\r\nKeep me.\r\n";
+    let mut s = Session::new(
+        BTreeMap::from([("main.tex".into(), main.clone()), ("notes.tex".into(), notes.into())]),
+        Profile { main: "main.tex".into(), engine: "auto".into() },
+    ).unwrap();
+    let (target, neighbor) = {
+        let p = s.source_projection("notes.tex").unwrap();
+        let mut refs = (0..p.regions().len()).filter_map(|index| p.entity_reference(index));
+        (refs.next().unwrap(), refs.next().unwrap())
+    };
+    assert!(matches!(s.plan_visual_paragraph_order(&target, &neighbor, ParagraphPosition::After),
+        Err(PlanError::ExpectedContinuousParagraphs)));
+
+    let replacement = || SourceIntent::ReplaceLiteralParagraph { target: target.clone(), text: "A note & 50%.".into() };
+    let plan = s.plan_source_intent(replacement()).unwrap();
+    let candidate = plan.candidate_sources(&s).unwrap();
+    assert_eq!(candidate["main.tex"], main);
+    assert_eq!(candidate["notes.tex"], "\u{feff}  A note \\& 50\\%.\r\n\r\nKeep me.\r\n");
+    let call = main.find("\\input{notes.tex}").unwrap();
+    let removed_input = s.prepare_source_edit(s.revision(), "main.tex", vec![Replacement {
+        range: call..call+"\\input{notes.tex}".len(),
+        expected: "\\input{notes.tex}".into(),
+        text: String::new(),
+    }]).unwrap();
+    s.commit_source_edit(removed_input, None).unwrap();
+    assert!(s.plan_source_intent(replacement()).is_err());
+    assert_eq!(s.sources()["notes.tex"], notes);
+    assert_eq!(s.source_projection("notes.tex").unwrap().scope(), &SourceScope::Unresolved);
 }

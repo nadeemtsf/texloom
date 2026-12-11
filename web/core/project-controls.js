@@ -1,3 +1,21 @@
+export function renderProjectRecents(document,list,recent,openRecent) {
+  list.replaceChildren();
+  for(const entry of recent){
+    const button=document.createElement('button');
+    button.type='button';
+    const name=document.createElement('span'),location=document.createElement('span');
+    name.className='recent-project-name';
+    name.textContent=entry.name+' · '+entry.main;
+    location.className='recent-project-location';
+    location.textContent=entry.path;
+    button.append(name,location);
+    button.title=entry.path;
+    button.onclick=()=>openRecent(entry);
+    list.append(button);
+  }
+  if(!recent.length)list.textContent='Projects you open will appear here.';
+}
+
 /** Project tools. Native services own path, byte, revision and disk checks. */
 export class ProjectControls {
   constructor({document,invoke,getState,flush,isDirty,lock,unlock,confirm,open,save,adopt,compile,notify,cursor,insertImage}) {
@@ -22,21 +40,26 @@ export class ProjectControls {
     this.ready();this.$('project-export').disabled=!this.getState().project;
     this.$('project-dialog').showModal();const serial=++this.serial;
     const recent=await this.invoke('recent_projects',{});if(serial!==this.serial)return;
-    const list=this.$('project-recents');list.replaceChildren();
-    for(const entry of recent){const button=this.document.createElement('button');button.type='button';
-      button.textContent=entry.name+' · '+entry.main;button.title=entry.path;
-      button.onclick=()=>this.run(()=>this.switchProject(()=>this.invoke('open_recent',{path:entry.path}),{compileOnOpen:true}));list.append(button)}
-    if(!recent.length)list.textContent='Projects you open will appear here.';
+    renderProjectRecents(this.document,this.$('project-recents'),recent,entry=>this.run(()=>this.openRecent(entry)));
+  }
+  async openRecent(entry) {
+    try{
+      return await this.switchProject(()=>this.invoke('open_recent',{path:entry.path}),{compileOnOpen:true});
+    }catch(error){
+      if(String(error?.message||error)!=='The main file for this recent project was moved or deleted.')throw error;
+      this.notify('Choose the project’s main .tex file at its new location.');
+      return this.browse(false);
+    }
   }
   path(){const path=this.$('project-path').value.trim().replace(/^"(.*)"$/u,'$1');if(!path)throw Error('Enter a project file or folder path.');return path;}
   canCompileOpened(project){return !!project&&!project.source_only&&!project.restored&&!project.recovery_error&&!project.recoveries?.length&&typeof project.main==='string'&&project.main.endsWith('.tex');}
   async switchProject(load,{compileOnOpen=false}={}) {
     this.ready();
-    this.lock();let project=null,adopted=false,client=null,shouldCompile=false;
+    this.lock();let project=null,adopted=false,reused=false,client=null,shouldCompile=false;
     try{
       await this.flush();
-      if(this.isDirty()&&!await this.confirm('Open another project and discard the current unsaved editor version? Save a copy first to retain it.',{title:'Unsaved source',kind:'warning'}))return;
-      project=await load();shouldCompile=compileOnOpen&&this.canCompileOpened(project);await this.adopt(project,{compileOnOpen:shouldCompile});adopted=this.getState().project?.id===project.id;
+      project=await load();shouldCompile=compileOnOpen&&this.canCompileOpened(project);reused=await this.adopt(project,{compileOnOpen:shouldCompile})===true;adopted=reused||this.getState().project?.id===project.id;
+      if(reused)shouldCompile=false;
       client=this.getState().client;
       if(!adopted)throw Error('The project could not be displayed.');this.$('project-dialog').close();this.$('encoding-dialog').close();
     }finally{if(project&&!adopted)await this.invoke('close_document',{projectId:project.id}).catch(()=>{});this.unlock()}
@@ -45,7 +68,7 @@ export class ProjectControls {
       // released before compilation. Never compile a replacement project.
       const current=this.getState();
       if(current.project?.id===project.id&&current.client===client&&this.canCompileOpened(project))await this.compile('manual');
-    }else if(adopted&&!project.source_only)this.notify('Project source opened. Review it, then choose Compile to build its PDF.');
+    }else if(adopted&&!reused&&!project.source_only)this.notify('Project source opened. Review it, then choose Compile to build its PDF.');
   }
   openPath(){const path=this.path();return this.switchProject(()=>this.invoke('open_project',{path}),{compileOnOpen:true});}
   async chooseParent(){this.ready();const parent=await this.open({directory:true,multiple:false,title:'Choose a parent folder for a new project'});if(typeof parent==='string')this.$('project-parent').value=parent;}
@@ -94,16 +117,91 @@ export class ProjectControls {
     await this.switchProject(async()=>{const copy=await this.invoke('convert_encoding',{path:review.root,parent,fingerprint:review.fingerprint,choices});return this.invoke('open_project',{path:copy.path})});
   }
   async image() {
-    this.ready();const initial=this.getState();if(!initial.project)return;
-    if(initial.compileApproved===false)throw Error('Review and compile the project before importing an image.');
-    await this.flush();const context=this.cursor();if(!context)throw Error('Place the source cursor where the image should appear.');
-    const client=initial.client,path=await this.open({multiple:false,title:'Import image',filters:[{name:'Image',extensions:['png','jpg','jpeg','pdf']}]});if(typeof path!=='string')return;
-    this.ready();if(this.getState().client!==client||this.getState().sources[context.file]!==context.source)throw Error('The source changed. Choose the image again.');
-    this.lock();let image;
-    try{await this.flush();image=await this.invoke('import_image',{projectId:initial.project.id,revision:this.getState().revision,path})}finally{this.unlock()}
-    const before=this.getState().result?.build_id;await this.compile();
-    if(this.getState().client!==client||this.getState().result?.build_id===before){this.notify('Image copied to '+image.asset+'. Compile the project before inserting it.');return}
-    if(this.getState().sources[context.file]!==context.source){this.notify('Image copied to '+image.asset+'. The source cursor changed; insert its path in the current source.');return}
-    await this.insertImage(context,image.asset);
+    this.ready();
+    const { client, project, file, buildEpoch, compileApproved } =
+      this.getState();
+    if (!project) {
+      return;
+    }
+    if (compileApproved === false) {
+      throw Error("Review and compile the project before importing an image.");
+    }
+
+    const ownsProject = (current = this.getState()) =>
+      current.client === client &&
+      current.project?.id === project.id &&
+      current.buildEpoch === buildEpoch;
+    await this.flush();
+    if (!ownsProject() || this.getState().file !== file) {
+      return;
+    }
+    const context = this.cursor();
+    if (!context) {
+      throw Error("Place the source cursor where the image should appear.");
+    }
+    const { revision } = this.getState();
+    const ownsSource = () => {
+      const current = this.getState();
+      return (
+        ownsProject(current) &&
+        current.file === file &&
+        current.revision === revision &&
+        current.sources[context.file] === context.source
+      );
+    };
+
+    const path = await this.open({
+      multiple: false,
+      title: "Import image",
+      filters: [{ name: "Image", extensions: ["png", "jpg", "jpeg", "pdf"] }],
+    });
+    if (typeof path !== "string" || !ownsProject()) {
+      return;
+    }
+    this.ready();
+    if (!ownsSource()) {
+      throw Error("The source changed. Choose the image again.");
+    }
+
+    this.lock();
+    let image;
+    try {
+      await this.flush();
+      if (!ownsSource()) {
+        return;
+      }
+      image = await this.invoke("import_image", {
+        projectId: project.id,
+        revision,
+        path,
+      });
+    } finally {
+      this.unlock();
+    }
+
+    const before = this.getState().result?.build_id;
+    if (ownsSource()) {
+      await this.compile();
+    }
+    if (!ownsProject()) {
+      return;
+    }
+    if (!ownsSource()) {
+      this.notify(
+        "Image copied to " +
+          image.asset +
+          ". The source changed. Insert its path in the current source.",
+      );
+      return;
+    }
+    if (this.getState().result?.build_id === before) {
+      this.notify(
+        "Image copied to " +
+          image.asset +
+          ". Compile the project before inserting it.",
+      );
+      return;
+    }
+    await this.insertImage(context, image.asset);
   }
 }

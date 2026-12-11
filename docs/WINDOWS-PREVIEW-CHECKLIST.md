@@ -2,8 +2,8 @@
 
 Use the exact unsigned Windows x64 `Setup.exe` being considered for release.
 Record its source commit and SHA-256, the Windows version, and the outcome for
-each route you tested. Use a disposable project and test installation and
-removal on a disposable Windows account or machine.
+each route you tested. Use a disposable Windows instance and a synthetic
+project for installation, removal and recovery checks.
 
 ## With MiKTeX or TeX Live already installed
 
@@ -18,16 +18,23 @@ removal on a disposable Windows account or machine.
 1. Start setup on Windows 11 x64. Confirm it offers MiKTeX after installing
    Texloom. Choose Yes and follow the official MiKTeX wizard. Leave **Check
    for updates now** selected, then close the wizard. Confirm that setup
-   reports successful compiles for the Article and multilingual templates.
-2. Open Texloom and compile the startup example, a new Article, and a new
-   English, Arabic and Hebrew project. Confirm each displays a PDF and compile
-   time with no manual package installs.
+   waits through any temporary package database lock and compiles the Article.
+2. Open Texloom, create an Article, and confirm it displays the compiled PDF
+   without manual package installation. Record language-specific checks in
+   [#205](https://github.com/nadeemtsf/texloom/issues/205).
 3. On a separate clean test run, skip or cancel MiKTeX. Verify that Texloom
    opens and shows setup guidance when you try to compile.
-4. In the disposable environment, uninstall Texloom and verify that the
-   LaTeX installation and the sample project are still available. Reinstall
-   Texloom and reopen the sample project.
+4. In a snapshot with WebView2 missing, confirm that setup provisions the
+   runtime and Texloom opens.
+
+## Installation modes and data preservation
+
+1. Run silent, passive and update setup in separate disposable snapshots.
+   Record whether each completes without launching the MiKTeX wizard.
+2. Save a synthetic project and confirm its recovery draft can be reopened
+   before uninstalling. Uninstall Texloom and check that the LaTeX installation,
+   project files and recovery data remain available. Reinstall Texloom and
+   reopen the project and its recovery draft.
 
 Projects that use additional fonts or LaTeX packages can still require those
-dependencies. The setup issue tracks the
-results and any untested routes. [Windows setup issue](https://github.com/nadeemtsf/texloom/issues/34)
+dependencies. Record results and untested routes in the [Windows setup issue](https://github.com/nadeemtsf/texloom/issues/34).

@@ -1,11 +1,13 @@
 //! Read-only, lossless first slice of the visual editor's source projection.
 //! A lexical candidate is never permission to edit or evidence of PDF identity.
-use super::{EditError, EditResult, Revision, Session};
+use super::{EditError, EditResult, Revision, Session, Sources};
 use std::{ops::Range, sync::Arc};
 
 const MAX_STEPS: usize = 200_000;
 const MAX_SCOPES: usize = 128;
 const MAX_REGIONS: usize = 10_000;
+const MAX_STATIC_INPUTS: usize = 8;
+const MAX_STATIC_INPUT_BYTES: usize = 64_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OperationKind {
@@ -33,6 +35,8 @@ pub enum OpaqueReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RegionKind {
     PlainParagraph,
+    FormattedParagraph,
+    ParagraphBreak,
     Trivia,
     Opaque(OpaqueReason),
 }
@@ -44,6 +48,8 @@ pub enum UnavailableReason {
     NoLocalParameter,
     NotPositioned,
     AssetLifecycleRequired,
+    IncludedOrderRequiresContext,
+    FormattedSpanRequired,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +64,7 @@ pub enum Readiness {
 pub struct SourceRegion {
     range: Range<usize>,
     kind: RegionKind,
+    included: bool,
 }
 impl SourceRegion {
     pub fn range(&self) -> Range<usize> {
@@ -73,8 +80,10 @@ impl SourceRegion {
         }
         match self.kind {
             RegionKind::Opaque(_) => Readiness::Unavailable(OpaqueSource),
-            RegionKind::Trivia => Readiness::Unavailable(NotContent),
+            RegionKind::Trivia | RegionKind::ParagraphBreak => Readiness::Unavailable(NotContent),
+            RegionKind::FormattedParagraph => Readiness::Unavailable(FormattedSpanRequired),
             RegionKind::PlainParagraph => match operation {
+                OperationKind::ReorderContent if self.included => Readiness::Unavailable(IncludedOrderRequiresContext),
                 OperationKind::AdjustSpacing => Readiness::Unavailable(NoLocalParameter),
                 OperationKind::RemovePositioning => Readiness::Unavailable(NotPositioned),
                 _ => Readiness::CandidateRequiringPlanAndProof,
@@ -83,12 +92,24 @@ impl SourceRegion {
     }
 }
 
+/// Source context for the current project's immutable revision.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SourceScope {
+    Document,
+    Included {
+        parent: String,
+        directive: Range<usize>,
+    },
+    Unresolved,
+}
+
 pub struct SourceProjection<'a> {
     owner: Arc<()>,
     file: &'a str,
     revision: Revision,
     source: &'a str,
     regions: Vec<SourceRegion>,
+    scope: SourceScope,
 }
 impl<'a> SourceProjection<'a> {
     pub fn file(&self) -> &str {
@@ -100,6 +121,9 @@ impl<'a> SourceProjection<'a> {
     pub fn source(&self) -> &'a str {
         self.source
     }
+    pub fn scope(&self) -> &SourceScope {
+        &self.scope
+    }
     pub fn regions(&self) -> &[SourceRegion] {
         &self.regions
     }
@@ -108,6 +132,39 @@ impl<'a> SourceProjection<'a> {
             .get(index)
             .and_then(|r| self.source.get(r.range.clone()))
     }
+    pub fn follows_standalone_heading(&self, paragraph_start: usize) -> bool {
+        let Some(region) = self.regions.iter().rev().find(|region| {
+            region.range.end <= paragraph_start && region.kind != RegionKind::Trivia
+        }) else {
+            return false;
+        };
+        let start = region.range.start;
+        if self.source.as_bytes().get(start) != Some(&b'\\') {
+            return false;
+        }
+        let (name, after) = crate::command(self.source, start);
+        is_standalone_heading(name)
+            && standalone_boundary(self.source, name, start, after).is_some_and(|boundary| {
+                self.source.get(boundary.end..paragraph_start)
+                    .is_some_and(|gap| gap.chars().all(ascii_space))
+            })
+    }
+    /// Literal ranges inside a recognized formatted paragraph. These are
+    /// inspection data; they cannot be used as whole-paragraph edit handles.
+    pub fn literal_runs(&self, index: usize) -> Option<Vec<crate::literal_text::LiteralRun>> {
+        let region = self.regions.get(index)?;
+        if region.kind != RegionKind::FormattedParagraph {
+            return None;
+        }
+        let text = self.text(index)?;
+        let mut runs = crate::literal_text::describe(text, text).ok()?.runs;
+        for run in &mut runs {
+            run.range.start += region.range.start;
+            run.range.end += region.range.start;
+        }
+        Some(runs)
+    }
+
     /// Snapshot-local identity, deliberately not serialized or accepted by IPC.
     pub fn entity_reference(&self, index: usize) -> Option<EntityReference> {
         let region = self.regions.get(index)?;
@@ -120,6 +177,7 @@ impl<'a> SourceProjection<'a> {
             revision: self.revision,
             range: region.range.clone(),
             expected: self.source[region.range.clone()].into(),
+            scope: self.scope.clone(),
         })
     }
 }
@@ -131,12 +189,14 @@ pub struct EntityReference {
     revision: Revision,
     range: Range<usize>,
     expected: String,
+    scope: SourceScope,
 }
 
 pub struct ResolvedEntity<'a> {
     file: &'a str,
     range: Range<usize>,
     text: &'a str,
+    scope: SourceScope,
 }
 impl ResolvedEntity<'_> {
     pub fn file(&self) -> &str {
@@ -148,6 +208,9 @@ impl ResolvedEntity<'_> {
     pub fn text(&self) -> &str {
         self.text
     }
+    pub fn scope(&self) -> &SourceScope {
+        &self.scope
+    }
 }
 
 impl Session {
@@ -156,14 +219,40 @@ impl Session {
             .sources
             .get_key_value(file)
             .ok_or_else(|| EditError::MissingFile(file.into()))?;
+        let main = &self.profile.main;
+        let root_sources = (file == main && !file.contains('/')).then_some(&self.sources);
+        let (regions, scope) = match envelope(source, root_sources) {
+            Ok(view) => (project_envelope(source, view), SourceScope::Document),
+            Err(reason) => match self.included_context(file) {
+                Some((regions, scope)) => (regions, scope),
+                None => (opaque(source, reason), SourceScope::Unresolved),
+            },
+        };
         Ok(SourceProjection {
             owner: self.owner.clone(),
             file,
             revision: self.revision,
             source,
-            regions: project(source),
+            regions,
+            scope,
         })
     }
+
+    fn included_context(&self, file: &str) -> Option<(Vec<SourceRegion>, SourceScope)> {
+        let main = &self.profile.main;
+        if main == file || main.contains('/') {
+            return None;
+        }
+        let source = self.sources.get(main)?;
+        let mut matches = envelope(source, Some(&self.sources)).ok()?.inputs.into_iter()
+            .filter(|input| input.file == file);
+        let input = matches.next()?;
+        if matches.next().is_some() {
+            return None;
+        }
+        Some((input.regions, SourceScope::Included { parent: main.clone(), directive: input.directive }))
+    }
+
     /// Resolves source identity only; it grants no mutation or render authority.
     pub fn resolve_entity_reference(
         &self,
@@ -189,6 +278,7 @@ impl Session {
             file,
             range: reference.range.clone(),
             text,
+            scope: reference.scope.clone(),
         })
     }
 }
@@ -200,13 +290,27 @@ fn opaque(source: &str, reason: OpaqueReason) -> Vec<SourceRegion> {
         vec![SourceRegion {
             range: 0..source.len(),
             kind: RegionKind::Opaque(reason),
+            included: false,
         }]
     }
+}
+
+struct Boundary {
+    range: Range<usize>,
+    kind: RegionKind,
 }
 
 struct Envelope {
     body: Range<usize>,
     blocked: Vec<Range<usize>>,
+    boundaries: Vec<Boundary>,
+    inputs: Vec<StaticInput>,
+}
+
+struct StaticInput {
+    file: String,
+    directive: Range<usize>,
+    regions: Vec<SourceRegion>,
 }
 
 /// Bounded lexical forms in the preamble only. This preserves their bytes and
@@ -302,14 +406,179 @@ fn preamble_form(source: &str, command: &str, end: usize) -> Option<Result<usize
     .contains(&command)
     .then(parsed)
 }
-fn envelope(source: &str) -> Result<Envelope, OpaqueReason> {
+fn is_standalone_heading(command: &str) -> bool {
+    matches!(command, "\\part" | "\\chapter" | "\\section" | "\\subsection" | "\\subsubsection")
+}
+
+// Recognize standalone flow commands without consuming the surrounding prose.
+fn standalone_boundary(
+    source: &str,
+    command: &str,
+    start: usize,
+    after_command: usize,
+) -> Option<Range<usize>> {
+    let line_start = source[..start].rfind('\n').map_or(0, |offset| offset + 1);
+    if !source[line_start..start].bytes().all(|b| matches!(b, b' ' | b'\t')) {
+        return None;
+    }
+    let mut lines = source[after_command..].split('\n');
+    let remainder = lines.next()?;
+    let line_end = after_command + remainder.len();
+    if matches!(command, "\\newpage" | "\\clearpage" | "\\par") {
+        return remainder.chars().all(ascii_space).then_some(line_start..line_end);
+    }
+
+    fn literal_title(title: &str) -> bool {
+        !title.trim().is_empty()
+            && !title.chars().any(|c| {
+                c.is_control() || matches!(c, '\\' | '{' | '}' | '%' | '$' | '&' | '#' | '_' | '^' | '~')
+            })
+    }
+
+    let starred = remainder.strip_prefix('*');
+    let mut arguments = starred.unwrap_or(remainder).trim_start_matches(ascii_space);
+    if starred.is_none() {
+        if let Some(optional) = arguments.strip_prefix('[') {
+            let (short, rest) = optional.split_once(']')?;
+            if !literal_title(short) || short.contains('[') {
+                return None;
+            }
+            arguments = rest.trim_start_matches(ascii_space);
+        }
+    }
+    let (title, suffix) = arguments.strip_prefix('{')?.split_once('}')?;
+    if !literal_title(title) {
+        return None;
+    }
+    fn literal_label(line: &str) -> bool {
+        line.trim_matches(ascii_space)
+            .strip_prefix("\\label")
+            .and_then(|text| text.trim_start_matches(ascii_space).strip_prefix('{'))
+            .and_then(|text| text.strip_suffix('}'))
+            .is_some_and(|key| {
+                !key.is_empty()
+                    && key.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b':' | b'-' | b'_' | b'.' | b'/')
+                    })
+            })
+    }
+
+    let suffix = suffix.trim_matches(ascii_space);
+    if !suffix.is_empty() {
+        return literal_label(suffix).then_some(line_start..line_end);
+    }
+    // An immediately following literal label belongs to this heading. Leave
+    // anything else to the normal scanner, including an invalid label.
+    let mut boundary_end = line_end;
+    if let Some(next) = lines.next() {
+        if literal_label(next) {
+            boundary_end += 1 + next.len();
+        }
+    }
+    Some(line_start..boundary_end)
+}
+
+fn leading_comment_prefix(source: &str) -> usize {
+    let mut end = 0;
+    let mut offset = 0;
+    for line in source.split_inclusive('\n') {
+        let content = line.strip_suffix("\r\n").or_else(|| line.strip_suffix('\n')).unwrap_or(line);
+        if content.bytes().any(|byte| byte.is_ascii_control() && byte != b'\t') {
+            break;
+        }
+        offset += line.len();
+        let content = content.trim_start_matches(ascii_space);
+        if content.starts_with('%') {
+            end = offset;
+        } else if !content.is_empty() {
+            break;
+        }
+    }
+    end
+}
+
+/// A standalone literal input is a boundary in the parent. Its fragment can
+/// have a leading comment header followed by ordinary text and paragraph breaks.
+fn static_input(source: &str, command_start: usize, sources: &Sources) -> Option<(Range<usize>, StaticInput)> {
+    let line_start = source[..command_start].rfind('\n')? + 1;
+    let line_end = command_start + source[command_start..].find('\n')? + 1;
+    let line = source[line_start..line_end].trim_matches(ascii_space);
+    let path = line.strip_prefix("\\input{")?.strip_suffix('}')?;
+    if !path.ends_with(".tex") || !path.split('/').all(|part| {
+        !matches!(part, "" | "." | "..")
+            && part.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+    }) {
+        return None;
+    }
+    let previous = source[..line_start - 1].rsplit('\n').next()?;
+    let next = source[line_end..].split('\n').next()?;
+    if !previous.chars().all(ascii_space) || !next.chars().all(ascii_space) {
+        return None;
+    }
+    let fragment = sources.get(path)?;
+    if fragment.is_empty() || fragment.len() > MAX_STATIC_INPUT_BYTES {
+        return None;
+    }
+    // Parse the fragment in a private lexical envelope. Return only regions
+    // within its original bytes, using offsets relative to the included file.
+    let prefix = "\\begin{document}\n";
+    let after_bom = fragment.strip_prefix('\u{feff}').unwrap_or(fragment);
+    let bom = fragment.len() - after_bom.len();
+    let header_end = bom + leading_comment_prefix(after_bom);
+    let body = &fragment[header_end..];
+    if header_end > bom && body.trim_matches(ascii_space).is_empty() {
+        return None;
+    }
+    let wrapped = format!("{prefix}{body}\n\\end{{document}}\n");
+    let parsed = project_envelope(&wrapped, envelope(&wrapped, None).ok()?);
+    let mut regions = Vec::new();
+    if bom > 0 {
+        regions.push(SourceRegion { range: 0..bom, kind: RegionKind::Trivia, included: true });
+    }
+    if header_end > bom {
+        regions.push(SourceRegion {
+            range: bom..header_end,
+            kind: RegionKind::Opaque(OpaqueReason::UnsupportedSyntax),
+            included: true,
+        });
+    }
+    let limit = prefix.len() + body.len();
+    for region in parsed {
+        let start = region.range.start.max(prefix.len());
+        let end = region.range.end.min(limit);
+        if start >= end {
+            continue;
+        }
+        if matches!(region.kind, RegionKind::Opaque(_) | RegionKind::FormattedParagraph) {
+            // The active include subset remains ordinary unformatted prose.
+            return None;
+        }
+        regions.push(SourceRegion {
+            range: header_end + start - prefix.len()..header_end + end - prefix.len(),
+            kind: region.kind,
+            included: true,
+        });
+    }
+    if regions.is_empty() {
+        return None;
+    }
+    Some((line_start..line_end, StaticInput {
+        file: path.into(),
+        directive: command_start..command_start + line.len(),
+        regions,
+    }))
+}
+
+fn envelope(source: &str, sources: Option<&Sources>) -> Result<Envelope, OpaqueReason> {
     let mut i = 0;
     let mut steps = 0;
     let mut groups = Vec::new();
     let mut envs: Vec<(&str, usize)> = Vec::new();
     let mut blocked = Vec::new();
+    let mut boundaries = Vec::new();
     let mut begin = None;
     let mut finish = None;
+    let mut inputs = Vec::new();
     while i < source.len() {
         steps += 1;
         if steps > MAX_STEPS {
@@ -374,6 +643,19 @@ fn envelope(source: &str) -> Result<Envelope, OpaqueReason> {
                     i = after;
                     continue;
                 }
+                if command == "\\input" && finish.is_none() && groups.is_empty()
+                    && matches!(envs.as_slice(), [("document", _)])
+                {
+                    if inputs.len() == MAX_STATIC_INPUTS {
+                        return Err(OpaqueReason::BudgetExceeded);
+                    }
+                    let (boundary, input) = sources.and_then(|sources| static_input(source, i, sources))
+                        .ok_or(OpaqueReason::DynamicSyntax)?;
+                    i = boundary.end;
+                    inputs.push(input);
+                    boundaries.push(Boundary { range: boundary, kind: RegionKind::Opaque(OpaqueReason::UnsupportedSyntax) });
+                    continue;
+                }
                 if command == "\\begin" || command == "\\end" {
                     let (arg, after) = crate::argument(source, end)
                         .map_err(|_| OpaqueReason::IncompleteStructure)?;
@@ -389,6 +671,11 @@ fn envelope(source: &str) -> Result<Envelope, OpaqueReason> {
                         return Err(OpaqueReason::UnsupportedSyntax);
                     }
                     if command == "\\begin" {
+                        // The build can write files before a later input reads
+                        // them. A project snapshot alone cannot prove origin.
+                        if matches!(name, "filecontents" | "filecontents*") {
+                            return Err(OpaqueReason::DynamicSyntax);
+                        }
                         if envs.len() >= MAX_SCOPES {
                             return Err(OpaqueReason::BudgetExceeded);
                         }
@@ -411,6 +698,22 @@ fn envelope(source: &str) -> Result<Envelope, OpaqueReason> {
                         }
                     }
                     i = after;
+                    continue;
+                }
+                if (is_standalone_heading(command) || matches!(command, "\\newpage" | "\\clearpage" | "\\par"))
+                    && finish.is_none()
+                    && groups.is_empty()
+                    && matches!(envs.as_slice(), [("document", _)])
+                {
+                    let boundary = standalone_boundary(source, command, i, end)
+                        .ok_or(OpaqueReason::UnsupportedSyntax)?;
+                    i = boundary.end;
+                    let kind = if command == "\\par" {
+                        RegionKind::ParagraphBreak
+                    } else {
+                        RegionKind::Opaque(OpaqueReason::UnsupportedSyntax)
+                    };
+                    boundaries.push(Boundary { range: boundary, kind });
                     continue;
                 }
                 // First slice recognizes literal prose, not markup expansion.
@@ -483,6 +786,8 @@ fn envelope(source: &str) -> Result<Envelope, OpaqueReason> {
     Ok(Envelope {
         body,
         blocked: merged,
+        boundaries,
+        inputs,
     })
 }
 
@@ -500,19 +805,23 @@ fn append(regions: &mut Vec<SourceRegion>, source: &str, range: Range<usize>, ki
     };
     if let Some(last) = regions
         .last_mut()
-        .filter(|last| last.kind == kind && last.range.end == range.start)
+        .filter(|last| {
+            last.range.end == range.start
+                && (last.kind == kind || matches!((last.kind, kind),
+                    (RegionKind::Trivia, RegionKind::ParagraphBreak)
+                    | (RegionKind::ParagraphBreak, RegionKind::Trivia)))
+        })
     {
         last.range.end = range.end;
+        if kind == RegionKind::ParagraphBreak {
+            last.kind = kind;
+        }
     } else {
-        regions.push(SourceRegion { range, kind });
+        regions.push(SourceRegion { range, kind, included: false });
     }
 }
 
-fn project(source: &str) -> Vec<SourceRegion> {
-    let view = match envelope(source) {
-        Ok(view) => view,
-        Err(reason) => return opaque(source, reason),
-    };
+fn project_envelope(source: &str, view: Envelope) -> Vec<SourceRegion> {
     let mut regions = Vec::new();
     append(
         &mut regions,
@@ -524,13 +833,24 @@ fn project(source: &str) -> Vec<SourceRegion> {
     let mut offset = chunk;
     let mut blocked_index = 0;
     let mut chunks = Vec::new();
+    let mut boundaries = view.boundaries.into_iter().peekable();
     for line in source[view.body.clone()].split_inclusive('\n') {
         let end = offset + line.len();
-        if line.chars().all(ascii_space) {
-            if chunk < offset {
-                chunks.push(chunk..offset);
+        if let Some(boundary) = boundaries.peek().filter(|boundary| boundary.range.start <= offset) {
+            if boundary.range.start == offset && chunk < offset {
+                chunks.push((chunk..offset, None));
+                chunk = offset;
             }
-            chunks.push(offset..end);
+            if boundary.range.end <= end {
+                chunks.push((chunk..end, Some(boundary.kind)));
+                chunk = end;
+                boundaries.next();
+            }
+        } else if line.chars().all(ascii_space) {
+            if chunk < offset {
+                chunks.push((chunk..offset, None));
+            }
+            chunks.push((offset..end, None));
             chunk = end;
         }
         offset = end;
@@ -539,9 +859,9 @@ fn project(source: &str) -> Vec<SourceRegion> {
         }
     }
     if chunk < view.body.end {
-        chunks.push(chunk..view.body.end);
+        chunks.push((chunk..view.body.end, None));
     }
-    for raw in chunks {
+    for (raw, boundary_kind) in chunks {
         let text = &source[raw.clone()];
         let start = raw.start + text.len() - text.trim_start_matches(ascii_space).len();
         let end = (raw.start + text.trim_end_matches(ascii_space).len()).max(start);
@@ -550,20 +870,22 @@ fn project(source: &str) -> Vec<SourceRegion> {
             while blocked_index < view.blocked.len() && view.blocked[blocked_index].end <= start {
                 blocked_index += 1;
             }
-            let blocked = view
-                .blocked
-                .get(blocked_index)
-                .is_some_and(|r| r.start < end);
-            append(
-                &mut regions,
-                source,
-                start..end,
-                if blocked {
-                    RegionKind::Opaque(OpaqueReason::UnsupportedSyntax)
+            let mut intersecting = view.blocked[blocked_index..].iter()
+                .take_while(|range| range.start < end).peekable();
+            let kind = if intersecting.peek().is_none() {
+                boundary_kind.unwrap_or(RegionKind::PlainParagraph)
+            } else {
+                let fragment = &source[start..end];
+                let local = intersecting.all(|range| start <= range.start && range.end <= end);
+                if local && boundary_kind.is_none() && fragment.contains('{')
+                    && crate::literal_text::describe(fragment, fragment).is_ok_and(|model| !model.runs.is_empty())
+                {
+                    RegionKind::FormattedParagraph
                 } else {
-                    RegionKind::PlainParagraph
-                },
-            );
+                    RegionKind::Opaque(OpaqueReason::UnsupportedSyntax)
+                }
+            };
+            append(&mut regions, source, start..end, kind);
         }
         append(&mut regions, source, end..raw.end, RegionKind::Trivia);
         if regions.len() > MAX_REGIONS {

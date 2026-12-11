@@ -1,0 +1,40 @@
+name: Check Windows preview setup
+
+on:
+  pull_request:
+    paths:
+      - 'src-tauri/installer/**'
+      - 'src-tauri/src/setup_probe.rs'
+      - 'src-tauri/tauri.conf.json'
+      - 'scripts/check-windows-installer.ps1'
+      - '.github/workflows/windows-preview-installer.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  windows-installer:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-2022
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - run: npm ci
+      - run: npm run desktop:build -- --target x86_64-pc-windows-msvc
+      - name: Check silent setup and file preservation on this VM
+        shell: pwsh
+        run: |
+          $sourceHead = git rev-parse HEAD
+          $sourceTree = git rev-parse 'HEAD^{tree}'
+          Write-Output "Installer source commit $sourceHead, tree $sourceTree"
+          $root = 'target/x86_64-pc-windows-msvc/release/bundle/nsis'
+          $installers = @(Get-ChildItem -LiteralPath $root -File -Filter '*-setup.exe')
+          if ($installers.Count -ne 1) { throw 'Expected one exact Windows installer.' }
+          ./scripts/check-windows-installer.ps1 -Installer $installers[0].FullName

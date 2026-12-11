@@ -255,6 +255,14 @@ impl Backend {
             .into_iter()
             .find(|p| p.path == path)
             .ok_or("That recent project is no longer listed")?;
+        let main = Path::new(&recent.path).join(&recent.main);
+        let moved = "The main file for this recent project was moved or deleted.";
+        match fs::metadata(main) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => return Err(moved.into()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(moved.into()),
+            Err(error) => return Err(fail(error)),
+        }
         self.open_project_with_profile(
             Some(recent.path),
             Some(ProjectProfile {
@@ -297,7 +305,6 @@ impl Backend {
                 .map(|(name, text)| (name.clone(), text.as_bytes().to_vec())),
         );
         for (name, style, command) in [
-            ("studio.sty", STYLE, "\\StudioBlock"),
             ("texloom-objects.sty", OBJECT_STYLE, "\\TexloomObject"),
         ] {
             if !files.contains_key(name)
@@ -731,6 +738,22 @@ mod tests {
             "xelatex"
         );
     }
+    #[test]
+    fn a_moved_recent_main_returns_a_location_hint_without_reopening() {
+        let f = Fixture::new(b"\\documentclass{article}\n\\begin{document}Project.\\end{document}");
+        let opened = f.backend.open_project(Some(f.path())).unwrap();
+        let recent = f.backend.recent_projects().unwrap().remove(0);
+        fs::rename(f.project.join("main.tex"), f.project.join("moved.tex")).unwrap();
+        let assert_moved = || {
+            let error = f.backend.open_recent(&recent.path).err().unwrap();
+            assert_eq!(error.to_string(), "The main file for this recent project was moved or deleted.");
+        };
+        assert_moved();
+        fs::create_dir(f.project.join("main.tex")).unwrap();
+        assert_moved();
+        assert!(f.backend.document_snapshot(&opened.id).is_ok());
+    }
+
     #[test]
     fn encoding_review_conversion_preserves_originals_and_rejects_stale_or_wrong_choices() {
         let bytes=b"\\documentclass{article}\r\n\\usepackage[latin1]{inputenc}\r\n\\begin{document}caf\xe9\\end{document}\r\n";

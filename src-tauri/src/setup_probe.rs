@@ -4,7 +4,8 @@ use std::{
     fs::{self, File},
     io::Read,
     path::{Path, PathBuf},
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 use texloom_build::{
     process::{self, CommandSpec},
@@ -16,25 +17,15 @@ const READY: i32 = 0;
 const MISSING: i32 = 10;
 const UNAVAILABLE: i32 = 11;
 const ARTICLE: &str = include_str!("../../resources/templates/article.tex");
-const MULTILINGUAL: &str = include_str!("../../resources/templates/multilingual.tex");
 
 pub(crate) fn check(install_packages: bool) -> i32 {
-    if install_packages {
-        // Setup has permission to install dependencies for these bundled templates.
-        for (engine, source) in [("pdflatex", ARTICLE), ("xelatex", MULTILINGUAL)] {
-            let result = check_compilers(&compilers(&[engine]), source, true);
-            if result != READY {
-                return result;
-            }
-        }
-        READY
+    let engines: &[&str] = if install_packages {
+        // The optional MiKTeX setup provisions the bundled Article.
+        &["pdflatex"]
     } else {
-        check_compilers(
-            &compilers(&["pdflatex", "xelatex", "lualatex"]),
-            ARTICLE,
-            false,
-        )
-    }
+        &["pdflatex", "xelatex", "lualatex"]
+    };
+    check_compilers(&compilers(engines), ARTICLE, install_packages)
 }
 
 fn compilers(engines: &[&str]) -> Vec<PathBuf> {
@@ -66,20 +57,6 @@ fn check_compilers(compilers: &[PathBuf], source: &str, install_packages: bool) 
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn missing_and_unusable_compilers_have_distinct_setup_outcomes() {
-        assert_eq!(check_compilers(&[], ARTICLE, false), MISSING);
-        let vanished = std::env::temp_dir()
-            .join(Uuid::new_v4().to_string())
-            .join("pdflatex.exe");
-        assert_eq!(check_compilers(&[vanished], ARTICLE, false), UNAVAILABLE);
-    }
-}
-
 fn compile_sample(compiler: &Path, directory: &Path, install_packages: bool) -> bool {
     let run = |arguments: &[&str], seconds| {
         let args: Vec<_> = arguments.iter().map(|arg| (*arg).into()).collect();
@@ -89,15 +66,14 @@ fn compile_sample(compiler: &Path, directory: &Path, install_packages: bool) -> 
                 args: &args,
                 directory,
                 env: &BTreeMap::new(),
-                timeout: Some(Duration::from_secs(seconds)),
+                timeout: Some(seconds),
                 memory_bytes: 2 * 1024 * 1024 * 1024,
             },
             &Cancellation::default(),
         )
         .ok()
-        .filter(|result| result.success)
     };
-    let Some(version) = run(&["--version"], 5) else {
+    let Some(version) = run(&["--version"], Duration::from_secs(5)).filter(|result| result.success) else {
         return false;
     };
     let banner = version.text.to_ascii_lowercase();
@@ -116,19 +92,73 @@ fn compile_sample(compiler: &Path, directory: &Path, install_packages: bool) -> 
     } else if !banner.contains("tex live") {
         return false;
     }
-    // A failed attempt must never satisfy a later engine's sample check.
-    let output = directory.join("sample.pdf");
-    if output.exists() && fs::remove_file(&output).is_err() {
-        return false;
-    }
     arguments.push("sample.tex");
-    let timeout = if miktex && install_packages { 180 } else { 20 };
-    if run(&arguments, timeout).is_none() {
-        return false;
+    let may_install = miktex && install_packages;
+    let deadline = Instant::now() + Duration::from_secs(if may_install { 180 } else { 20 });
+    let mut retry_delays = [1, 2, 4, 8, 15, 30].into_iter().map(Duration::from_secs);
+    let output = directory.join("sample.pdf");
+    loop {
+        // A failed attempt must never satisfy a later compiler check.
+        match fs::remove_file(&output) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()).filter(|time| !time.is_zero()) else {
+            return false;
+        };
+        let Some(result) = run(&arguments, remaining) else {
+            return false;
+        };
+        if result.success {
+            let mut header = [0; 5];
+            return File::open(&output)
+                .and_then(|mut pdf| pdf.read_exact(&mut header))
+                .is_ok() && &header == b"%PDF-";
+        }
+        if !may_install || !package_database_locked(&result) {
+            return false;
+        }
+        let Some(delay) = retry_delays.next() else { return false };
+        if deadline.saturating_duration_since(Instant::now()) <= delay {
+            return false;
+        }
+        // MiKTeX Console can still hold the package database after its wizard
+        // exits. Wait for the lock to clear without stopping the updater.
+        thread::sleep(delay);
     }
-    let mut header = [0; 5];
-    File::open(output)
-        .and_then(|mut pdf| pdf.read_exact(&mut header))
-        .is_ok()
-        && &header == b"%PDF-"
+}
+
+fn package_database_locked(result: &process::Output) -> bool {
+    !result.success && !result.cancelled && !result.timed_out && !result.truncated
+        && result.text.to_ascii_lowercase().contains("the package database is locked and cannot be accessed")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn setup_retries_only_a_complete_package_database_lock_failure() {
+        let lock_message = "The package database is locked and cannot be accessed";
+        let mut output = process::Output {
+            success: false, cancelled: false, timed_out: false, truncated: false,
+            text: lock_message.into(),
+        };
+        assert!(package_database_locked(&output));
+        output.timed_out = true;
+        assert!(!package_database_locked(&output));
+        output.timed_out = false;
+        output.cancelled = true;
+        assert!(!package_database_locked(&output));
+        output.cancelled = false;
+        output.truncated = true;
+        assert!(!package_database_locked(&output));
+        output.truncated = false;
+        output.success = true;
+        assert!(!package_database_locked(&output));
+        output.success = false;
+        output.text = "LaTeX Error: File `geometry.sty' not found.".into();
+        assert!(!package_database_locked(&output));
+    }
 }

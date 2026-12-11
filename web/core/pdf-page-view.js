@@ -38,7 +38,7 @@ export async function preparePagedPDF(pdfjs,pdf,result,{width,zoom=0,mode='selec
   const bus=new pdfjs.EventBus(),cache=new Map(),running=new Map(),waiting=new Map(),queue=[],visible=new Set();
   let disposed=false,observer=null,scroller=null,notify=()=>{},clock=0,version=0,zooming=false,preparing=true;
   const view={pdf,result,fragment,pages,objects,unclosed,pageSizes,pageCount:pdf.numPages,scale,mode,
-    lazy:readingOnly,ensurePage,mount,dispose,zoomTo,finishZoom,prepareSelectionProof};
+    lazy:readingOnly,ensurePage,mount,unmount,dispose,zoomTo,finishZoom,prepareSelectionProof};
   const check=()=>{if(disposed||signal?.aborted)throw Error('PDF view was closed.')};
   const pixelRatio=()=>globalThis.devicePixelRatio||1;
   const syncSize=item=>{
@@ -81,7 +81,7 @@ export async function preparePagedPDF(pdfjs,pdf,result,{width,zoom=0,mode='selec
         optionalContentConfigPromise:pdf.getOptionalContentConfig?.({intent:'display'})});
       pageView.setPdfPage(page);
       const item={number:n,shell,pageView,lines:[],runs:[],paintedVersion:-1,paintedDpr:0,
-        selectionReason:readingOnly?'This long document supports reading and source editing. Layout verification is limited to 20 pages.':null};
+        selectionReason:readingOnly?'Use Type in PDF to edit mapped text in a long document. Object movement is limited to 20 pages.':null};
       pages.push(item);pageSizes.set(n,{width:base.width,height:base.height});syncSize(item);fragment.append(shell);
       if(geometry)await geometry(page,base,item,view);
     }
@@ -103,14 +103,15 @@ export async function preparePagedPDF(pdfjs,pdf,result,{width,zoom=0,mode='selec
       await Promise.all([pv.draw(),textReady]);check();
       if(atVersion!==version||ratio!==pixelRatio())throw Error('PDF rendering was superseded.');
       item.paintedVersion=atVersion;item.paintedDpr=ratio;item.shell.classList.remove('pending-page');cache.set(item.number,++clock);evict(item.number);
+      view.pagePainted?.(item);
       return item;
     }finally{bus.off('textlayerrendered',onText);cancel()}
   }
   function evict(keep=null){
     if(!readingOnly)return;
     const selection=document.getSelection?.();
-    const candidates=[...cache].filter(([n])=>n!==keep&&!running.has(n)&&!visible.has(n)&&!pages[n-1].shell.contains(selection?.anchorNode)&&!pages[n-1].shell.contains(selection?.focusNode)).sort((a,b)=>a[1]-b[1]);
-    while(cache.size>6&&candidates.length){const [n]=candidates.shift(),item=pages[n-1];item.pageView.reset();item.paintedVersion=-1;item.shell.classList.add('pending-page');cache.delete(n)}
+    const candidates=[...cache].filter(([n])=>n!==keep&&!running.has(n)&&!visible.has(n)&&n!==view.inlineDragOrigin&&!pages[n-1].shell.contains(selection?.anchorNode)&&!pages[n-1].shell.contains(selection?.focusNode)).sort((a,b)=>a[1]-b[1]);
+    while(cache.size>6&&candidates.length){const [n]=candidates.shift(),item=pages[n-1];item.pageView.reset();item.paintedVersion=-1;item.shell.classList.add('pending-page');cache.delete(n);view.pageEvicted?.(item)}
   }
   function pump(){
     while(!disposed&&running.size<2&&queue.length){
@@ -140,11 +141,21 @@ export async function preparePagedPDF(pdfjs,pdf,result,{width,zoom=0,mode='selec
   }
   function report(error){if(!disposed&&!zooming&&!/superseded|Rendering cancelled/i.test(error?.message))notify(error)}
   function mount(elements){
-    if(disposed)return;scroller=elements.scroller;notify=elements.onError||(()=>{});
-    observer=new IntersectionObserver(entries=>{
-      for(const entry of entries){const n=Number(entry.target.dataset.page);if(entry.isIntersecting){visible.add(n);if(!zooming)ensurePage(n).catch(report)}else visible.delete(n)}evict();
+    if(disposed)return;
+    unmount();
+    scroller=elements.scroller;
+    notify=elements.onError||(()=>{});
+    const next=new IntersectionObserver(entries=>{
+      if(observer!==next)return;
+      for(const entry of entries){const n=Number(entry.target.dataset.page);if(entry.isIntersecting){visible.add(n);view.pageVisible?.(pages[n-1]);if(!zooming)ensurePage(n).catch(report)}else visible.delete(n)}
+      evict();
     },{root:scroller,rootMargin:'100% 0px'});
-    for(const item of pages)observer.observe(item.shell);
+    observer=next;
+    for(const item of pages)next.observe(item.shell);
+  }
+  function unmount(){
+    observer?.disconnect();observer=null;scroller=null;notify=()=>{};
+    visible.clear();
   }
   function zoomTo(next,elements,origin){
     check();if(!Number.isFinite(next)||next<=0)throw Error('Invalid PDF zoom.');
@@ -162,7 +173,7 @@ export async function preparePagedPDF(pdfjs,pdf,result,{width,zoom=0,mode='selec
   }
   async function prepareSelectionProof(){
     check();
-    if(readingOnly)throw Error('This long document supports reading and source editing only.');
+    if(readingOnly)throw Error('Object layout proof is limited to 20 pages. Use Type in PDF to edit mapped text.');
     const atVersion=version,ratio=pixelRatio();
     // Zoom deliberately leaves offscreen bitmaps at their previous resolution.
     // An identity proof compares EVERY page, so first paint the entire bounded
@@ -171,7 +182,7 @@ export async function preparePagedPDF(pdfjs,pdf,result,{width,zoom=0,mode='selec
     if(atVersion!==version||ratio!==pixelRatio())throw Error('PDF rendering was superseded.');
   }
   function dispose(){
-    if(disposed)return;disposed=true;observer?.disconnect();signal?.removeEventListener('abort',dispose);
+    if(disposed)return;disposed=true;unmount();signal?.removeEventListener('abort',dispose);
     for(const work of queue.splice(0))work.reject(Error('PDF view was closed.'));
     for(const task of running.values())task.cancel?.();
     for(const item of pages)item.pageView.destroy();cache.clear();

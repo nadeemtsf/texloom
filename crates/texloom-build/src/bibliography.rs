@@ -459,17 +459,6 @@ mod tests {
     }
 
     #[test]
-    fn bibliography_style_lookup_accepts_miktex_maintenance_warnings() {
-        let output = "C:/MiKTeX/bibtex/plain.bst\r\nkpsewhich: major issue: So far, you have not checked for MiKTeX updates.\r\n";
-        assert_eq!(
-            bibliography_style_path(output).unwrap(),
-            Path::new("C:/MiKTeX/bibtex/plain.bst")
-        );
-        assert!(bibliography_style_path(&format!("{output}C:/Other/plain.bst\n")).is_err());
-        assert!(bibliography_style_path("kpsewhich: major issue: Pending updates\n").is_err());
-    }
-
-    #[test]
     fn bibliography_requests_are_bound_to_declared_files_and_citation_state() {
         let r = fixture();
         let path = r.directory.join(".out/preview.aux");

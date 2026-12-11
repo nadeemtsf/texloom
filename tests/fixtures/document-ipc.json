@@ -31,12 +31,13 @@
           "value": "false"
         }
       ],
-      "reason": null
+      "reason": null,
+      "removable_image": true
     },
     {
       "id": 1,
-      "kind": "spacing",
-      "label": "vspace",
+      "kind": "paragraph-spacing",
+      "label": "Vertical gap at this command",
       "line": 2,
       "parameters": [
         {
@@ -53,7 +54,6 @@
     "warning": null
   },
   "compile_binary_logical": {
-    "blocks": [],
     "build_id": "binary-fixture",
     "diagnostics": [],
     "engine": "pdflatex",
@@ -338,7 +338,7 @@
     76,
     80,
     49,
-    222,
+    210,
     0,
     0,
     0,
@@ -398,18 +398,6 @@
     112,
     100,
     102,
-    34,
-    58,
-    91,
-    93,
-    44,
-    34,
-    98,
-    108,
-    111,
-    99,
-    107,
-    115,
     34,
     58,
     91,
@@ -831,7 +819,6 @@
     255
   ],
   "compile_failure": {
-    "blocks": [],
     "build_id": "dddddddddddddddddddddddddddddddd",
     "diagnostics": [
       {
@@ -1045,22 +1032,6 @@
     "token": null
   },
   "compile_success": {
-    "blocks": [
-      {
-        "content": "A",
-        "end": 1,
-        "file": "main.tex",
-        "height": 15.0,
-        "id": "legacy",
-        "line": 1,
-        "page": 1,
-        "size": 12.0,
-        "start": 0,
-        "width": 100.0,
-        "x": 12.0,
-        "y": 24.0
-      }
-    ],
     "build_id": "cccccccccccccccccccccccccccccccc",
     "diagnostics": [],
     "engine": "pdflatex",

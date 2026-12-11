@@ -11,16 +11,16 @@
     ${If} $0 == 0
       DetailPrint "The existing LaTeX installation compiled the Texloom Article template."
     ${ElseIf} $0 == 10
-      MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON1 "Texloom is installed. Install MiKTeX now to compile LaTeX documents? Setup downloads the official installer (about 142 MiB) and any packages needed by the bundled templates. You can also install MiKTeX or TeX Live later." IDNO texloom_latex_done
+      MessageBox MB_YESNO|MB_ICONQUESTION|MB_DEFBUTTON1 "Texloom is installed. Install MiKTeX now to compile LaTeX documents? Setup downloads the official installer (about 142 MiB) and any packages needed by the bundled Article. You can also install MiKTeX or TeX Live later." IDNO texloom_latex_done
       InitPluginsDir
       File "/oname=$PLUGINSDIR\texloom-setup-latex.ps1" "${TEXLOOM_LATEX_SETUP}"
       DetailPrint "Setting up MiKTeX. Follow its separate setup wizard when it opens."
       nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\texloom-setup-latex.ps1" -TexloomPath "$INSTDIR\${MAINBINARYNAME}.exe"'
       Pop $0
       ${If} $0 == 0
-        DetailPrint "MiKTeX compiled the Texloom Article and multilingual templates."
+        DetailPrint "MiKTeX compiled the Texloom Article."
       ${Else}
-        MessageBox MB_OK|MB_ICONEXCLAMATION "Texloom is installed. LaTeX setup did not complete the template compiles. Check the installer details or finish setting up MiKTeX packages before compiling."
+        MessageBox MB_OK|MB_ICONEXCLAMATION "Texloom is installed. LaTeX setup could not compile the Article template. Check the installer details or finish setting up MiKTeX packages before compiling."
       ${EndIf}
     ${Else}
       MessageBox MB_OK|MB_ICONEXCLAMATION "Texloom is installed. The existing LaTeX installation could not compile its Article template. Check your MiKTeX or TeX Live setup and confirm the geometry package is installed."

@@ -25,6 +25,37 @@ fn refused(reply: &SourceDraftReply, requested: u64, observed: u64, expected: So
 }
 
 #[test]
+fn paused_draft_recovery_preserves_old_drafts_and_allows_edit_save_and_close() {
+    fixture(|_, project, root| {
+        let recovery_store = root.join("paused-app/.source-recovery");
+        fs::create_dir_all(&recovery_store).unwrap();
+        let old_draft = recovery_store.join("existing-draft");
+        fs::write(&old_draft, "retained").unwrap();
+        let backend = Backend::new(root.join("paused-app")).with_draft_recovery(false);
+        let input = root.join("project/main.tex");
+        let opened = backend.open_project(Some(input.to_string_lossy().into_owned())).unwrap();
+        assert_eq!(opened.sources, project.sources);
+        let intent = DraftSourceIntent::ReplaceLiteralParagraph {
+            target: targets(&backend, &opened, 0)[0].handle.clone(),
+            text: "Updated paragraph.".into(),
+        };
+        let reply = backend.document_source_intent(&opened.id, 0, &"1".repeat(32), intent).unwrap();
+        applied(&reply, 0, 1, true);
+        assert!(reply.snapshot.recovery.draft_id.is_none());
+        assert_eq!(fs::read_to_string(&input).unwrap(), SOURCE);
+        assert!(backend.typing_drafts().is_err());
+        assert!(backend.open_typing_draft("existing-draft").is_err());
+        assert!(backend.discard_typing_draft("existing-draft").is_err());
+        assert!(backend.retry_typing_recovery(&opened.id, 1).is_err());
+        backend.save_document(&opened.id, 1).unwrap();
+        assert_eq!(fs::read_to_string(&input).unwrap(), reply.snapshot.sources["main.tex"]);
+        backend.close_document_checked(&opened.id, 1, true).unwrap();
+        assert_eq!(fs::read_to_string(old_draft).unwrap(), "retained");
+        assert_eq!(fs::read_dir(recovery_store).unwrap().count(), 1);
+    });
+}
+
+#[test]
 fn adjacent_reorder_protects_two_changed_ranges_in_one_history_entry() {
     fixture(|backend, project, root| {
         let list = targets(backend, project, 0);
@@ -219,6 +250,7 @@ fn strict_tagged_request_rejects_extra_fields_invalid_combinations_and_limits() 
     });
 }
 
+#[cfg(feature = "draft-recovery-tests")]
 #[test]
 fn recovery_failure_is_uncertain_cached_and_does_not_mutate_canonical_source() {
     fixture(|b,p,root| {
@@ -252,6 +284,7 @@ fn recovery_failure_is_uncertain_cached_and_does_not_mutate_canonical_source() {
     });
 }
 
+#[cfg(feature = "draft-recovery-tests")]
 #[test]
 fn accepted_draft_recovers_exact_shared_history_without_operation_or_visual_authority() {
     let root=std::env::temp_dir().join(format!("texloom-intent-restart-{}",Uuid::new_v4().simple()));
@@ -273,6 +306,55 @@ fn accepted_draft_recovers_exact_shared_history_without_operation_or_visual_auth
     refused(&backend.document_source_intent(&recovered.id,1,&"9".repeat(32),DraftSourceIntent::DeleteParagraphContent { target:handle }).unwrap(),1,1,SourceDraftRefusalReason::TargetUnavailable);
     assert_eq!(backend.document_history(&recovered.id,1,false).unwrap().sources["main.tex"],SOURCE);
     assert_eq!(fs::read_to_string(root.join("project/main.tex")).unwrap(),SOURCE);
+    drop(backend);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(feature = "draft-recovery-tests")]
+#[test]
+fn moved_draft_selection_recovers_with_undo_and_redo() {
+    let root = std::env::temp_dir().join(format!("texloom-move-restart-{}", Uuid::new_v4().simple()));
+    let input = root.join("project/main.tex");
+    fs::create_dir_all(root.join("project")).unwrap();
+    fs::write(&input, SOURCE).unwrap();
+    let backend = Backend::new(root.join("app"));
+    let project = backend.open_project(Some(input.to_string_lossy().into_owned())).unwrap();
+    let list = targets(&backend, &project, 0);
+    let original = (list[1].end, list[1].start);
+    backend.document_selection(&project.id, 0, "main.tex".into(), original.0, original.1, vec![]).unwrap();
+    let intent = DraftSourceIntent::MoveAdjacentParagraph {
+        target: list[1].handle.clone(),
+        neighbor: list[2].handle.clone(),
+        position: DraftParagraphPosition::After,
+    };
+    let reply = backend.document_source_intent(&project.id, 0, &"7".repeat(32), intent).unwrap();
+    applied(&reply, 0, 1, true);
+    assert_eq!(reply.snapshot.recovery.protected_revision, Some(1));
+    let expected = SOURCE.replace("Repeated.\r\n\r\nTail.", "Tail.\r\n\r\nRepeated.");
+    let start = EditorProjection::new(&expected).editor_offset(expected.rfind("Repeated.").unwrap()).unwrap();
+    let moved = (start + "Repeated.".len(), start);
+    let selection = reply.snapshot.selection.unwrap();
+    assert_eq!((selection.anchor, selection.head), moved);
+    drop(backend);
+
+    let backend = Backend::new(root.join("app"));
+    let inventory = backend.typing_drafts().unwrap();
+    assert_eq!(inventory.drafts.len(), 1);
+    let recovered = backend.open_typing_draft(&inventory.drafts[0].id).unwrap();
+    assert_eq!(recovered.sources["main.tex"], expected);
+    let snapshot = backend.document_snapshot(&recovered.id).unwrap();
+    assert_eq!(snapshot.revision, 1);
+    let selection = snapshot.selection.unwrap();
+    assert_eq!((selection.anchor, selection.head), moved);
+    let undo = backend.document_history(&recovered.id, 1, false).unwrap();
+    assert_eq!(undo.sources["main.tex"], SOURCE);
+    let selection = undo.selection.unwrap();
+    assert_eq!((selection.anchor, selection.head), original);
+    let redo = backend.document_history(&recovered.id, 2, true).unwrap();
+    assert_eq!(redo.sources["main.tex"], expected);
+    let selection = redo.selection.unwrap();
+    assert_eq!((selection.anchor, selection.head), moved);
+    assert_eq!(fs::read_to_string(&input).unwrap(), SOURCE);
     drop(backend);
     fs::remove_dir_all(root).unwrap();
 }
@@ -359,5 +441,45 @@ fn benchmark_reply_ablation_uses_same_source_transaction_and_falls_back_after_ca
         assert!(matches!(refused.outcome,SourceDraftOutcome::SourceDraftRefused {reason:SourceDraftRefusalReason::ParagraphBreak,..}));
         let SourceDraftCostState::Delta {delta}=refused.state else {panic!("Unchanged refusal needs metadata only")};
         assert_eq!(delta.revision,2);assert!(delta.sources.is_empty());assert!(delta.can_redo);
+    });
+}
+
+#[test]
+fn included_source_draft_replaces_the_selected_file_and_retains_exact_undo() {
+    fixture(|_, _, root| {
+        let main = SOURCE.replace("Tail.", "\\input{notes.tex}\r\n\r\nTail.");
+        let notes = "\u{feff}  Repeated.\r\n\r\nAnother.\r\n";
+        let path = root.join("project/main.tex");
+        let included = root.join("project/notes.tex");
+        fs::write(&path, &main).unwrap();
+        fs::write(&included, notes).unwrap();
+        let backend = Backend::new(root.join("included-app")).with_draft_recovery(false);
+        let project = backend
+            .open_project(Some(path.to_string_lossy().into_owned()))
+            .unwrap();
+        let main_targets = targets(&backend, &project, 0);
+        let candidates = backend
+            .document_source_targets(&project.id, 0, "notes.tex")
+            .unwrap()
+            .targets;
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(candidates[0].text, main_targets[0].text);
+        let request = DraftSourceIntent::ReplaceLiteralParagraph {
+            target: candidates[0].handle.clone(),
+            text: "Updated & retained.".into(),
+        };
+        let reply = backend
+            .document_source_intent(&project.id, 0, &"e".repeat(32), request)
+            .unwrap();
+        applied(&reply, 0, 1, true);
+        assert_eq!(reply.snapshot.sources["main.tex"], main);
+        assert_eq!(
+            reply.snapshot.sources["notes.tex"],
+            notes.replace("Repeated.", "Updated \\& retained.")
+        );
+        assert_eq!(fs::read(&included).unwrap(), notes.as_bytes());
+        let undo = backend.document_history(&project.id, 1, false).unwrap();
+        assert_eq!(undo.sources["notes.tex"], notes);
+        assert_eq!(fs::read_to_string(path).unwrap(), main);
     });
 }

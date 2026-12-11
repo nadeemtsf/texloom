@@ -3,7 +3,7 @@
 use super::*;
 use texloom_core::document::{
     self as core, projection::EditorProjection, FileChange, Origin, Patch, Profile, ProfileChange,
-    Replacement, Revision, Selection, TypingGroup,
+    Replacement, Revision, Selection, TypingGroup, VisualHistorySelection,
 };
 mod typing_recovery;
 mod source_intent;
@@ -17,16 +17,25 @@ pub(super) struct DocumentSlot {
     pub(super) pending: HashMap<String, Pending>,
     protection: typing_recovery::Protection,
     source_intents: source_intent::IntentState,
+    last_visual_commit: Option<VisualCommitReceipt>,
 }
 pub(super) struct Pending {
     candidate: core::Prepared,
     pub(super) plan: Option<Arc<layout_gate::Plan>>,
     pub(super) approval: Option<layout_gate::Approval>,
+    compile_sequence: Option<u64>,
 }
 impl DocumentSlot {
     pub(super) fn revision(&self) -> u64 { self.session.revision().0 }
-    pub(super) fn discard(&mut self, token: &str) {
-        self.pending.remove(token);
+    pub(super) fn source(&self, file: &str) -> Option<&str> {
+        self.session.sources().get(file).map(String::as_str)
+    }
+    pub(super) fn cancel_candidate(&mut self, token: &str, sequence: u64) {
+        if self.pending.get(token).is_some_and(|candidate|
+            candidate.compile_sequence.is_none_or(|current| current <= sequence))
+        {
+            self.pending.remove(token);
+        }
     }
     pub(super) fn new(sources: BTreeMap<String, String>, main: String) -> Result<Self> {
         Self::new_with_engine(sources,main,"auto".into())
@@ -44,6 +53,7 @@ impl DocumentSlot {
             pending: HashMap::new(),
             protection: Default::default(),
             source_intents: Default::default(),
+            last_visual_commit: None,
         })
     }
     fn snapshot(&self) -> DocumentSnapshot {
@@ -110,6 +120,30 @@ pub struct DocumentSnapshot {
     pub selection: Option<EditorSelection>,
     pub recovery: RecoveryStatus,
 }
+
+struct VisualCommitReceipt {
+    token: String,
+    build_id: String,
+    from_revision: u64,
+    revision: u64,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+#[cfg_attr(feature = "typegen", derive(ts_rs::TS))]
+pub enum VisualCommitStatus {
+    Committed {
+        token: String,
+        build_id: String,
+        #[cfg_attr(feature = "typegen", ts(type = "number"))]
+        from_revision: u64,
+        #[cfg_attr(feature = "typegen", ts(type = "number"))]
+        revision: u64,
+        snapshot: DocumentSnapshot,
+    },
+    Unknown,
+}
+
 /// A source edit cannot create/delete files or change the project profile.
 /// Send only its changed file; opening, history and visual commits send full snapshots.
 #[derive(Clone, Serialize)]
@@ -129,7 +163,8 @@ pub struct SourceEditReply {
     pub selection: Option<EditorSelection>,
     pub recovery: RecoveryStatus,
 }
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 #[cfg_attr(feature = "typegen", derive(ts_rs::TS))]
 pub struct EditorSelection {
     pub file: String,
@@ -137,6 +172,25 @@ pub struct EditorSelection {
     pub head: usize,
     pub secondary: Vec<EditorRange>,
 }
+impl EditorSelection {
+    fn to_source(self, sources: &core::Sources) -> Result<Selection> {
+        if self.secondary.len() > 9999 {
+            return Err("Too many cursors".into());
+        }
+        let projection = EditorProjection::new(sources.get(&self.file).ok_or("Source file is missing")?);
+        let offset = |value| projection.source_offset(value).map_err(fail);
+        let secondary = self.secondary.into_iter().map(|range| {
+            Ok((offset(range.anchor)?, offset(range.head)?))
+        }).collect::<Result<_>>()?;
+        Ok(Selection {
+            file: self.file,
+            anchor: offset(self.anchor)?,
+            head: offset(self.head)?,
+            secondary,
+        })
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "typegen", derive(ts_rs::TS))]
 pub struct EditorRange {
@@ -233,36 +287,13 @@ impl Backend {
         head: usize,
         secondary: Vec<EditorRange>,
     ) -> Result<SelectionReply> {
-        if secondary.len() > 9999 {
-            return Err("Too many cursors".into());
-        }
         let mut docs = self.documents.lock().map_err(fail)?;
         let slot = docs.get_mut(id).ok_or("Reopen this project")?;
         slot.require_resolved_source_intents()?;
         if slot.session.revision() != Revision(base) {
             return Err("The source revision changed".into());
         }
-        let p = EditorProjection::new(
-            slot.session
-                .sources()
-                .get(&file)
-                .ok_or("Source file is missing")?,
-        );
-        let secondary = secondary
-            .into_iter()
-            .map(|r| {
-                Ok((
-                    p.source_offset(r.anchor).map_err(fail)?,
-                    p.source_offset(r.head).map_err(fail)?,
-                ))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let selection = Selection {
-            file,
-            anchor: p.source_offset(anchor).map_err(fail)?,
-            head: p.source_offset(head).map_err(fail)?,
-            secondary,
-        };
+        let selection = EditorSelection { file, anchor, head, secondary }.to_source(slot.session.sources())?;
         let changed = slot.session.selection() != Some(&selection);
         slot.session.set_selection(selection.clone()).map_err(fail)?;
         if changed {
@@ -345,7 +376,7 @@ impl Backend {
             .get(file)
             .ok_or("Source file is missing")?;
         let projection = EditorProjection::new(source);
-        let edits = changes
+        let mut edits = changes
             .into_iter()
             .map(|c| {
                 let end = c
@@ -355,12 +386,13 @@ impl Backend {
                 projection.replacement(c.offset, end, &c.text).map_err(fail)
             })
             .collect::<Result<Vec<_>>>()?;
+        projection.preserve_line_break_seams(&mut edits).map_err(fail)?;
         let candidate = plan(&slot.session, Revision(base), file, edits).map_err(fail)?;
         if candidate.changed() {
             self.mark_cache_unclean()?;
         }
         let mutation = candidate.changed().then(|| texloom_build::recovery::Mutation::Patch {
-            patch: candidate.recovery_patch(), origin: Origin::Source, group: group.map(TypingGroup),
+            patch: candidate.recovery_patch(), origin: Origin::Source, group: group.map(TypingGroup), visual_selection: None,
         });
         candidate.commit(&mut slot.session, group.map(TypingGroup)).map_err(fail)?;
         if slot.session.revision() != Revision(base) {
@@ -395,7 +427,7 @@ impl Backend {
             self.mark_cache_unclean()?;
         }
         let mutation = candidate.changed().then(|| texloom_build::recovery::Mutation::Patch {
-            patch: candidate.recovery_patch(), origin: Origin::Settings, group: None,
+            patch: candidate.recovery_patch(), origin: Origin::Settings, group: None, visual_selection: None,
         });
         slot.session
             .commit(candidate, Origin::Settings, None)
@@ -408,12 +440,22 @@ impl Backend {
         Ok(slot.snapshot())
     }
     pub fn document_history(&self, id: &str, base: u64, redo: bool) -> Result<DocumentSnapshot> {
+        use crate::document_protocol::DocumentHistoryReply::{Plain, Visual};
+        self.document_history_reply(id, base, redo).map(|reply| match reply {
+            Plain(snapshot) | Visual { snapshot, .. } => snapshot,
+        })
+    }
+    pub fn document_history_reply(
+        &self, id: &str, base: u64, redo: bool,
+    ) -> Result<crate::document_protocol::DocumentHistoryReply> {
+        use crate::document_protocol::DocumentHistoryReply::{Plain, Visual};
         let mut docs = self.documents.lock().map_err(fail)?;
         let slot = docs.get_mut(id).ok_or("Reopen this project")?;
         slot.require_resolved_source_intents()?;
         if slot.session.revision() != Revision(base) {
             return Err("The source revision changed".into());
         }
+        let visual_entry = slot.session.next_visual_history_revision(redo);
         if (redo && slot.session.can_redo()) || (!redo && slot.session.can_undo()) {
             self.mark_cache_unclean()?;
         }
@@ -427,7 +469,11 @@ impl Backend {
             self.scheduler.cancel_project(id);
             self.record_typing_recovery(id, slot, base, if redo {texloom_build::recovery::Mutation::Redo} else {texloom_build::recovery::Mutation::Undo});
         }
-        Ok(slot.snapshot())
+        let snapshot = slot.snapshot();
+        Ok(match visual_entry {
+            Some(Revision(visual_entry_revision)) => Visual { snapshot, visual_entry_revision },
+            None => Plain(snapshot),
+        })
     }
     #[cfg(test)]
     pub fn document_prepare(
@@ -472,29 +518,41 @@ impl Backend {
         if slot.session.revision() != Revision(base) {
             return Err("The source revision changed".into());
         }
-        let plan = operation
-            .map(|(baseline, op)| {
-                self.plan_visual(
+        let (plan, source_patch) = match operation {
+            Some((baseline, op)) => {
+                let (plan, patch) = self.plan_visual(
                     id,
                     base,
                     baseline,
-                    slot.session.sources(),
-                    &slot.session.profile().main,
+                    &slot.session,
                     &sources,
                     op,
-                )
-                .map(Arc::new)
-            })
-            .transpose()?;
-        let files = diff_sources(slot.session.sources(), &sources);
+                )?;
+                (Some(Arc::new(plan)), patch)
+            }
+            None => (None, None),
+        };
+        // Keep the planner's insertion boundary even when adjacent bytes match
+        // and a source diff could place an equivalent edit elsewhere.
+        let patch = source_patch.unwrap_or_else(|| Patch {
+            base: Revision(base),
+            files: diff_sources(slot.session.sources(), &sources),
+            profile: None,
+        });
         let candidate = slot
             .session
-            .prepare(Patch {
-                base: Revision(base),
-                files,
-                profile: None,
-            })
+            .prepare(patch)
             .map_err(fail)?;
+        // A structural planner can supply an exact-position patch instead of
+        // a text diff. Its materialized candidate must still be the same
+        // text-only operation whose sources were checked in plan_visual.
+        if plan.is_some()
+            && (!candidate.changed()
+                || candidate.sources() != &sources
+                || candidate.profile() != slot.session.profile())
+        {
+            return Err("The prepared patch differs from the approved source operation".into());
+        }
         let revision = base
             .checked_add(u64::from(candidate.changed()))
             .ok_or("Revision exhausted")?;
@@ -506,6 +564,7 @@ impl Backend {
                 candidate,
                 plan,
                 approval: None,
+                compile_sequence: None,
             },
         );
         Ok(PreparedReply { token, revision })
@@ -529,27 +588,60 @@ impl Backend {
         sequence: u64,
         preview: Option<&mut dyn FnMut(&str, texloom_build::engine::UnverifiedPreview)>,
     ) -> Result<CompileResult> {
-        let purpose = if token.is_some() {
-            "visual"
-        } else {
-            purpose.unwrap_or("preview")
+        let purpose = match (token, purpose) {
+            (None, None | Some("preview")) => "preview",
+            (None, Some("export")) => "export",
+            // Existing document clients send the preview default with a token.
+            (Some(_), None | Some("preview" | "visual")) => "visual",
+            (None, Some("visual")) => {
+                return Err("A visual build requires a prepared candidate".into());
+            }
+            (Some(_), Some("export")) => {
+                return Err("An export build cannot use a visual candidate".into());
+            }
+            _ => return Err("Unknown build purpose".into()),
         };
-        if !["preview", "visual", "export"].contains(&purpose) {
-            return Err("Unknown build purpose".into());
-        }
-        let lease = self.scheduler.request_sequence(id, sequence)?.acquire()?;
-        let (request, plan) = {
+        let ticket = {
             let mut docs = self.documents.lock().map_err(fail)?;
             let slot = docs.get_mut(id).ok_or("Reopen this project")?;
+            if slot.session.revision() != Revision(revision) {
+                return Err("The source changed before compilation started".into());
+            }
+            let pending = match token {
+                Some(token) => Some(slot.pending.get_mut(token).ok_or("The visual candidate is no longer current")?),
+                None => None,
+            };
+            let ticket = self.scheduler.request_sequence(id, sequence)?;
+
+            if let Some(pending) = pending {
+                pending.compile_sequence = Some(sequence);
+                pending.approval = None;
+            } else {
+                // Preview and export requests supersede any earlier visual build.
+                // Keep the prepared source available for a new visual compile.
+                for pending in slot.pending.values_mut() {
+                    pending.approval = None;
+                }
+            }
+
+            ticket
+        };
+        let lease = ticket.acquire()?;
+        let (request, plan) = {
+            let docs = self.documents.lock().map_err(fail)?;
+            lease.cancel.check()?;
+            let slot = docs.get(id).ok_or("Reopen this project")?;
             if slot.session.revision() != Revision(revision) {
                 return Err("The source changed before compilation started".into());
             }
             if let Some(token) = token {
                 let pending = slot
                     .pending
-                    .get_mut(token)
+                    .get(token)
                     .ok_or("The visual candidate is no longer current")?;
-                pending.approval = None;
+                if pending.compile_sequence != Some(sequence) {
+                    return Err("The visual compilation was superseded".into());
+                }
                 (
                     CompileRequest {
                         project_id: id.into(),
@@ -586,8 +678,8 @@ impl Backend {
         } else {
             None
         };
-        lease.cancel.check()?;
         let mut docs = self.documents.lock().map_err(fail)?;
+        lease.cancel.check()?;
         let slot = docs.get_mut(id).ok_or("Reopen this project")?;
         if slot.session.revision() != Revision(revision) {
             return Err("The source changed while compiling".into());
@@ -597,6 +689,9 @@ impl Backend {
                 .pending
                 .get_mut(token)
                 .ok_or("The source changed while compiling the visual candidate")?;
+            if pending.compile_sequence != Some(sequence) {
+                return Err("The visual compilation was superseded".into());
+            }
             pending.approval = approval;
         }
         Ok(result)
@@ -608,6 +703,16 @@ impl Backend {
         id: &str,
         token: &str,
         build_id: &str,
+    ) -> Result<DocumentSnapshot> {
+        self.document_commit_with_selection(id, token, build_id, None)
+    }
+
+    pub fn document_commit_with_selection(
+        &self,
+        id: &str,
+        token: &str,
+        build_id: &str,
+        history: Option<crate::document_protocol::VisualSelectionRequest>,
     ) -> Result<DocumentSnapshot> {
         let mut docs = self.documents.lock().map_err(fail)?;
         let slot = docs.get_mut(id).ok_or("Reopen this project")?;
@@ -624,6 +729,29 @@ impl Backend {
             return Err("The source revision changed".into());
         }
         approval.check(id, slot.session.revision().0, build_id)?;
+        let mut invalidate_reordered_selection = false;
+        let history = history
+            .map(|history| -> Result<VisualHistorySelection> {
+                let before = history
+                    .before
+                    .map(|selection| selection.to_source(slot.session.sources()))
+                    .transpose()?;
+                let mut after = history
+                    .after
+                    .map(|selection| selection.to_source(pending.candidate.sources()))
+                    .transpose()?;
+                let reorder = pending.plan.as_ref().and_then(|plan| plan.reorder_intent());
+                if let (None, Some(intent), Some(selection)) = (&after, reorder, before.as_ref())
+                {
+                    let selection = slot.session.source_selection(selection).map_err(fail)?;
+                    after = intent
+                        .candidate_selection(&slot.session, &selection)
+                        .map_err(fail)?;
+                    invalidate_reordered_selection = after.is_none();
+                }
+                Ok(VisualHistorySelection { before, after })
+            })
+            .transpose()?;
         if pending.candidate.changed() {
             self.mark_cache_unclean()?;
         }
@@ -632,15 +760,67 @@ impl Backend {
             .remove(token)
             .ok_or("The visual candidate is missing")?;
         let base = slot.session.revision().0;
-        let mutation = pending.candidate.changed().then(|| texloom_build::recovery::Mutation::Patch {
-            patch: pending.candidate.recovery_patch(), origin: Origin::Canvas, group: None,
+        let mutation = (pending.candidate.changed() && !invalidate_reordered_selection)
+            .then(|| texloom_build::recovery::Mutation::Patch {
+                patch: pending.candidate.recovery_patch(),
+                origin: Origin::Canvas,
+                group: None,
+                visual_selection: history.clone(),
+            });
+        let revision = match history {
+            Some(selection) if invalidate_reordered_selection => slot
+                .session
+                .commit_visual_with_resolved_selection(pending.candidate, selection),
+            Some(selection) => slot.session.commit_visual(pending.candidate, selection),
+            None => slot.session.commit(pending.candidate, Origin::Canvas, None),
+        }.map_err(fail)?;
+        if let Some(approval) = pending.approval {
+            approval.retain_inline_probe();
+        }
+        if invalidate_reordered_selection {
+            // A patch with absent after-coordinates would replay the generic byte map.
+            self.checkpoint_typing_recovery(id, slot);
+        } else if let Some(mutation) = mutation {
+            self.record_typing_recovery(id, slot, base, mutation);
+        }
+        slot.last_visual_commit = Some(VisualCommitReceipt {
+            token: token.into(),
+            build_id: build_id.into(),
+            from_revision: base,
+            revision: revision.0,
         });
-        slot.session
-            .commit(pending.candidate, Origin::Canvas, None)
-            .map_err(fail)?;
-        if let Some(mutation) = mutation { self.record_typing_recovery(id, slot, base, mutation); }
         Ok(slot.snapshot())
     }
+
+    /// Resolve the latest visual acknowledgement for this open session.
+    /// A missing or superseded receipt gives no evidence of nonexecution.
+    pub fn document_commit_status(
+        &self,
+        id: &str,
+        token: &str,
+        build_id: &str,
+    ) -> Result<VisualCommitStatus> {
+        let docs = self.documents.lock().map_err(fail)?;
+        let Some(slot) = docs.get(id) else {
+            return Ok(VisualCommitStatus::Unknown);
+        };
+        let Some(receipt) = slot.last_visual_commit.as_ref().filter(|receipt| {
+            receipt.token == token
+                && receipt.build_id == build_id
+                && receipt.revision == slot.session.revision().0
+        }) else {
+            // The lookup cannot pair an old receipt with a newer snapshot.
+            return Ok(VisualCommitStatus::Unknown);
+        };
+        Ok(VisualCommitStatus::Committed {
+            token: receipt.token.clone(),
+            build_id: receipt.build_id.clone(),
+            from_revision: receipt.from_revision,
+            revision: receipt.revision,
+            snapshot: slot.snapshot(),
+        })
+    }
+
     pub fn document_discard(&self, id: &str, token: &str) -> Result<()> {
         if let Some(slot) = self.documents.lock().map_err(fail)?.get_mut(id) {
             slot.pending.remove(token);
@@ -687,9 +867,6 @@ impl Backend {
         let root = self.project_root(id)?;
         let mut sources = slot.session.sources().clone();
         sources.insert(texloom_build::project_io::PROFILE.into(),serde_json::to_string_pretty(&ProjectProfile{schema:1,main:slot.session.profile().main.clone(),engine:slot.session.profile().engine.clone()}).map_err(fail)?+"\n");
-        if !sources.contains_key("studio.sty") && sources.values().any(|s|s.contains("\\StudioBlock")||s.contains("\\usepackage{studio}")) {
-            sources.insert("studio.sty".into(),STYLE.into());
-        }
         if !sources.contains_key("texloom-objects.sty") && sources.values().any(|s|s.contains("\\TexloomObject")||s.contains("\\usepackage{texloom-objects}")) {
             sources.insert("texloom-objects.sty".into(),OBJECT_STYLE.into());
         }
@@ -1092,6 +1269,47 @@ mod tests {
         );
     }
     #[test]
+    fn old_visual_cancellation_cannot_discard_a_newer_attempt_for_the_same_token() {
+        use std::time::{Duration, Instant};
+
+        let b = backend("A");
+        let prepared = b
+            .document_prepare("test", 0, BTreeMap::from([("main.tex".into(), "B".into())]))
+            .unwrap();
+        let token = prepared.token.as_str();
+        let blocker = b.scheduler.request("other").unwrap().acquire().unwrap();
+        let candidate_sequence = || {
+            b.documents.lock().unwrap()["test"].pending.get(token)
+                .and_then(|candidate| candidate.compile_sequence)
+        };
+        let wait_for_sequence = |sequence| {
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if candidate_sequence() == Some(sequence) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            false
+        };
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| b.compile_document("test", 0, Some(token), Some("preview"), 1));
+            let first_queued = wait_for_sequence(1);
+            let second = scope.spawn(|| b.compile_document("test", 0, Some(token), Some("visual"), 2));
+            let second_queued = wait_for_sequence(2);
+            b.cancel_compilation("test", 1, Some(token));
+            let preserved = candidate_sequence();
+            b.cancel_compilation("test", 2, Some(token));
+            assert!(first.join().unwrap().is_err());
+            assert!(second.join().unwrap().is_err());
+            assert!(first_queued && second_queued && preserved == Some(2));
+        });
+        drop(blocker);
+        assert!(b.documents.lock().unwrap()["test"].pending.is_empty());
+        assert!(b.builds.lock().unwrap().is_empty());
+        assert_eq!(b.document_snapshot("test").unwrap().revision, 0);
+    }
+    #[test]
     fn minimal_visual_diff_roundtrips_unicode_and_added_dependencies() {
         let before = BTreeMap::from([("main.tex".into(), "\u{feff}🦀 % keep\r\nA".into())]);
         let after = BTreeMap::from([
@@ -1157,23 +1375,39 @@ mod tests {
         drop(backend);fs::remove_dir_all(root).unwrap();
     }
     #[test]
-    fn legacy_support_save_is_checked_and_external_style_changes_are_preserved() {
-        let source="\\documentclass{article}\n\\usepackage{studio}\n\\begin{document}\\StudioBlock{sig}{1}{10}{20}{100}{12}{Name}\\end{document}";
-        let (backend,project,root)=saved_project_fixture(source);
-        backend.save_document(&project.id,0).unwrap();backend.save_document(&project.id,0).unwrap();
-        assert_eq!(fs::read_to_string(root.join("project/studio.sty")).unwrap(),STYLE);
-        fs::write(root.join("project/studio.sty"),b"EXTERNAL STYLE").unwrap();
-        assert!(backend.save_document(&project.id,0).is_err());
-        assert_eq!(fs::read(root.join("project/studio.sty")).unwrap(),b"EXTERNAL STYLE");
-        assert_eq!(backend.document_snapshot(&project.id).unwrap().revision,0);
-        drop(backend);fs::remove_dir_all(root).unwrap();
+    fn startup_example_uses_only_latex_and_preserves_the_previous_example() {
+        let root = std::env::temp_dir().join(format!("texloom-example-{}", Uuid::new_v4().simple()));
+        let old = root.join("Examples/Visual text 0.3");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("main.tex"), "Earlier example").unwrap();
+        fs::write(old.join("studio.sty"), "Earlier style").unwrap();
+        let backend = Backend::new(root.clone());
+        let project = backend.open_project(None).unwrap();
+        assert_eq!(project.sources, BTreeMap::from([("main.tex".into(), EXAMPLE.into())]));
+        assert_eq!(fs::read_to_string(old.join("main.tex")).unwrap(), "Earlier example");
+        assert_eq!(fs::read_to_string(old.join("studio.sty")).unwrap(), "Earlier style");
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
+    }
+    #[test]
+    fn save_and_copy_do_not_generate_a_style_for_old_source() {
+        let source = "\\documentclass{article}\n\\usepackage{studio}\n\\begin{document}Old source\\end{document}";
+        let (backend, project, root) = saved_project_fixture(source);
+        backend.save_document(&project.id, 0).unwrap();
+        let copy = PathBuf::from(backend.copy_document(&project.id, 0, &root.to_string_lossy()).unwrap());
+        for directory in [root.join("project"), copy] {
+            assert_eq!(fs::read(directory.join("main.tex")).unwrap(), source.as_bytes());
+            assert!(!directory.join("studio.sty").exists());
+        }
+        drop(backend);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(windows)]
     #[test]
     fn native_recovery_reopens_checked_files_and_discard_never_changes_editor_source() {
         use std::os::windows::fs::OpenOptionsExt;
-        let source="\\documentclass{article}\n\\usepackage{studio}\n\\begin{document}\\StudioBlock{sig}{1}{10}{20}{100}{12}{Before}\\end{document}";
+        let source="\\documentclass{article}\n\\begin{document}Before\\end{document}";
         let (backend,project,root)=saved_project_fixture(source);
         let edited=backend.document_edit(&project.id,0,"main.tex",vec![EditorChange{offset:source.find("Before").unwrap(),length:6,text:"Local".into()}],None).unwrap();
         let lock=fs::OpenOptions::new().read(true).share_mode(1).open(root.join("project/main.tex")).unwrap();
@@ -1184,7 +1418,7 @@ mod tests {
         let reopened=backend.recover_document(&project.id,edited.revision,&drafts[0].id,true).unwrap();
         assert!(reopened.recoveries.is_empty());
         assert_eq!(reopened.sources["main.tex"],edited.sources["main.tex"]);
-        assert_eq!(fs::read_to_string(root.join("project/studio.sty")).unwrap(),STYLE);
+        assert!(!root.join("project/studio.sty").exists());
         assert_eq!(backend.document_snapshot(&project.id).unwrap().sources,edited.sources);
         assert!(backend.project_recoveries(&reopened.id).unwrap().is_empty());
         let loaded=backend.document_snapshot(&reopened.id).unwrap();

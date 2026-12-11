@@ -28,6 +28,23 @@ impl Backend {
         }
         Ok(())
     }
+
+    // Forward mapping applies the same provenance check to its input location.
+    pub(super) fn check_inverse_source(&self, build: &Build, file: &str, line: usize) -> Result<()> {
+        let documents = self.documents.lock().map_err(fail)?;
+        let slot = documents.get(&build.project_id).ok_or("This project has closed")?;
+        if slot.revision() != build.revision {
+            return Err("The source changed. Compile the current version before mapping.".into());
+        }
+        let source = slot.source(file).ok_or("The mapped file is not open project source")?;
+        if build.receipt.inputs.get(file) != Some(&Fingerprint::bytes(source.as_bytes())) {
+            return Err("The mapped source does not match the displayed build".into());
+        }
+        if line == 0 || line > EditorProjection::line_count(source) {
+            return Err("The source line is outside the mapped file".into());
+        }
+        Ok(())
+    }
 }
 
 pub(super) fn run(command: Command, cancel: &Cancellation) -> Result<String> {
@@ -112,9 +129,35 @@ fn field<'a>(output: &'a str, name: &str) -> Result<&'a str> {
     }
     Ok(value)
 }
+
+pub(super) fn result_block(output: &str) -> Result<&str> {
+    let invalid = "SyncTeX did not return one complete result block";
+    let mut start = None;
+    let mut result = None;
+    let mut offset = 0;
+    for line in output.split_inclusive('\n') {
+        let marker = line.trim_end_matches(['\r', '\n']);
+        if marker.eq_ignore_ascii_case("SyncTeX result begin") {
+            if start.is_some() || result.is_some() {
+                return Err(invalid.into());
+            }
+            start = Some(offset + line.len());
+        } else if marker.eq_ignore_ascii_case("SyncTeX result end") {
+            let from = start.take().ok_or(invalid)?;
+            result = Some(&output[from..offset]);
+        }
+        offset += line.len();
+    }
+    result.ok_or_else(|| invalid.into())
+}
+
 pub(super) fn inverse(output: &str) -> Result<(&str, usize)> {
-    let input = field(output, "Input")?;
-    let line = field(output, "Line")?
+    let result = result_block(output)?;
+    // The CLI emits one Output field per match, even if the PDF is the same.
+    // Require one match before associating the source file with its line.
+    field(result, "Output")?;
+    let input = field(result, "Input")?;
+    let line = field(result, "Line")?
         .parse::<usize>()
         .ok()
         .filter(|line| *line > 0)
@@ -209,9 +252,105 @@ mod tests {
         }
     }
     #[test]
+    fn forward_uses_one_complete_result_block_without_diagnostic_fields() {
+        let fields = "Page:2\nh:10\nv:30\nW:12\nH:8";
+        let framed = format!("SyncTeX result begin\nOutput:preview.pdf\n{fields}\nSyncTeX result end");
+        let output = format!("Page:90\nh:78\n{framed}\nH:300");
+        let mapped = forward(result_block(&output).unwrap()).unwrap();
+        assert_eq!((mapped.page, mapped.x, mapped.y, mapped.width, mapped.height), (2, 10.0, 22.0, 12.0, 8.0));
+
+        for incomplete in [
+            fields.into(),
+            format!("SyncTeX result begin\n{fields}"),
+            format!("SyncTeX result begin\nPage:2\nSyncTeX result end\n{fields}"),
+            format!("{framed}\n{framed}"),
+        ] {
+            assert!(result_block(&incomplete).and_then(forward).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires installed pdfLaTeX, XeLaTeX, LuaLaTeX and SyncTeX"]
+    fn non_lf_source_real_engine_workflow_maps_a_later_line_without_modifying_source() {
+        let main_source = "\\documentclass{article}\r\n\\begin{document}\rOpening page.\r\n\r\n\\clearpage\n\\input{chapters/notes}\r\\end{document}\r\n";
+        let included_source = "% First source line\r% Second source line\r\\noindent Later included passage.\r";
+        for engine in ["pdflatex", "xelatex", "lualatex"] {
+            let root = std::env::temp_dir().join(format!("texloom-non-lf-mapping-{}", Uuid::new_v4()));
+            let directory = root.join("project");
+            fs::create_dir_all(directory.join("chapters")).unwrap();
+            let main = directory.join("main.tex");
+            let included = directory.join("chapters/notes.tex");
+            fs::write(&main, main_source).unwrap();
+            fs::write(&included, included_source).unwrap();
+            let backend = Backend::new(root.join("app"));
+            let project = backend.open_project_with_profile(
+                Some(main.to_string_lossy().into_owned()),
+                Some(ProjectProfile { schema: 1, main: "main.tex".into(), engine: engine.into() }),
+            ).unwrap();
+            let build = backend.compile_document(&project.id, 0, None, None, 1).unwrap();
+            assert!(build.ok, "{engine} failed to compile the fixture: {}", build.log);
+            let main_line = backend.forward(&build.build_id, "main.tex", 3)
+                .unwrap_or_else(|error| panic!("{engine} did not map the mixed-ending main file: {error}"));
+            assert_eq!(main_line.page, 1, "{engine}");
+            let mapped = backend.forward(&build.build_id, "chapters/notes.tex", 3)
+                .unwrap_or_else(|error| panic!("{engine} did not map the CR-only included file: {error}"));
+            assert_eq!(mapped.page, 2, "{engine}");
+            assert!(mapped.width > 0.0 && mapped.height > 0.0);
+            let inverse = backend.inverse(&build.build_id, mapped.page,
+                mapped.x + mapped.width * 0.1, mapped.y + mapped.height * 0.8).unwrap();
+            assert_eq!((inverse.file.as_str(), inverse.line), ("chapters/notes.tex", 3), "{engine}");
+            for (file, line) in [("chapters/notes.tex", 0), ("chapters/notes.tex", 5), ("missing.tex", 1)] {
+                assert!(backend.forward(&build.build_id, file, line).is_err(), "{engine}: {file}:{line}");
+            }
+            let snapshot = backend.document_snapshot(&project.id).unwrap();
+            assert_eq!(snapshot.sources, project.sources);
+            assert_eq!(snapshot.revision, 0);
+            assert!(!snapshot.can_undo);
+            assert_eq!(fs::read(&main).unwrap(), main_source.as_bytes());
+            assert_eq!(fs::read(&included).unwrap(), included_source.as_bytes());
+            drop(backend);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires installed pdfLaTeX, XeLaTeX, LuaLaTeX and SyncTeX"]
+    fn forward_included_source_real_engine_workflow_binds_displayed_build_and_line_range() {
+        for engine in ["pdflatex", "xelatex", "lualatex"] {
+            let root = std::env::temp_dir().join(format!("texloom-forward-{}", Uuid::new_v4()));
+            let directory = root.join("project");
+            fs::create_dir_all(directory.join("chapters")).unwrap();
+            let main = directory.join("main.tex");
+            fs::write(&main, "\\documentclass{article}\n\\begin{document}\nOpening page.\\clearpage\n\\input{chapters/notes}\n\\end{document}\n").unwrap();
+            fs::write(directory.join("chapters/notes.tex"), "Included passage.\n").unwrap();
+            let backend = Backend::new(root.join("app"));
+            let project = backend.open_project_with_profile(
+                Some(main.to_string_lossy().into_owned()),
+                Some(ProjectProfile { schema: 1, main: "main.tex".into(), engine: engine.into() }),
+            ).unwrap();
+            let build = backend.compile_document(&project.id, 0, None, None, 1).unwrap();
+            assert!(build.ok, "{engine} failed to compile the fixture: {}", build.log);
+            let mapped = backend.forward(&build.build_id, "chapters/notes.tex", 1)
+                .unwrap_or_else(|error| panic!("{engine} did not map the included passage: {error}"));
+            assert_eq!(mapped.page, 2, "{engine}");
+            assert!(mapped.width > 0.0 && mapped.height > 0.0);
+            for (file, line) in [("chapters/notes.tex", 0), ("chapters/notes.tex", 3), (".out/generated.tex", 1)] {
+                assert!(backend.forward(&build.build_id, file, line).is_err(), "{engine}: {file}:{line}");
+            }
+            backend.document_edit(&project.id, 0, "chapters/notes.tex", vec![
+                EditorChange { offset: 0, length: 0, text: "% changed since display\n".into() },
+            ], None).unwrap();
+            assert!(backend.forward(&build.build_id, "chapters/notes.tex", 1).is_err(), "{engine}");
+            drop(backend);
+            fs::remove_dir_all(root).unwrap();
+        }
+    }
+
+    #[test]
     fn inverse_refuses_missing_zero_or_ambiguous_records_instead_of_combining_them() {
+        let framed = |fields: &str| format!("SyncTeX result begin\nOutput:preview.pdf\n{fields}\nSyncTeX result end\n");
         assert_eq!(
-            inverse("Input:C:/project/main.tex\nLine:17\n").unwrap(),
+            inverse(&framed("Input:C:/project/main.tex\nLine:17")).unwrap(),
             ("C:/project/main.tex", 17)
         );
         for text in [
@@ -220,8 +359,23 @@ mod tests {
             "Input:main.tex\nInput:chapter.tex\nLine:8",
             "Input:main.tex\nLine:2\nLine:3",
             "Input:\nLine:2",
+            "Input:main.tex\nOutput:preview.pdf\nLine:2",
         ] {
-            assert!(inverse(text).is_err());
+            assert!(inverse(&framed(text)).is_err());
+        }
+
+        let complete = "Synctex result begin\r\nOutput:preview.pdf\r\nInput:chapter.tex\r\nLine:6\r\nSynctex result end";
+        let with_diagnostic = format!("Input:outside-result.tex\nLine:3\n{complete}");
+        assert_eq!(inverse(&with_diagnostic).unwrap(), ("chapter.tex", 6));
+        for invalid in [
+            "Output:preview.pdf\nInput:main.tex\nLine:2\n".into(),
+            "SyncTeX result begin\nOutput:preview.pdf\nInput:main.tex\nLine:2\n".into(),
+            "SyncTeX result begin\nOutput:preview.pdf\nInput:main.tex\nSyncTeX result end\nLine:2".into(),
+            "SyncTeX result begin\nInput:main.tex\nLine:2\nSyncTeX result end\n".into(),
+            format!("{complete}\n{complete}"),
+            format!("SyncTeX result begin\n{complete}"),
+        ] {
+            assert!(inverse(&invalid).is_err(), "{invalid}");
         }
     }
     #[test]
@@ -306,6 +460,7 @@ mod tests {
             cancel,
             sequence: 1,
             bytes: 1,
+            inline_probe: Default::default(),
         };
         assert!(
             backend.check_mapping_snapshot(&build).is_err(),
@@ -318,6 +473,14 @@ mod tests {
             backend.check_mapping_snapshot(&build).is_ok(),
             "The prior compiler lease is not the lifetime of an accepted artifact"
         );
+        assert!(backend.check_inverse_source(&build, "main.tex", 2).is_ok());
+        assert!(backend.check_inverse_source(&build, "main.tex", 3).is_err());
+        assert!(backend.check_inverse_source(&build, ".out/generated.tex", 1).is_err());
+        let original = build.receipt.inputs.insert(
+            "main.tex".into(), Fingerprint::bytes(b"\\documentclass{article}\nNext"),
+        ).unwrap();
+        assert!(backend.check_inverse_source(&build, "main.tex", 2).is_err());
+        build.receipt.inputs.insert("main.tex".into(), original);
         fs::write(&trace, b"TAMPERED").unwrap();
         assert!(backend.check_mapping_snapshot(&build).is_err());
         fs::write(&trace, b"Receipt-only trace fixture").unwrap();
@@ -338,6 +501,7 @@ mod tests {
             backend.check_mapping_snapshot(&build).is_err(),
             "A changed canonical revision must invalidate mapping"
         );
+        assert!(backend.check_inverse_source(&build, "main.tex", 2).is_err());
         drop(backend);
         fs::remove_dir_all(root).unwrap();
     }

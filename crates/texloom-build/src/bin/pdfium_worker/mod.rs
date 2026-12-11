@@ -1,14 +1,19 @@
 mod api;
+mod links;
 mod target;
-use api::{Pdfium, Result};
+mod underline;
+use api::{Handle, Pdfium, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     io::{Read, Write},
+    os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
+use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_TEMPORARY;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -21,7 +26,17 @@ struct Request {
     #[serde(default)]
     target_marker: Option<String>,
     #[serde(default)]
+    underline_marker: Option<String>,
+    #[serde(default)]
+    existing_underlines: Vec<String>,
+    #[serde(default)]
     target_translation: Option<[f64;2]>,
+    #[serde(default)]
+    page_window: Option<[i32; 2]>,
+    #[serde(default)]
+    raster_digests_only: bool,
+    #[serde(default)]
+    list_item: bool,
 }
 fn read(path: &Path, max: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -48,6 +63,17 @@ fn create(path: &Path, bytes: &[u8]) -> Result<()> {
         .and_then(|_| f.sync_all())
         .map_err(|e| e.to_string())
 }
+fn write_temporary_raster(path: &Path, pixels: &[u8]) -> Result<()> {
+    // The parent reads these bytes after worker exit, checks their digest and
+    // deletes the workspace. A raster is never used to recover a past edit.
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .attributes(FILE_ATTRIBUTE_TEMPORARY)
+        .open(path)
+        .map_err(|e| e.to_string())?;
+    file.write_all(pixels).map_err(|e| e.to_string())
+}
 fn check(ok: bool, message: &str) -> Result<()> {
     if ok {
         Ok(())
@@ -68,6 +94,58 @@ fn rectangle(values: [f64; 4]) -> Result<()> {
         "Invalid PDF object bounds",
     )
 }
+fn character_box(api: &Pdfium, text: Handle, index: i32) -> Result<[f64; 4]> {
+    let [mut left, mut bottom, mut right, mut top] = [0.0; 4];
+    check(
+        unsafe { (api.FPDFText_GetCharBox)(text, index, &mut left, &mut right, &mut bottom, &mut top) }
+            != 0,
+        "Missing PDF character geometry",
+    )?;
+    let bounds = [left, bottom, right, top];
+    rectangle(bounds)?;
+    Ok(bounds)
+}
+
+fn character_origin(api: &Pdfium, text: Handle, index: i32) -> Result<[f64; 2]> {
+    let [mut x, mut y] = [0.0; 2];
+    check(
+        unsafe { (api.FPDFText_GetCharOrigin)(text, index, &mut x, &mut y) } != 0
+            && x.is_finite()
+            && y.is_finite(),
+        "Missing PDF character origin",
+    )?;
+    Ok([x, y])
+}
+
+fn supplementary_character(
+    api: &Pdfium,
+    text: Handle,
+    index: i32,
+    count: i32,
+    high: u32,
+) -> Result<char> {
+    let next = index + 1;
+    check(
+        (0xd800..=0xdbff).contains(&high) && next < count,
+        "Invalid Unicode character in PDF",
+    )?;
+    let low = unsafe { (api.FPDFText_GetUnicode)(text, next) };
+    check((0xdc00..=0xdfff).contains(&low), "Invalid Unicode character in PDF")?;
+
+    // The pinned PDFium exposes a supplementary glyph as two UTF-16 units.
+    // Require both units to identify the same painted glyph before joining them.
+    let object = unsafe { (api.FPDFText_GetTextObject)(text, index) };
+    check(
+        !object.is_null()
+            && object == unsafe { (api.FPDFText_GetTextObject)(text, next) }
+            && character_origin(api, text, index)? == character_origin(api, text, next)?
+            && character_box(api, text, index)? == character_box(api, text, next)?,
+        "PDF surrogate pair has inconsistent glyph geometry",
+    )?;
+    let scalar = 0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00);
+    char::from_u32(scalar).ok_or_else(|| "Invalid Unicode character in PDF".into())
+}
+
 fn inspect(request: &Request, prefix: &Path) -> Result<Value> {
     let bytes = read(&request.pdf, 40_000_000)?;
     check(
@@ -82,14 +160,26 @@ fn inspect(request: &Request, prefix: &Path) -> Result<Value> {
         },
         api.FPDF_CloseDocument,
     )?;
-    let page_count = bounded(unsafe { (api.FPDF_GetPageCount)(document.raw) }, 20)?;
+    let page_count = bounded(unsafe { (api.FPDF_GetPageCount)(document.raw) },
+        if request.page_window.is_some() { 5000 } else { 20 })?;
     check(page_count > 0, "The PDF has no physical pages")?;
+    let (start,end) = if let Some([start,count]) = request.page_window {
+        check((0..page_count).contains(&start) && (1..=8).contains(&count)
+            && request.target_translation.is_none(), "Invalid inspection page window")?;
+        (start,(start+count).min(page_count))
+    } else { (0,page_count) };
     let (mut pages, mut records, mut graphics, mut rasters) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut total_pixels = 0usize;
     let mut instances = std::collections::BTreeSet::new();
+    let marker = request.underline_marker.as_deref();
+    let requested_rules: BTreeSet<_> = request.existing_underlines.iter().map(String::as_str)
+        .chain(marker).collect();
+    let mut proved_rules = BTreeMap::new();
+    let mut underline_without_rule_sha256 = None;
     let mut target_glyphs = 0usize;
-    for index in 0..page_count {
+    for index in start..end {
+        let local_page=index-start+1;
         let page = api.own(
             unsafe { (api.FPDF_LoadPage)(document.raw, index) },
             api.FPDF_ClosePage,
@@ -120,7 +210,16 @@ fn inspect(request: &Request, prefix: &Path) -> Result<Value> {
             "Crop/rotation needs a coordinate adapter",
         )?;
         let annotations = bounded(unsafe { (api.FPDFPage_GetAnnotCount)(page.raw) }, 10_000)?;
-        pages.push(json!({"width":width,"height":height,"crop":crop,"rotation":rotation*90,"annotations":annotations}));
+        let mut page_info=json!({"width":width,"height":height,"crop":crop,"rotation":rotation*90,"annotations":annotations});
+        if request.page_window.is_some() {
+            let (positions, targets): (Vec<_>, Vec<_>) =
+                links::signatures(&api, document.raw, page.raw, annotations)?
+                    .into_iter()
+                    .unzip();
+            page_info["links"] = json!(positions);
+            page_info["link_targets"] = json!(targets);
+        }
+        pages.push(page_info);
         let text = api.own(
             unsafe { (api.FPDFText_LoadPage)(page.raw) },
             api.FPDFText_ClosePage,
@@ -128,31 +227,32 @@ fn inspect(request: &Request, prefix: &Path) -> Result<Value> {
         let record_start = records.len();
         let mut text_objects = Vec::new();
         let mut selected_objects = Vec::new();
+        let mut underline_marks = BTreeMap::new();
+        let mut underline_text = BTreeMap::<&str, BTreeSet<usize>>::new();
+        let mut underline_characters = Vec::new();
+        let mut underline_rules = BTreeMap::new();
         let chars = bounded(unsafe { (api.FPDFText_CountChars)(text.raw) }, 50_000)?;
-        for i in 0..chars {
+        let mut char_index = 0;
+        while char_index < chars {
+            let i = char_index;
+            char_index += 1;
             let code = unsafe { (api.FPDFText_GetUnicode)(text.raw, i) };
-            let value = char::from_u32(code).ok_or("Invalid Unicode character in PDF")?;
+            let value = match char::from_u32(code) {
+                Some(value) => value,
+                None => {
+                    let value = supplementary_character(&api, text.raw, i, chars, code)?;
+                    char_index += 1;
+                    value
+                }
+            };
             if value.is_whitespace() {
                 continue;
             }
             check(code != 0, "PDF text has no Unicode mapping")?;
-            let (mut left, mut right, mut bottom, mut top) = (0.0, 0.0, 0.0, 0.0);
-            check(
-                unsafe {
-                    (api.FPDFText_GetCharBox)(
-                        text.raw,
-                        i,
-                        &mut left,
-                        &mut right,
-                        &mut bottom,
-                        &mut top,
-                    )
-                } != 0,
-                "Missing PDF character geometry",
-            )?;
-            rectangle([left, bottom, right, top])?;
+            let [left, bottom, right, top] = character_box(&api, text.raw, i)?;
             check(records.len() < 50_000, "Document exceeds glyph budget")?;
-            records.push(json!({"text":value.to_string(),"page":index+1,"x":left,"y":height-top,"width":right-left,"height":top-bottom}));
+            if !requested_rules.is_empty() { underline_characters.push(i); }
+            records.push(json!({"text":value.to_string(),"page":local_page,"x":left,"y":height-top,"width":right-left,"height":top-bottom}));
         }
         let objects = bounded(unsafe { (api.FPDFPage_CountObjects)(page.raw) }, 10_000)?;
         for i in 0..objects {
@@ -163,13 +263,20 @@ fn inspect(request: &Request, prefix: &Path) -> Result<Value> {
                 (1..=4).contains(&kind)||(kind==5&&request.target_marker.is_none()),
                 "Form XObjects or unknown paint require an inspection adapter",
             )?;
-            let selected = if let Some(name) = &request.target_marker {
-                target::marked(&api, object, name, index, &mut instances)?
+            let marks = if let Some(name) = &request.target_marker {
+                target::marked(&api, object, name, &requested_rules, index, &mut instances)?
             } else {
-                false
+                target::MarkMatch { selected: false, underline: None }
             };
-            check(!selected || kind == 1, "Target contains non-text paint")?;
-            if selected {selected_objects.push(object);}
+            let is_rule = kind == 2 && marks.underline.is_some();
+            check(!marks.selected || kind == 1 || is_rule, "Target contains non-text paint")?;
+            if marks.selected && kind == 1 { selected_objects.push(object); }
+            if let Some((id, mark)) = marks.underline {
+                check(
+                    underline_marks.insert(id, mark).is_none_or(|first| first == mark),
+                    "Underline marker has multiple rendered instances",
+                )?;
+            }
             if kind == 1 && request.target_marker.is_none() {
                 continue;
             }
@@ -186,23 +293,51 @@ fn inspect(request: &Request, prefix: &Path) -> Result<Value> {
                 } != 0,
                 "Missing non-text object geometry",
             )?;
-            rectangle([left as f64, bottom as f64, right as f64, top as f64])?;
+            let bounds = [left, bottom, right, top].map(f64::from);
+            rectangle(bounds)?;
             if kind == 1 {
+                if let Some((id, _)) = marks.underline {
+                    underline_text.entry(id).or_default().insert(object as usize);
+                }
                 text_objects.push(target::TextObject {
-                    bounds: [left as f64, bottom as f64, right as f64, top as f64],
-                    selected,
+                    bounds,
+                    selected: marks.selected,
                 });
                 continue;
+            }
+            if let Some((id, _)) = marks.underline.filter(|_| is_rule) {
+                check(!underline_rules.contains_key(id), "Underline marker contains multiple rules")?;
+                check(!proved_rules.contains_key(id), "Underline marker has multiple rendered instances")?;
+                let rule = underline::Rule::read(&api, object, [width, height])?;
+                check(
+                    !underline_rules.values().any(|existing| rule.overlaps(existing)),
+                    "Marked underline rules have overlapping paint",
+                )?;
+                underline_rules.insert(id, rule);
+                proved_rules.insert(id, graphics.len());
             }
             check(
                 graphics.len() < 10_000,
                 "Document exceeds non-text object budget",
             )?;
-            graphics.push(json!({"type":kind,"page":index+1,"x":left as f64,"y":height-top as f64,"width":right as f64-left as f64,"height":top as f64-bottom as f64}));
+            graphics.push(json!({"type":kind,"page":local_page,"x":left as f64,"y":height-top as f64,"width":right as f64-left as f64,"height":top as f64-bottom as f64}));
         }
+        let list_label = if request.list_item && !underline_rules.is_empty() {
+            underline::list_label_chars(&api, text.raw, &underline_characters, &selected_objects)?
+        } else {
+            Vec::new()
+        };
+        for (id, rule) in &underline_rules {
+            let objects = underline_text.remove(id).ok_or("Underline marker contains no visible glyphs")?;
+            rule.verify_text(&api, text.raw, &underline_characters, &objects, &list_label)?;
+        }
+        check(underline_text.is_empty(), "Underlined text has no attributable rule")?;
         if request.target_marker.is_some() {
-            target_glyphs +=
-                target::attribute(&mut records[record_start..], &text_objects, height)?;
+            if request.page_window.is_some() && selected_objects.is_empty() {
+                for record in &mut records[record_start..]{record["target"]=json!(false);}
+            }else{
+                target_glyphs+=target::attribute(&mut records[record_start..],&text_objects,height)?;
+            }
         }
         // Predict the requested drawing with the inspector's own object API,
         // independently of TeX literals or candidate pixels. Geometry records
@@ -224,13 +359,17 @@ fn inspect(request: &Request, prefix: &Path) -> Result<Value> {
             unsafe { (api.FPDFBitmap_CreateEx)(w as i32, h as i32, 2, std::ptr::null_mut(), 0) },
             api.FPDFBitmap_Destroy,
         )?;
-        check(
-            unsafe { (api.FPDFBitmap_FillRect)(bitmap.raw, 0, 0, w as i32, h as i32, 0xffffffff) } != 0,
-            "PDFium could not initialize the raster background",
-        )?;
-        unsafe {
-            (api.FPDF_RenderPageBitmap)(bitmap.raw, page.raw, 0, 0, w as i32, h as i32, 0, 1);
-        }
+        let render = || -> Result<()> {
+            check(
+                unsafe { (api.FPDFBitmap_FillRect)(bitmap.raw, 0, 0, w as i32, h as i32, 0xffffffff) } != 0,
+                "PDFium could not initialize the raster background",
+            )?;
+            unsafe {
+                (api.FPDF_RenderPageBitmap)(bitmap.raw, page.raw, 0, 0, w as i32, h as i32, 0, 1);
+            }
+            Ok(())
+        };
+        render()?;
         let stride = usize::try_from(unsafe { (api.FPDFBitmap_GetStride)(bitmap.raw) })
             .map_err(|_| "Invalid bitmap stride")?;
         let length = stride.checked_mul(h).ok_or("Bitmap length overflow")?;
@@ -242,24 +381,66 @@ fn inspect(request: &Request, prefix: &Path) -> Result<Value> {
         check(!buffer.is_null(), "PDFium returned no raster buffer")?;
         // PDFium owns this exact stride*height allocation until bitmap drops.
         let pixels = unsafe { std::slice::from_raw_parts(buffer.cast::<u8>(), length) };
-        let path = prefix.with_extension(format!("p{}.raster", index + 1));
-        create(&path, pixels)?;
-        rasters.push(json!({"path":path,"width":w,"height":h,"stride":stride,"channels":3,"scale":2,"sha256":digest(pixels)}));
+        let (path, sha256) = if request.raster_digests_only {
+            let sha256 = texloom_build::inspection_worker::visible_raster_sha256(pixels, stride, w * 3)?;
+            (None, sha256)
+        } else {
+            let path = prefix.with_extension(format!("p{local_page}.raster"));
+            write_temporary_raster(&path, pixels)?;
+            (Some(path), digest(pixels))
+        };
+        if !underline_rules.is_empty() {
+            // An attributed path must visibly contribute even if other paint
+            // overlaps it. Existing paths are restored before trying the next.
+            let visible = texloom_build::inspection_worker::visible_raster_sha256(pixels, stride, w * 3)?;
+            for (id, rule) in underline_rules {
+                total_pixels = total_pixels.checked_add(count).ok_or("Raster budget overflow")?;
+                check(total_pixels <= 64_000_000, "PDF exceeds raster budget")?;
+                check(
+                    unsafe { (api.FPDFPageObj_SetIsActive)(rule.object, 0) } != 0,
+                    "PDFium could not suppress the attributed underline",
+                )?;
+                render()?;
+                let pixels = unsafe { std::slice::from_raw_parts(buffer.cast::<u8>(), length) };
+                let suppressed = texloom_build::inspection_worker::visible_raster_sha256(pixels, stride, w * 3)?;
+                check(visible != suppressed, "The marked underline has no visible paint")?;
+                check(
+                    unsafe { (api.FPDFPageObj_SetIsActive)(rule.object, 1) } != 0,
+                    "PDFium could not restore the attributed underline",
+                )?;
+                if marker == Some(id) {
+                    underline_without_rule_sha256 = Some(suppressed);
+                }
+            }
+        }
+        rasters.push(json!({"path":path,"width":w,"height":h,"stride":stride,"channels":3,"scale":2,"sha256":sha256}));
     }
     if request.target_marker.is_some() {
         check(
-            instances.len() == 1,
+            instances.len() == 1 || (request.page_window.is_some() && instances.is_empty()),
             "Target marker is missing or has multiple rendered instances",
         )?;
-        check(target_glyphs > 0, "Target marker has no visible glyphs")?;
+        check(instances.is_empty() == (target_glyphs == 0), "Target marker has no visible glyphs")?;
     }
-    Ok(
-        json!({"schema":texloom_build::inspection_worker::PROTOCOL,"renderer":"pdfium","pdfium":texloom_build::inspection_worker::PDFIUM_VERSION,"binding":"rust-worker-v1",
+    let mut evidence=json!({"schema":texloom_build::inspection_worker::PROTOCOL,"renderer":"pdfium","pdfium":texloom_build::inspection_worker::PDFIUM_VERSION,"binding":"rust-worker-v1",
         "librarySha256":api::DLL_SHA256,"pdfSha256":request.pdf_sha256,
             "pages":pages,"records":records,"graphics":graphics,"rasters":rasters,
             "target":request.target_marker.as_ref().map(|name|json!({"marker":name,"instances":instances.len(),"glyphs":target_glyphs})),"translation":request.target_translation,
-            "limitations":["Experimental Windows worker; broader marker attribution, UserUnit and native commit binding need acceptance.","Forms and nonzero page origins/rotation are refused."]}),
-    )
+            "limitations":["Experimental Windows worker; broader marker attribution, UserUnit and native commit binding need acceptance.","Forms and nonzero page origins/rotation are refused."]});
+    if request.page_window.is_some(){evidence["window"]=json!({"start":start,"total":page_count});}
+    if request.page_window.is_some() && start == 0 {
+        // Other edit policies can still work when a bookmark is unsupported.
+        evidence["outline_sha256"] = json!(links::outline_signature(&api, document.raw).ok());
+    }
+    if let Some(marker) = &request.underline_marker {
+        evidence["underline"] = json!({"marker":marker,"graphic_index":proved_rules.get(marker.as_str()),"without_rule_sha256":underline_without_rule_sha256});
+    }
+    if !request.existing_underlines.is_empty() {
+        evidence["existing_underlines"] = json!(request.existing_underlines.iter().map(|id| {
+            json!({"marker": id, "graphic_index": proved_rules.get(id.as_str())})
+        }).collect::<Vec<_>>());
+    }
+    Ok(evidence)
 }
 pub fn run() -> Result<()> {
     check(
@@ -295,6 +476,36 @@ pub fn run() -> Result<()> {
         )?;
     }
     if let Some([dx,dy])=request.target_translation {check(request.target_marker.is_some()&&dx.is_finite()&&dy.is_finite()&&dx.abs()<=2000.0&&dy.abs()<=2000.0,"Invalid target raster prediction")?;}
+    check(
+        !request.list_item || (request.target_marker.is_some() && request.page_window.is_some()),
+        "List-label attribution requires a marked page window",
+    )?;
+    if let Some(marker) = &request.underline_marker {
+        check(
+            texloom_build::inspection_worker::is_underline_marker(marker)
+                && request.target_marker.is_some()
+                && request.page_window.is_some()
+                && request.target_translation.is_none()
+                && request.raster_digests_only,
+            "Invalid underline inspection request",
+        )?;
+    }
+    if !request.existing_underlines.is_empty() {
+        check(
+            request.target_marker.is_some()
+                && request.page_window.is_some()
+                && request.target_translation.is_none()
+                && texloom_build::inspection_worker::valid_existing_underlines(
+                    &request.existing_underlines.iter().map(String::as_str).collect::<Vec<_>>(),
+                    request.underline_marker.as_deref(),
+                ),
+            "Invalid existing underline inspection request",
+        )?;
+    }
+    check(
+        !request.raster_digests_only || (request.page_window.is_some() && request.target_translation.is_none()),
+        "Raster digests require an untranslated page window",
+    )?;
     let prefix = path.with_extension("inspection.json");
     // All output names derive from the request file in its private directory.
     check(

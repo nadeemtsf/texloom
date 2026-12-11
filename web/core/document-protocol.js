@@ -74,6 +74,14 @@ function nextRevision(previous, next) {
 }
 export function acceptReply(name, args, value, previous) {
     record(value);
+    if (name === 'document_history' && Object.hasOwn(value, 'visual_entry_revision')) {
+        record(value, ['snapshot', 'visual_entry_revision']);
+        assertSnapshot(value.snapshot);
+        assertRevision(value.visual_entry_revision);
+        require(value.snapshot.revision === previous.revision + 1 &&
+            value.visual_entry_revision > 0 && value.visual_entry_revision <= previous.revision, 'Invalid visual history entry');
+        return { snapshot: value.snapshot, sourceChanged: true, visualEntryRevision: value.visual_entry_revision };
+    }
     assertRevision(value.revision);
     nextRevision(previous.revision, value.revision);
     if (name === 'document_edit') {
@@ -128,6 +136,19 @@ export function preparedReply(value, base) {
     nextRevision(base, value.revision);
     require(typeof value.token === 'string' && value.token.length > 0, 'Invalid prepared candidate token');
     return { token: value.token, revision: value.revision };
+}
+export function assertVisualCommitSnapshot(value, previous, expected) {
+    require(value.revision === expected.revision && value.main === previous.main &&
+        value.engine === previous.engine && sameSources(value.sources, expected.sources), 'The visual commit does not describe the current candidate');
+}
+export function committedSnapshot(value, request, previous, expected) {
+    record(value, ['status', 'token', 'build_id', 'from_revision', 'revision', 'snapshot']);
+    require(value.status === 'committed' && value.token === request.token && value.build_id === request.buildId &&
+        value.from_revision === previous.revision && value.revision === expected.revision &&
+        expected.revision === previous.revision + 1, 'Invalid visual commit receipt');
+    assertSnapshot(value.snapshot);
+    assertVisualCommitSnapshot(value.snapshot, previous, expected);
+    return value.snapshot;
 }
 const sourceId = (value) => typeof value === 'string' && /^[0-9a-f]{32}$/u.test(value);
 const sourceRefusalReasons = new Set(['revision_changed', 'target_unavailable', 'unsupported_target', 'empty_literal',

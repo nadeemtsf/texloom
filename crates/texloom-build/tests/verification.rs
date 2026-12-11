@@ -76,6 +76,47 @@ fn moved(a: &Inspection, dx: f64, dy: f64) -> Inspection {
 fn compare_move(a: &Inspection, b: &Inspection) -> Result<Verified> {
     compare(a, b, Operation::Displace { dx: 3.0, dy: 8.0 })
 }
+
+#[test]
+fn a_reordered_paragraph_keeps_its_glyph_geometry_on_the_same_page() {
+    let mut before = baseline();
+    before.glyphs[1].target = true;
+    let after = moved(&before, 0.0, 8.0);
+    assert!(verify_reordered_glyph_geometry(&before, &after, false).is_ok());
+    assert!(verify_reordered_glyph_geometry(&before, &moved(&before, 3.0, 8.0), false).is_err());
+
+    let alterations: [fn(&mut Inspection); 5] = [
+        |view: &mut Inspection| view.glyphs[1].bounds.width += 1.0,
+        |view: &mut Inspection| view.glyphs[1].bounds.y += 1.0,
+        |view: &mut Inspection| view.glyphs[1].page = 1,
+        |view: &mut Inspection| view.glyphs[1].target = false,
+        |view: &mut Inspection| view.glyphs.push(view.glyphs[1].clone()),
+    ];
+    for alter in alterations {
+        let mut changed = after.clone();
+        alter(&mut changed);
+        assert!(verify_reordered_glyph_geometry(&before, &changed, false).is_err());
+    }
+}
+
+#[test]
+fn reorder_reflow_requires_matching_heading_indents_and_preserves_glyph_size() {
+    let mut before = baseline();
+    before.glyphs[1].target = true;
+    let mut after = moved(&before, 8.0, 5.0);
+    after.glyphs[1].bounds = bounds(10.0, 28.0);
+
+    assert!(verify_reordered_glyph_geometry(&before, &after, false).is_err());
+    let leaving = verify_reordered_glyph_geometry(&before, &after, true).unwrap();
+    let entering = verify_reordered_glyph_geometry(&after, &before, true).unwrap();
+    assert!(verify_reordered_heading_indents(leaving, entering).is_ok());
+    assert!(verify_reordered_heading_indents(entering, leaving).is_err());
+    assert!(verify_reordered_heading_indents(leaving, entering + 1.0).is_err());
+
+    after.glyphs[1].bounds.height += 2.0;
+    assert!(verify_reordered_glyph_geometry(&before, &after, true).is_err());
+}
+
 #[test]
 fn fractional_prediction_checks_every_pixel_and_keeps_neighbor_geometry_strict(){
     let a=baseline();let b=moved(&a,0.13,4.27);let mut prediction=a.clone();prediction.rasters=b.rasters.clone();
@@ -266,4 +307,80 @@ fn missing_targets_and_changed_graphics_are_refused() {
     let mut b = a.clone();
     b.graphics[0].bounds.width += 1.0;
     assert!(compare(&a, &b, Operation::Identity).is_err());
+}
+
+fn three_reflow_pages(target_page: usize) -> Inspection {
+    let mut view = baseline();
+    view.pages.resize(3, view.pages[0].clone());
+    let mut raster = view.rasters[0].clone();
+    raster.stride += 8;
+    raster.pixels.resize(raster.stride * raster.height, 255);
+    view.rasters = vec![raster; 3];
+    view.glyphs[0].page = target_page;
+    paint(&mut view);
+    view
+}
+
+#[test]
+fn marked_text_reflow_preserves_visible_earlier_page_pixels() {
+    let before = three_reflow_pages(2);
+    let mut after = three_reflow_pages(1);
+    let padding = after.rasters[0].width * after.rasters[0].channels;
+    after.rasters[0].pixels[padding] = 0;
+    after.rasters[1].pixels[0] = 0;
+    assert_eq!(compare_before_text_reflow(&before, &after).unwrap(), 1);
+    assert_eq!(compare_before_text_reflow(&after, &before).unwrap(), 1);
+
+    after.rasters[0].pixels[0] = 0;
+    let forward = compare_before_text_reflow(&before, &after).unwrap_err();
+    let backward = compare_before_text_reflow(&after, &before).unwrap_err();
+    assert!(forward.to_string().contains("earlier page"));
+    assert!(backward.to_string().contains("earlier page"));
+}
+
+#[test]
+fn first_page_reflow_returns_zero_and_missing_targets_refuse() {
+    let mut before = three_reflow_pages(2);
+    let mut after = three_reflow_pages(0);
+    after.rasters[0].pixels[0] = 0;
+    assert_eq!(compare_before_text_reflow(&before, &after).unwrap(), 0);
+
+    after.glyphs[0].target = false;
+    assert!(compare_before_text_reflow(&before, &after)
+        .unwrap_err()
+        .contains("Missing candidate text reflow target"));
+    before.glyphs[0].target = false;
+    assert!(compare_before_text_reflow(&before, &after)
+        .unwrap_err()
+        .contains("Missing original text reflow target"));
+}
+
+#[test]
+fn append_uses_only_the_candidate_mark_to_bound_the_existing_prefix() {
+    let mut before = three_reflow_pages(2);
+    before.glyphs.clear();
+    paint(&mut before);
+
+    let mut after = three_reflow_pages(2);
+    after.glyphs.truncate(1);
+    paint(&mut after);
+    assert_eq!(compare_before_appended_text(&before, &after).unwrap(), 2);
+
+    let mut one_page = before.clone();
+    one_page.pages.truncate(1);
+    one_page.rasters.truncate(1);
+    assert!(compare_before_appended_text(&one_page, &after)
+        .unwrap_err()
+        .contains("Missing original earlier-page raster"));
+    after.rasters[1].pixels[0] = 0;
+    assert!(compare_before_appended_text(&before, &after)
+        .unwrap_err()
+        .contains("earlier page"));
+
+    after.glyphs[0].page = 0;
+    assert_eq!(compare_before_appended_text(&before, &after).unwrap(), 0);
+    after.glyphs[0].target = false;
+    assert!(compare_before_appended_text(&before, &after)
+        .unwrap_err()
+        .contains("Missing appended text target"));
 }

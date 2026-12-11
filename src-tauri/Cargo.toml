@@ -10,6 +10,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [features]
 benchmark = []
+draft-recovery-tests = []
 typegen = ["dep:ts-rs", "texloom-build/typegen"]
 
 [[example]]
@@ -49,6 +50,7 @@ tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 uuid = { version = "1", features = ["v4"] }
 texloom-core = { path = "../crates/texloom-core" }
 texloom-build = { path = "../crates/texloom-build" }

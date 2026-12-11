@@ -32,7 +32,15 @@ export type ProfileRequest = { projectId: string, revision: number, main: string
 
 export type HistoryRequest = { projectId: string, revision: number, redo: boolean, };
 
-export type CommitRequest = { projectId: string, token: string, buildId: string, };
+export type DocumentHistoryReply = DocumentSnapshot | { snapshot: DocumentSnapshot, visual_entry_revision: number, };
+
+export type CommitRequest = { projectId: string, token: string, buildId: string, historySelection?: VisualSelectionRequest, };
+
+export type CommitStatusRequest = { projectId: string, token: string, buildId: string, };
+
+export type VisualSelectionRequest = { before: EditorSelection | null, after: EditorSelection | null, };
+
+export type VisualCommitStatus = { "status": "committed", token: string, build_id: string, from_revision: number, revision: number, snapshot: DocumentSnapshot, } | { "status": "unknown" };
 
 export type DraftParagraphPosition = "before" | "after";
 
@@ -72,11 +80,9 @@ export type Severity = "error" | "warning" | "info";
 
 export type Diagnostic = { code: string, severity: Severity, message: string, file: string | null, line: number | null, };
 
-export type PositionedBlock = { id: string, file: string, page: number, x: number, y: number, width: number, size: number, content: string, height: number, start: number, end: number, line: number, };
-
 export type MappedTextObject = { id: string, file: string, dx: number, dy: number, plain_text: string | null, content: string, line: number, start: number, end: number, };
 
-export type CompileResult = { ok: boolean, build_id: string, revision: number, pdf: number[] | Uint8Array, blocks: Array<PositionedBlock>, objects: Array<MappedTextObject>, log: string, engine: string, seconds: number, verification_eligible: boolean, passes: number, diagnostics: Array<Diagnostic>, job_id: number, };
+export type CompileResult = { ok: boolean, build_id: string, revision: number, pdf: number[] | Uint8Array, objects: Array<MappedTextObject>, log: string, engine: string, seconds: number, verification_eligible: boolean, passes: number, diagnostics: Array<Diagnostic>, job_id: number, };
 
 export type UnverifiedCompilePreview = { schema: number, phase: "first_pass", project_id: string, revision: number, request_id: number, engine: string, seconds: number, diagnostics: Array<Diagnostic>, pdf: number[] | Uint8Array, };
 
@@ -116,7 +122,7 @@ export type Draft = { id: string, project: string, main: string, revision: numbe
 
 export type Inventory = { drafts: Array<Draft>, errors: Array<string>, };
 
-export type Project = { id: string, name: string, main: string, sources: { [key in string]?: string }, recoveries: Array<PendingSave>, recovery_error: string | null, restored: boolean, draft_warning: string | null, source_only: boolean, };
+export type Project = { id: string, name: string, main: string, sources: { [key in string]?: string }, recoveries: Array<PendingSave>, recovery_error: string | null, restored: boolean, draft_warning: string | null, source_only: boolean, workspace_key?: string, };
 
 export type ProjectProfile = { schema: number, main: string, engine: string, };
 
@@ -134,15 +140,13 @@ export type EncodingChoice = { file: string, encoding: string, sha256: string, }
 
 export type AdapterRequest = { sources: { [key in string]?: string }, main: string, file: string, expected_source: string, control: number | null, selection: [number, number] | null, key: string, value: string, };
 
-export type AdapterControl = { id: number, kind: string, label: string, line: number, parameters: Array<AdapterParameter>, reason: string | null, };
+export type AdapterControl = { id: number, kind: string, label: string, line: number, parameters: Array<AdapterParameter>, reason: string | null, removable_image?: boolean, };
 
 export type AdapterParameter = { key: string, label: string, value: string, reason: string | null, };
 
 export type AdapterPlan = { sources: { [key in string]?: string }, file: string, };
 
-export type TransformRequest = { source: string, action: string, id: string, changes: Record<string, unknown>, selection: [number, number] | null, content: string, plain: boolean, page: number, x: number, y: number, width: number, size: number, };
-
-export type ObjectEditRequest = { sources: { [key in string]?: string }, main: string, file: string, action: string, id: string, selection: [number, number] | null, expected: string | null, dx: number | null, dy: number | null, content: string | null, plain: boolean, literal_edits: Array<LiteralEditRequest> | null, spacing_edits: Array<SpacingEditRequest> | null, };
+export type ObjectEditRequest = { sources: { [key in string]?: string }, main: string, file: string, action: string, id: string, selection: [number, number] | null, expected: string | null, dx: number | null, dy: number | null, content: string | null, plain: boolean, literal_edits: Array<LiteralEditRequest> | null, spacing_edits: Array<SpacingEditRequest> | null, neighbor: [number, number] | null, before_neighbor: boolean, inline_origin: InlineOrigin | null, inline_format?: InlineFormat, };
 
 export type ObjectPlan = { sources: { [key in string]?: string }, object_id: string, file: string, operation: string, };
 
@@ -156,7 +160,27 @@ export type SpacingView = { id: number, value: number | null, unit: string, sour
 
 export type TextEditModel = { runs: Array<LiteralRunView>, protected: Array<string>, spacing: Array<SpacingView>, };
 
-export type VisualOperation = { "kind": "adapter", request: AdapterRequest, } | { "kind": "text", request: ObjectEditRequest, } | { "kind": "legacy", file: string, request: TransformRequest, };
+export type VisualOperation = { "kind": "adapter", request: AdapterRequest, } | { "kind": "edit_adapter", file: string, expected_source: string, intent: { kind: 'parameter', control: number, key: string, value: string } | { kind: 'remove_image_reference', control: number } | { kind: 'insert_image', cursor: number, asset: string } | { kind: 'style', selection: [number, number], value: string }, } | { "kind": "text", request: ObjectEditRequest, } | { "kind": "move_positioned_object", file: string, id: string, dx: number, dy: number, } | { "kind": "move_source_text", file: string, selection: [number, number], expected: string, dx: number, dy: number, } | { "kind": "detach_positioned_object", file: string, id: string, } | { "kind": "edit_text", file: string, expected: string, target: { kind: 'source', selection: [number, number] } | { kind: 'positioned', id: string }, change: { kind: 'replacement', content: string, plain: boolean } | { kind: 'parameters', literal_edits: Array<LiteralEditRequest>, spacing_edits: Array<SpacingEditRequest> }, } | { "kind": "append_paragraph", content: string, } | { "kind": "reorder_paragraph", file: string, selection: [number, number], expected: string, neighbor: [number, number], expected_neighbor: string, before_neighbor: boolean, } | { "kind": "format_inline", file: string, selection: [number, number], expected: string, format: InlineFormat, page: number, x: number, y: number, literal_punctuation: boolean, } | { "kind": "edit_inline_flow", file: string, selection: [number, number], expected: string, content: string, page: number, x: number, y: number, literal_punctuation: boolean, } | { "kind": "edit_inline_structure", action: 'split_bullet_item' | 'join_bullet_items' | 'insert_inline_soft_break' | 'insert_inline_continuation', file: string, selection: [number, number], expected: string, content: string, page: number, x: number, y: number, literal_punctuation: boolean, } | { "kind": "edit_plain_range", action: 'delete_plain_range' | 'replace_plain_range' | 'split_plain_paragraph', file: string, selection: [number, number], expected: string, content: string, page: number, x: number, y: number, literal_punctuation: boolean, delete_end_page?: number, };
+
+export type InlineFormat = { start: number, end: number, style: 'bold' | 'italic' | 'underline', };
+
+export type InlineOrigin = { page: number, x: number, y: number, literal_punctuation?: boolean, delete_end_page?: number, };
+
+export type InlineFlowView = { file: string, primary: InlineRangeView, paragraphs: Array<InlineRangeView>, };
+
+export type InlineProjectRequest = { main: string, sources: { [key in string]?: string }, };
+
+export type InlineRangeView = { range: [number, number], expected: string, text: string, partial_start?: boolean, literal_text?: string,
+/**
+ * Normal display range, literal display start and authored command offset.
+ */
+generated_anchors?: Array<[number, number, number, number]>, numbered_heading?: boolean, heading_after?: number, list_item?: boolean, ordinary_bullet?: boolean, numbered_tail?: boolean, };
+
+export type InlineGlyph = { text: string, x: number, y: number, width: number, height: number, };
+
+export type InlineGlyphPage = { build_id: string, page: number, glyphs: Array<InlineGlyph>, };
+
+export type InlineGlyphRequest = { buildId: string, page: number, };
 
 export type EmptyRequest = Record<string, never>;
 
@@ -170,13 +194,11 @@ export type ProjectRequest = { projectId: string, };
 
 export type DraftRequest = { draftId: string, };
 
-export type SourceControlsRequest = { source: string, };
+export type SourceControlsRequest = { source?: string, project?: InlineProjectRequest, file?: string, };
 
 export type AdapterCommandRequest = { request: AdapterRequest, };
 
 export type ObjectCommandRequest = { request: ObjectEditRequest, };
-
-export type TransformCommandRequest = { request: TransformRequest, };
 
 export type TextModelRequest = { content: string, document: string, };
 
@@ -204,6 +226,7 @@ export interface DocumentRequests {
   document_profile: ProfileRequest;
   document_history: HistoryRequest;
   document_commit: CommitRequest;
+  document_commit_status: CommitStatusRequest;
   save_document: RevisionRequest;
   retry_typing_recovery: RevisionRequest;
 }
@@ -212,8 +235,9 @@ export interface DocumentReplies {
   document_edit: SourceEditReply;
   document_selection: SelectionReply;
   document_profile: DocumentSnapshot;
-  document_history: DocumentSnapshot;
+  document_history: DocumentHistoryReply;
   document_commit: DocumentSnapshot;
+  document_commit_status: VisualCommitStatus;
   save_document: RecoveryReply;
   retry_typing_recovery: RecoveryReply;
 }
@@ -243,7 +267,7 @@ export interface BuildRequests {
 }
 
 export interface BuildReplies {
-  compile_document: { ok: boolean, build_id: string, revision: number, pdf: number[] | Uint8Array, blocks: Array<PositionedBlock>, objects: Array<MappedTextObject>, log: string, engine: string, seconds: number, verification_eligible: boolean, passes: number, diagnostics: Array<Diagnostic>, job_id: number, };
+  compile_document: { ok: boolean, build_id: string, revision: number, pdf: number[] | Uint8Array, objects: Array<MappedTextObject>, log: string, engine: string, seconds: number, verification_eligible: boolean, passes: number, diagnostics: Array<Diagnostic>, job_id: number, };
   cancel_compilation: null;
   verify_build: null;
   pin_displayed_build: null;
@@ -255,6 +279,7 @@ export interface BuildReplies {
 }
 
 export interface WorkspaceRequests {
+  startup_project_path: EmptyRequest;
   open_project: OpenProjectRequest;
   open_recent: PathRequest;
   recent_projects: EmptyRequest;
@@ -276,17 +301,19 @@ export interface WorkspaceRequests {
   mark_clean_exit: EmptyRequest;
   document_snapshot: ProjectRequest;
   document_prepare: PrepareVisualRequest;
+  inline_flows: InlineProjectRequest;
+  inline_glyphs: InlineGlyphRequest;
   describe_adapters: SourceControlsRequest;
   plan_adapter: AdapterCommandRequest;
-  transform: TransformCommandRequest;
   plan_text_object: ObjectCommandRequest;
   describe_text_edit: TextModelRequest;
   preview_text_edit: TextPreviewRequest;
 }
 
 export interface WorkspaceReplies {
-  open_project: { id: string, name: string, main: string, sources: { [key in string]?: string }, recoveries: Array<PendingSave>, recovery_error: string | null, restored: boolean, draft_warning: string | null, source_only: boolean, };
-  open_recent: { id: string, name: string, main: string, sources: { [key in string]?: string }, recoveries: Array<PendingSave>, recovery_error: string | null, restored: boolean, draft_warning: string | null, source_only: boolean, };
+  startup_project_path: string | null;
+  open_project: { id: string, name: string, main: string, sources: { [key in string]?: string }, recoveries: Array<PendingSave>, recovery_error: string | null, restored: boolean, draft_warning: string | null, source_only: boolean, workspace_key?: string, };
+  open_recent: { id: string, name: string, main: string, sources: { [key in string]?: string }, recoveries: Array<PendingSave>, recovery_error: string | null, restored: boolean, draft_warning: string | null, source_only: boolean, workspace_key?: string, };
   recent_projects: Array<{ path: string, name: string, main: string, engine: string, opened: number, }>;
   create_project: { path: string, };
   import_project_archive: { path: string, };
@@ -297,18 +324,19 @@ export interface WorkspaceReplies {
   convert_encoding: { path: string, };
   copy_document: string;
   project_recoveries: Array<{ id: string, state: SaveState, files: Array<string>, }>;
-  recover_document: { id: string, name: string, main: string, sources: { [key in string]?: string }, recoveries: Array<PendingSave>, recovery_error: string | null, restored: boolean, draft_warning: string | null, source_only: boolean, };
+  recover_document: { id: string, name: string, main: string, sources: { [key in string]?: string }, recoveries: Array<PendingSave>, recovery_error: string | null, restored: boolean, draft_warning: string | null, source_only: boolean, workspace_key?: string, };
   discard_document_recovery: Array<{ id: string, state: SaveState, files: Array<string>, }>;
   typing_drafts: { drafts: Array<Draft>, errors: Array<string>, };
-  open_typing_draft: { id: string, name: string, main: string, sources: { [key in string]?: string }, recoveries: Array<PendingSave>, recovery_error: string | null, restored: boolean, draft_warning: string | null, source_only: boolean, };
+  open_typing_draft: { id: string, name: string, main: string, sources: { [key in string]?: string }, recoveries: Array<PendingSave>, recovery_error: string | null, restored: boolean, draft_warning: string | null, source_only: boolean, workspace_key?: string, };
   discard_typing_draft: { drafts: Array<Draft>, errors: Array<string>, };
   close_document: { warning: string | null, };
   mark_clean_exit: null;
   document_snapshot: { revision: number, sources: { [key in string]?: string }, main: string, engine: string, can_undo: boolean, can_redo: boolean, selection: EditorSelection | null, recovery: RecoveryStatus, };
   document_prepare: { token: string, revision: number, };
-  describe_adapters: Array<{ id: number, kind: string, label: string, line: number, parameters: Array<AdapterParameter>, reason: string | null, }>;
+  inline_flows: Array<{ file: string, primary: InlineRangeView, paragraphs: Array<InlineRangeView>, }>;
+  inline_glyphs: { build_id: string, page: number, glyphs: Array<InlineGlyph>, };
+  describe_adapters: Array<{ id: number, kind: string, label: string, line: number, parameters: Array<AdapterParameter>, reason: string | null, removable_image?: boolean, }>;
   plan_adapter: { sources: { [key in string]?: string }, file: string, };
-  transform: string;
   plan_text_object: { sources: { [key in string]?: string }, object_id: string, file: string, operation: string, };
   describe_text_edit: { runs: Array<LiteralRunView>, protected: Array<string>, spacing: Array<SpacingView>, };
   preview_text_edit: string;

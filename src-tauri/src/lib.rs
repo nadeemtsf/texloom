@@ -3,9 +3,9 @@ mod document_protocol;
 mod build_protocol;
 mod compile_transport;
 mod workspace_protocol;
+mod startup;
 #[cfg(windows)]
 mod setup_probe;
-
 #[cfg(windows)]
 pub fn check_latex_for_setup(install_packages: bool) -> i32 {
     setup_probe::check(install_packages)
@@ -24,14 +24,23 @@ pub mod benchmark {
 use service::{
     Backend, CloseReply, DocumentSnapshot, EditorChange, EditorRange, ObjectEditRequest,
     ObjectPlan, PreparedReply, Project, RecoveryReply, ResolvedSelection, SelectionPoint, SelectionReply,
-    SourceEditReply, SourceLocation, SourceRectangle, TransformRequest, VisualOperation,
+    SourceEditReply, SourceLocation, SourceRectangle, VisualOperation,
 };
 use std::{collections::BTreeMap, sync::Arc};
 use tauri::{Manager, State};
 async fn background<T:Send+'static>(operation:impl FnOnce()->Result<T,String>+Send+'static)->Result<T,String>{tauri::async_runtime::spawn_blocking(operation).await.map_err(|e|e.to_string())?}
 
 #[tauri::command]
-async fn describe_adapters(source:String)->Result<Vec<service::AdapterControl>,String>{let request=workspace_protocol::SourceControlsRequest{source};background(move||service::describe_adapters(&request.source)).await}
+async fn describe_adapters(
+    source: Option<String>, project: Option<service::InlineProjectRequest>, file: Option<String>,
+) -> Result<Vec<service::AdapterControl>, String> {
+    let request = workspace_protocol::SourceControlsRequest { source, project, file };
+    background(move || match (request.source, request.project, request.file) {
+        (Some(source), None, None) => service::describe_adapters(&source),
+        (None, Some(project), Some(file)) => service::describe_project_adapters(&project, &file),
+        _ => Err("Choose a source file for Layout controls".into()),
+    }).await
+}
 #[tauri::command]
 async fn plan_adapter(request:service::AdapterRequest)->Result<service::AdapterPlan,String>{let request=workspace_protocol::AdapterCommandRequest{request};background(move||service::plan_adapter(request.request)).await}
 
@@ -48,6 +57,12 @@ async fn preview_text_edit(
 ) -> Result<String, String> {
     let request=workspace_protocol::TextPreviewRequest{content,document,edits,spacing_edits};
     background(move||service::preview_edit_parameters(&request.content,&request.content,&request.document,&request.edits,&request.spacing_edits.unwrap_or_default())).await
+}
+
+#[tauri::command]
+fn startup_project_path() -> Option<String> {
+    let _request = workspace_protocol::EmptyRequest {};
+    startup::requested_tex_path(std::env::args_os().skip(1))
 }
 
 #[tauri::command]
@@ -314,10 +329,10 @@ async fn document_history(
     project_id: String,
     revision: u64,
     redo: bool,
-) -> Result<DocumentSnapshot, String> {
+) -> Result<document_protocol::DocumentHistoryReply, String> {
     let request = document_protocol::HistoryRequest { project_id, revision, redo };
     let backend = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || backend.document_history(&request.project_id, request.revision, request.redo)).await.map_err(|e|e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || backend.document_history_reply(&request.project_id, request.revision, request.redo)).await.map_err(|e|e.to_string())?
 }
 #[tauri::command]
 async fn document_prepare(
@@ -342,15 +357,31 @@ async fn document_commit(
     project_id: String,
     token: String,
     build_id: String,
+    history_selection: Option<document_protocol::VisualSelectionRequest>,
 ) -> Result<DocumentSnapshot, String> {
-    let request = document_protocol::CommitRequest { project_id, token, build_id };
+    let request = document_protocol::CommitRequest { project_id, token, build_id, history_selection };
     let backend = state.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        backend.document_commit(&request.project_id, &request.token, &request.build_id)
+        match request.history_selection {
+            None => backend.document_commit(&request.project_id, &request.token, &request.build_id),
+            Some(selection) => backend.document_commit_with_selection(&request.project_id, &request.token, &request.build_id, Some(selection)),
+        }
     })
     .await
     .map_err(|e| e.to_string())?
 }
+#[tauri::command]
+async fn document_commit_status(
+    state: State<'_, Arc<Backend>>,
+    project_id: String,
+    token: String,
+    build_id: String,
+) -> Result<service::VisualCommitStatus, String> {
+    let request = document_protocol::CommitStatusRequest { project_id, token, build_id };
+    let backend = state.inner().clone();
+    background(move || backend.document_commit_status(&request.project_id, &request.token, &request.build_id)).await
+}
+
 #[tauri::command]
 fn document_discard(
     state: State<'_, Arc<Backend>>,
@@ -362,8 +393,18 @@ fn document_discard(
 }
 
 #[tauri::command]
-async fn transform(request: TransformRequest) -> Result<String, String> {
-    let request=workspace_protocol::TransformCommandRequest{request};background(move||service::transform(request.request)).await
+async fn inline_flows(main: String, sources: std::collections::BTreeMap<String,String>) -> Result<Vec<service::InlineFlowView>, String> {
+    let request = service::InlineProjectRequest { main, sources };
+    background(move || service::project_inline_flows(&request)).await
+}
+
+#[tauri::command]
+async fn inline_glyphs(
+    state: State<'_, Arc<Backend>>, build_id: String, page: usize,
+) -> Result<service::InlineGlyphPage, String> {
+    let request = service::InlineGlyphRequest { build_id, page };
+    let backend = state.inner().clone();
+    background(move || backend.inline_glyphs(request)).await
 }
 
 #[tauri::command]
@@ -426,13 +467,17 @@ pub fn run() {
             let root = app.path().app_data_dir()?;
             std::fs::create_dir_all(&root)?;
             let resources = app.path().resource_dir()?;
-            app.manage(Arc::new(Backend::new(root).with_verification_resources(resources)));
+            let draft_recovery = include_str!("../../web/draft-recovery.json").trim() == "true";
+            app.manage(Arc::new(Backend::new(root)
+                .with_draft_recovery(draft_recovery)
+                .with_verification_resources(resources)));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             recent_projects,create_project,open_recent,import_project_archive,export_project_archive,review_encoding,preview_encoding,convert_encoding,import_image,
             describe_adapters,
             plan_adapter,
+            startup_project_path,
             open_project,
             save_document,
             copy_document,
@@ -460,11 +505,13 @@ pub fn run() {
             document_history,
             document_prepare,
             document_commit,
+            document_commit_status,
             document_discard,
-            transform,
             source_from_pdf,
             pdf_from_source,
             plan_text_object,
+            inline_flows,
+            inline_glyphs,
             describe_text_edit,
             preview_text_edit,
             resolve_text_selection

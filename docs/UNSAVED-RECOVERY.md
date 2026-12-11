@@ -1,5 +1,9 @@
 # Unsaved source and history recovery
 
+Unsaved-draft recovery is off in normal desktop builds. Closing with edits offers Save and close, Discard changes, or Cancel. Earlier drafts stay on disk. Interrupted Save recovery remains available. The description below documents the optional workflow.
+
+To re-enable the workflow in a development build, set `web/draft-recovery.json` to `true`. Dedicated frontend checks run with `TEXLOOM_TEST_DRAFT_RECOVERY=1` and `node --test tests/typing-recovery.test.mjs`. Run its native checks with `cargo test --locked -p texloom-desktop --features draft-recovery-tests --lib`.
+
 P7 now journals accepted source edits, profile changes, undo/redo, selections and approved visual commits independently of explicit Save. Canonical buffers stay in Rust. Recovery storage is private app data, under `.source-recovery`, and never overwrites project originals. An acknowledgement reports the protected revision and any recovery error separately from source acceptance.
 
 Opening a project creates a flushed source/history checkpoint. Each accepted mutation appends a bounded record and calls `sync_all` before reporting that revision protected. If storage fails, the edit remains accepted, the protection acknowledgement reports the failure, and a persistent source-panel warning offers Save/copy and a protection retry. Compilation cannot hide that warning. Save uses the existing external-edit/recoverable-save protocol, then checkpoints the new saved baseline. A separate recovery failure cannot turn a successful disk Save into a reported failure.
@@ -9,6 +13,8 @@ Opening a project creates a flushed source/history checkpoint. Each accepted mut
 Each frame contains a little-endian length and complement, JSON payload and a SHA-256 chain binding the prefix, previous frame and payload. The first frame identifies schema, draft, generation, original project/disk fingerprints and an opaque core checkpoint. Subsequent records identify base/new revisions and a typed mutation. They contain no compiler result, Prepared owner, approval token or permission to commit a visual operation.
 
 Core restoration validates the entire retained undo/redo timeline and exact inverses. Infrastructure replays the journal tail with the recorded typing groups, then breaks those groups once when adopting a fresh UI session. This preserves the historical grouping across a checkpoint in the middle of typing while preventing new typing from joining pre-crash edits. Restoration requires a fresh compile before any visual operation.
+
+A guarded source paragraph move uses a checkpoint when the selection follows moved content and the patch alone would restore different coordinates. The checkpoint retains both sides of the selection change for Undo and Redo.
 
 A physical partial final frame restores only the preceding complete verified state and exposes a warning. Its bytes are preserved. A complete frame with bad checksum, revision ordering, schema, path or state transition is refused. A partial new checkpoint can fall back to the preceding complete generation with a warning. A corrupt complete checkpoint is not silently skipped.
 

@@ -9,28 +9,34 @@ export function selectionReasonForPage(page,viewport){
 }
 
 /** Prepare a complete PDF view offscreen. Publishing it is a separate operation. */
-export async function preparePDFView(pdfjs,result,{width,zoom=0,mode='select',signal,lazy=false,workerStartup}={}) {
+export async function preparePDFView(pdfjs,result,{width,zoom=0,mode='select',signal,lazy=false,inlineGeometry=false,workerStartup}={}) {
   const options={data:new Uint8Array(result.pdf),
     cMapUrl:new URL('/pdfjs/cmaps/',location.href).href,cMapPacked:true,
     standardFontDataUrl:new URL('/pdfjs/standard_fonts/',location.href).href,wasmUrl:new URL('/pdfjs/wasm/',location.href).href};
   const pdf=await loadPDFDocument(pdfjs,options,await workerStartup?.take());
-  try{return await prepareLoadedPDF(pdfjs,pdf,result,{width,zoom,mode,signal,lazy})}
+  try{return await prepareLoadedPDF(pdfjs,pdf,result,{width,zoom,mode,signal,lazy,inlineGeometry})}
   catch(error){try{await pdf.destroy()}catch{}throw error}
 }
 
-export async function prepareLoadedPDF(pdfjs,pdf,result,{width,zoom=0,mode='select',signal,lazy=false}={}) {
-  if(lazy&&pdf.numPages>20)return prepareLongPDF(pdfjs,pdf,result,{width,zoom,mode,signal});
-  return preparePagedPDF(pdfjs,pdf,result,{width,zoom,mode,signal,geometry:async(page,base,item,view)=>{
+export async function prepareLoadedPDF(pdfjs,pdf,result,{width,zoom=0,mode='select',signal,lazy=false,inlineGeometry=false}={}) {
+  const long=lazy&&pdf.numPages>20;
+  const geometry=async(page,base,item,view)=>{
     const text=await page.getTextContent({includeMarkedContent:true});
     const geometry=extractTextGeometry(text.items,text.styles,item.number,base.height);
-    for(const id of geometry.unclosed)view.unclosed.add(id);
-    for(const [id,bounds] of geometry.objects){
-      const existing=view.objects.get(id);
-      if(existing){existing.pages.add(item.number);Object.assign(existing,union([existing,bounds]));existing.runs.push(...bounds.runs);existing.instances+=bounds.instances}
-      else view.objects.set(id,{...bounds,pages:new Set([item.number])});
+    if(!long){
+      for(const id of geometry.unclosed)view.unclosed.add(id);
+      for(const [id,bounds] of geometry.objects){
+        const existing=view.objects.get(id);
+        if(existing){existing.pages.add(item.number);Object.assign(existing,union([existing,bounds]));existing.runs.push(...bounds.runs);existing.instances+=bounds.instances}
+        else view.objects.set(id,{...bounds,pages:new Set([item.number])});
+      }
     }
-    Object.assign(item,{lines:geometry.lines,runs:geometry.runs,selectionReason:selectionReasonForPage(page,base)});
-  }});
+    const reason=selectionReasonForPage(page,base);
+    Object.assign(item,{lines:geometry.lines,runs:geometry.runs,inlineReason:reason});
+    if(!long)item.selectionReason=reason;
+  };
+  if(long)return prepareLongPDF(pdfjs,pdf,result,{width,zoom,mode,signal,geometry:inlineGeometry?geometry:null});
+  return preparePagedPDF(pdfjs,pdf,result,{width,zoom,mode,signal,geometry});
 }
 
 export function capturePDFScrollAnchor(elements){
@@ -50,11 +56,28 @@ export function restorePDFScrollAnchor(elements,anchor){
 export function publishPDFView(prepared,elements,{preserveAnchor=false}={}) {
   const anchor=preserveAnchor?capturePDFScrollAnchor(elements):null;
   const scroll=elements.scroller.scrollTop;
-  elements.pages.replaceChildren(prepared.fragment);
+  elements.pages.replaceChildren(...prepared.pages.map(page=>page.shell));
   elements.pages.classList.toggle('read-mode',prepared.mode==='read');
   elements.scroller.scrollTop=scroll;
   restorePDFScrollAnchor(elements,anchor);
   elements.count.textContent=prepared.pageCount+' '+(prepared.pageCount===1?'page':'pages');
   elements.empty.classList.add('hidden');
   prepared.mount?.({...elements,onError:error=>{elements.count.textContent=String(error?.message||error)}});
+}
+
+/** Retain a compiled view for another project without leaving its observer
+ * connected to the active tab's viewport. Its page shells remain reusable. */
+export function parkPDFView(view,elements){
+  const position={anchor:capturePDFScrollAnchor(elements),top:elements.scroller.scrollTop,
+    left:elements.scroller.scrollLeft};
+  view.unmount();
+  elements.pages.replaceChildren();
+  return position;
+}
+
+export function returnPDFView(view,elements,position){
+  publishPDFView(view,elements);
+  elements.scroller.scrollLeft=position.left;
+  elements.scroller.scrollTop=position.top;
+  restorePDFScrollAnchor(elements,position.anchor);
 }

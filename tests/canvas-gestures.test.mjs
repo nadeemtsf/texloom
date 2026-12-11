@@ -85,6 +85,130 @@ test('zoom and free movement preserve PDF-point deltas',async()=>{
 test('stale and reading surfaces do not start a drag',()=>{
  for(const options of [{mode:'read'},{revision:1}]){const t=setup(options);t.c.drag(t.event,t.frame,t.selection);assert.equal(t.frame.events.size,0);assert.equal(t.frame.capture,undefined);assert.equal(t.operations.length,0);}
 });
+
+test('Ctrl-click on a typeset line routes to source navigation without creating an edit',()=>{
+ const t=setup({mode:'inline',scale:2}),shell=new Element();
+ shell.append=()=>{};
+ shell.getBoundingClientRect=()=>({left:30});
+ const line={text:'Typeset text',x:20,y:60,width:100,height:12};
+ const page={shell,lines:[line],number:2};
+ const navigations=[],edits=[];
+ t.c.revealSource=(...args)=>navigations.push(args);
+ t.c.inlineEdit=(...args)=>edits.push(args);
+ t.c.bindPage(t.c.view,page);
+ const hit=t.generated[0];
+ hit.onclick({...t.event,clientX:68,ctrlKey:true});
+ assert.deepEqual(navigations,[[line,page,20]]);
+ assert.equal(edits.length,0);
+ hit.onclick({...t.event,clientX:150});
+ assert.deepEqual(edits,[[line,page,60,{extend:undefined}]]);
+ assert.equal(navigations.length,1);
+});
+
+test('a refused ordinary PDF line click moves focus without starting an editor or gesture',()=>{
+ const t=setup({mode:'inline'}),shell=new Element();
+ shell.append=()=>{};
+ shell.getBoundingClientRect=()=>({left:0,top:0});
+ const line={text:'Repeated source',x:20,y:60,width:100,height:12};
+ const page={shell,lines:[line],number:3};
+ const navigations=[];
+ t.c.revealSource=(...args)=>navigations.push(args);
+ t.c.inlineEdit=()=>undefined;
+ t.c.bindPage(t.c.view,page);
+ const hit=t.generated[0],down={...t.event,pointerType:'mouse',clientX:30};
+ hit.onpointerdown(down);
+ assert.deepEqual(hit.focused,{preventScroll:true});
+ assert.equal(hit.capture,undefined);
+ assert.equal(t.c.cancelGesture,null);
+ assert.deepEqual(navigations,[]);
+
+ for(const modifier of ['ctrlKey','metaKey','shiftKey','altKey']){
+   hit.focused=undefined;
+   hit.onpointerdown({...down,[modifier]:true});
+   assert.equal(hit.focused,undefined);
+ }
+ hit.onclick({...down,detail:1,ctrlKey:true});
+ assert.deepEqual(navigations,[[line,page,30]]);
+});
+
+test('dragging PDF text uses document coordinates, keeps the anchor and suppresses the release click',()=>{
+ const t=setup({mode:'inline',scale:2}),shell=new Element();
+ shell.append=()=>{};
+ shell.getBoundingClientRect=()=>({left:30,top:50});
+ const line={text:'First row',x:20,y:60,width:100,height:12};
+ const page={shell,lines:[line],number:2};
+ const starts=[],ends=[];
+ t.c.inlineEdit=(...args)=>{starts.push(args);return (x,y)=>{ends.push([x,y]);return true}};
+ t.c.bindPage(t.c.view,page);
+ const hit=t.generated[0];
+ const down={...t.event,pointerType:'mouse',clientX:72,clientY:174,shiftKey:true};
+ hit.onpointerdown(down);
+ assert.equal(hit.capture,down.pointerId);
+ assert.deepEqual(starts,[[line,page,21,{extend:true,drag:true}]]);
+ shell.events.get('pointermove')({...down,clientX:73});
+ assert.equal(ends.length,0);
+ shell.events.get('pointermove')({...down,clientX:150,clientY:216});
+ shell.events.get('pointerup')({...down,clientX:170,clientY:220});
+ hit.onclick({...down,detail:1,clientX:170,clientY:220});
+ assert.deepEqual(ends,[[60,83],[70,85]]);
+ assert.equal(starts.length,1);
+ assert.equal(shell.events.size,1);
+ assert.equal(t.c.cancelGesture,null);
+});
+
+test('a native double-click selects a word only after two unmodified stationary mouse clicks',()=>{
+ const t=setup({mode:'inline',scale:2}),shell=new Element();
+ shell.append=()=>{};
+ shell.getBoundingClientRect=()=>({left:30,top:50});
+ const line={text:'First row',x:20,y:60,width:100,height:12};
+ const page={shell,lines:[line],number:2};
+ const edits=[],moves=[],objectEdits=[];
+ t.c.inlineEdit=(...args)=>{edits.push(args);return (x,y)=>{moves.push([x,y]);return true}};
+ t.c.selectHits=(...args)=>objectEdits.push(args);
+ t.c.bindPage(t.c.view,page);
+ const hit=t.generated[0],down={...t.event,pointerType:'mouse',clientX:90,clientY:180};
+ const click=(event=down,release=event)=>{
+   hit.onpointerdown(event);
+   shell.events.get('pointerup')?.(release);
+ };
+ click();click({...down,clientX:92});
+ hit.ondblclick({...down,clientX:92});
+ assert.deepEqual(edits.splice(0),[
+   [line,page,30,{extend:undefined,drag:true}],
+   [line,page,31,{extend:undefined,drag:true}],
+   [line,page,31,{word:true}],
+ ]);
+ for(const modifier of ['shiftKey','ctrlKey','metaKey','altKey']){
+   click({...down,[modifier]:true});click();
+   hit.ondblclick(down);
+ }
+ click(down,{...down,ctrlKey:true});click();
+ hit.ondblclick(down);
+ click(down,{...down,clientX:130});click();
+ hit.ondblclick(down);
+ assert.equal(edits.some(args=>args[3].word),false);
+ assert.deepEqual(moves,[[50,65]]);
+ t.state.mode='select';
+ hit.ondblclick(down);
+ assert.deepEqual(objectEdits,[[[line],2,true]]);
+});
+
+test('a removed PDF page cancels its held text selection',()=>{
+ const t=setup({mode:'inline'}),shell=new Element();
+ shell.append=()=>{};
+ shell.querySelectorAll=()=>[];
+ shell.getBoundingClientRect=()=>({left:0,top:0});
+ const line={text:'First row',x:20,y:60,width:100,height:12};
+ const page={shell,lines:[line],number:1};
+ t.c.inlineEdit=()=>()=>true;
+ t.c.bindPage(t.c.view,page);
+ const hit=t.generated[0];
+ hit.onpointerdown({...t.event,pointerType:'mouse'});
+ assert.equal(shell.events.size,5);
+ t.c.unbindPage(shell);
+ assert.equal(shell.events.size,0);
+ assert.equal(t.c.cancelGesture,null);
+});
 test('selecting the verified movable object restores keyboard focus after a PDF publication',()=>{
  const t=setup(),object={id:'text-current',kind:'object',page:1};
  t.c.view.result.objects=[object];t.c.view.objects=new Map([[object.id,{page:1,instances:1,pages:new Set([1])}]]);t.c.view.pages=[{number:1}];
@@ -124,4 +248,31 @@ test('rebinding reused PDF page shells removes old hits and pointer handlers',()
  t.generated.length=0;t.c.bind(view);oldHandler=shell.events.get('pointerdown');
  t.c.bind(view);assert.notEqual(shell.events.get('pointerdown'),oldHandler);assert.equal(hits.length,1);assert.equal(removed,1);
  t.c.destroy();assert.equal(shell.events.has('pointerdown'),false);assert.equal(hits.length,0);
+});
+
+test('a drop at an independent neighbor is routed to reorder and Alt keeps free movement',async()=>{
+ const t=setup();
+ const selected={x:20,y:50,width:100,height:10},neighbor={x:20,y:80,width:100,height:10};
+ const shell={append(){},getBoundingClientRect:()=>({left:0,top:0})};
+ const reorders=[];
+ t.c.reorder=async(...args)=>reorders.push(args);
+ Object.assign(t.selection,{unitKind:'paragraph',baselineLines:[selected]});
+ t.c.view.pages=[{shell,number:1,lines:[selected,neighbor]}];
+ for(const altKey of [false,true]){
+  t.c.drag(t.event,t.frame,t.selection);
+  t.frame.events.get('pointermove')({pointerId:7,clientX:35,clientY:94,altKey});
+  assert.equal(reorders.length,0);
+  if(!altKey){
+   assert.equal(t.generated[0].className,'paragraph-drop-line');
+   assert.equal(t.generated[0].textContent,undefined);
+   assert.equal(t.generated[0].style.top,'94px');
+  }
+  await t.frame.events.get('pointerup')({pointerId:7,clientX:35,clientY:94,altKey});
+  if(!altKey){
+   assert.deepEqual(reorders.pop(),[t.selection,{line:neighbor,before:false,y:94}]);
+   assert.equal(t.operations.length,0);
+   assert.equal(t.generated[0].removed,true);
+  }
+ }
+ assert.equal(t.operations.length,1);
 });

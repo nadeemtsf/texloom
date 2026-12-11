@@ -1,6 +1,6 @@
 //! Source-preserving text objects and deliberately conservative selection units.
 use std::{collections::HashSet, ops::Range};
-use super::{argument, blocks, command, comment_end, document_bounds, has_package, number, skip_literal, skip_space, validate_fragment, Result};
+use super::{argument, command, comment_end, document_bounds, has_package, number, skip_literal, skip_space, validate_fragment, Result};
 
 #[derive(Clone, Debug)]
 pub struct TextObject {
@@ -22,7 +22,7 @@ pub struct SourceUnit {
     pub content: String,
 }
 
-fn valid_id(id: &str) -> bool {
+pub(super) fn valid_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 64 && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
 }
 
@@ -59,7 +59,7 @@ pub fn text_objects(source: &str) -> Result<Vec<TextObject>> {
     Ok(objects)
 }
 
-fn simple_definitions(source: &str) -> Vec<(String, String)> {
+pub(crate) fn simple_definitions(source: &str) -> Vec<(String, String)> {
     let mut found = Vec::new();
     let limit = document_bounds(source).map(|(end, _, _)| end).unwrap_or(0);
     let mut i = 0;
@@ -85,6 +85,17 @@ fn simple_definitions(source: &str) -> Vec<(String, String)> {
 /// Movable text excludes operations with external state, annotations or page scope.
 pub fn validate_movable_text(fragment: &str, document: &str) -> Result<()> {
     validate_fragment(fragment)?;
+    let mut normalized = std::borrow::Cow::Borrowed(fragment);
+    for raw in line_ranges(fragment).into_iter().rev() {
+        let row = &fragment[raw.clone()];
+        let end = break_start(row).unwrap_or_else(|| visible_line_end(row));
+        let range = trim_range(fragment, raw.start..raw.start + end);
+        if let Some(position) = standard_text_position(&fragment[range.clone()]) {
+            let content = &fragment[range.start + position.content.start..range.start + position.content.end];
+            normalized.to_mut().replace_range(range, content);
+        }
+    }
+    let fragment = normalized.as_ref();
     let definitions = simple_definitions(document);
     fn inspect(s: &str, definitions: &[(String, String)], chain: &mut Vec<String>) -> Result<()> {
         let mut i = 0;
@@ -95,11 +106,11 @@ pub fn validate_movable_text(fragment: &str, document: &str) -> Result<()> {
                 b'\\' => {
                     let (cmd, end) = command(s, i);
                     if skip_literal(s, cmd, end).is_some() { return Err("Literal/code environments cannot be moved as ordinary text".into()); }
-                    if ["\\begin", "\\end", "\\section", "\\subsection", "\\chapter", "\\part", "\\caption", "\\label", "\\ref", "\\pageref", "\\cite", "\\href", "\\url", "\\hyperlink", "\\hyperref", "\\footnote", "\\marginpar", "\\includegraphics", "\\newcommand", "\\renewcommand", "\\def", "\\gdef", "\\write", "\\special", "\\TexloomObject", "\\StudioBlock", "\\enlargethispage", "\\vspace", "\\hspace", "\\fontsize", "\\selectfont", "\\color", "\\bfseries", "\\itshape", "\\centering", "\\raggedright", "\\input", "\\include", "\\usepackage", "\\documentclass"].contains(&cmd) {
+                    if ["\\begin", "\\end", "\\section", "\\subsection", "\\chapter", "\\part", "\\caption", "\\label", "\\ref", "\\pageref", "\\cite", "\\href", "\\url", "\\hyperlink", "\\hyperref", "\\footnote", "\\marginpar", "\\includegraphics", "\\newcommand", "\\renewcommand", "\\def", "\\gdef", "\\write", "\\special", "\\TexloomObject", "\\enlargethispage", "\\vspace", "\\hspace", "\\fontsize", "\\selectfont", "\\color", "\\bfseries", "\\itshape", "\\centering", "\\raggedright", "\\input", "\\include", "\\usepackage", "\\documentclass"].contains(&cmd) {
                         return Err(format!("{cmd} needs source editing or a dedicated layout adapter"));
                     }
-                    let basic = ["\\textbf", "\\textit", "\\textsl", "\\textsc", "\\textsf", "\\textrm", "\\texttt", "\\emph", "\\underline", "\\textcolor", "\\mbox", "\\par", "\\\\", "\\%", "\\&", "\\$", "\\#", "\\_", "\\{", "\\}", "\\ ", "\\,", "\\;", "\\:", "\\!", "\\-", "\\'", "\\\"", "\\`", "\\^", "\\~", "\\c", "\\v", "\\H", "\\u", "\\b", "\\d", "\\r", "\\oe", "\\OE", "\\ae", "\\AE", "\\ss", "\\o", "\\O", "\\textbackslash", "\\textasciitilde", "\\textasciicircum", "\\LaTeX", "\\TeX", "\\ldots", "\\dots"];
-                    if !basic.contains(&cmd) {
+                    let basic = ["\\textbf", "\\textit", "\\textsl", "\\textsc", "\\textsf", "\\textrm", "\\texttt", "\\emph", "\\underline", "\\textcolor", "\\mbox", "\\par", "\\\\", "\\%", "\\&", "\\$", "\\#", "\\_", "\\{", "\\}", "\\ ", "\\,", "\\;", "\\:", "\\!", "\\-", "\\'", "\\\"", "\\`", "\\^", "\\~", "\\c", "\\v", "\\H", "\\u", "\\b", "\\d", "\\r", "\\oe", "\\OE", "\\ae", "\\AE", "\\ss", "\\o", "\\O", "\\LaTeX", "\\TeX", "\\ldots", "\\dots"];
+                    if !basic.contains(&cmd) && crate::explicit_text_symbol(cmd).is_none() {
                         let body = definitions.iter().rev().find(|(name, _)| name == cmd).map(|(_, text)| text)
                             .ok_or_else(|| format!("The effect of {cmd} is unknown. Edit this selection in the source editor."))?;
                         if chain.len() >= 8 || chain.iter().any(|name| name == cmd) { return Err("Recursive text macros cannot be moved safely".into()); }
@@ -164,8 +175,13 @@ fn break_start(line: &str) -> Option<usize> {
 
 fn boundary(line: &str) -> bool {
     let text = line.trim_start();
-    if text.starts_with('\\') && super::page_flow_command(command(text, 0).0) { return true; }
-    text.is_empty() || text.starts_with('%') || ["\\begin", "\\end", "\\section", "\\subsection", "\\chapter", "\\enlargethispage", "\\vspace", "\\noindent", "\\TexloomObject", "\\StudioBlock"].iter().any(|prefix| text.starts_with(prefix))
+    if text.starts_with('\\') {
+        let (name, _) = command(text, 0);
+        if super::page_flow_command(name) || matches!(name, "\\part" | "\\subsubsection" | "\\label" | "\\par") {
+            return true;
+        }
+    }
+    text.is_empty() || text.starts_with('%') || ["\\begin", "\\end", "\\section", "\\subsection", "\\chapter", "\\enlargethispage", "\\vspace", "\\noindent", "\\TexloomObject"].iter().any(|prefix| text.starts_with(prefix))
 }
 
 pub fn resolve_text_unit(source: &str, line: usize) -> Result<SourceUnit> {
@@ -180,7 +196,7 @@ pub fn resolve_text_unit_in_document(source: &str, line: usize, document: &str) 
     if let Ok((_, body, end)) = document_bounds(source) {
         if lines[index].start < body || lines[index].end > end { return Err("Generated text or macro definitions in the preamble cannot be moved here".into()); }
     }
-    if blocks(source).iter().any(|block| block.range.contains(&lines[index].start)) || text_objects(source)?.iter().any(|object| object.range.contains(&lines[index].start)) {
+    if text_objects(source)?.iter().any(|object| object.range.contains(&lines[index].start)) {
         return Err("Select the existing object's frame to edit it".into());
     }
     let forced = break_start(raw);
@@ -195,6 +211,8 @@ pub fn resolve_text_unit_in_document(source: &str, line: usize, document: &str) 
         while last + 1 < lines.len() && !boundary(&source[lines[last + 1].clone()]) && break_start(&source[lines[last].clone()]).is_none() { last += 1; }
         (first, last, trim_range(source, lines[first].start..lines[last].end), "paragraph")
     };
+    let range = standard_text_position(&source[range.clone()])
+        .map_or(range.clone(), |position| range.start + position.content.start..range.start + position.content.end);
     if range.is_empty() { return Err("There is no editable text at this source location".into()); }
     let content = source[range.clone()].to_string();
     validate_movable_text(&content, document)?;
@@ -209,6 +227,13 @@ pub fn combine_text_units_in_document(source: &str, units: &[SourceUnit], docume
     let mut units = units.to_vec();
     units.sort_by_key(|u| u.range.start);
     units.dedup_by(|a, b| a.range == b.range);
+    if units.len() > 1 {
+        for unit in &mut units {
+            if let Some((wrapper, _)) = source_line_position(source, &unit.range) {
+                unit.range = wrapper;
+            }
+        }
+    }
     let first = units.first().ok_or("Select at least one text line")?;
     let last = units.last().unwrap();
     for pair in units.windows(2) {
@@ -228,6 +253,108 @@ pub fn combine_text_units_in_document(source: &str, units: &[SourceUnit], docume
     validate_movable_text(&content, document)?;
     Ok(SourceUnit { range, first_line: first.first_line, last_line: last.last_line,
         kind: if units.len() > 1 { "group" } else { first.kind }, content })
+}
+
+struct StandardTextPosition {
+    content: Range<usize>,
+    dx: f64,
+    dy: f64,
+}
+
+// Recognize only the exact balanced form emitted by position_text_range.
+// Other raisebox constructions retain their own source semantics.
+fn standard_text_position(source: &str) -> Option<StandardTextPosition> {
+    let offset = source.strip_prefix("\\raisebox{")?;
+    let (lift, rest) = offset.split_once("bp}[\\height][\\depth]{\\kern")?;
+    let (shift, rest) = rest.split_once("bp\\relax ")?;
+    let (content, back) = rest.rsplit_once("\\kern")?;
+    let back = back.strip_suffix("bp\\relax}")?;
+    let dx = shift.parse::<f64>().ok()?;
+    let dy = -lift.parse::<f64>().ok()?;
+    if number(dx, false).ok()?.as_str() != shift
+        || number(-dy, false).ok()?.as_str() != lift
+        || number(-dx, false).ok()?.as_str() != back
+    {
+        return None;
+    }
+    let start = source.len() - rest.len();
+    Some(StandardTextPosition { content: start..start + content.len(), dx, dy })
+}
+
+fn source_line_position(source: &str, range: &Range<usize>) -> Option<(Range<usize>, StandardTextPosition)> {
+    let first = source[..range.start].rfind('\n').map_or(0, |index| index + 1);
+    let last = source[range.end..].find('\n').map_or(source.len(), |index| range.end + index);
+    let raw_line = &source[first..last];
+    let text_end = break_start(raw_line).unwrap_or_else(|| visible_line_end(raw_line));
+    let line = trim_range(source, first..first + text_end);
+    standard_text_position(&source[line.clone()])
+        .filter(|position| line.start + position.content.start == range.start
+            && line.start + position.content.end == range.end)
+        .map(|position| (line, position))
+}
+
+/// Move adjacent explicit lines independently so TeX keeps the original breaks.
+pub fn position_text_group(
+    source: &str, range: Range<usize>, dx: f64, dy: f64, document: &str,
+) -> Result<(String, Range<usize>, f64, f64)> {
+    let fragment = source.get(range.clone()).ok_or("Invalid group selection")?;
+    let segments = forced_segments(fragment)?;
+    if !(2..=16).contains(&segments.len()) || segments.iter().any(|(line, _)| line.is_empty()) {
+        return Err("Free dragging a group requires adjacent explicit LaTeX line breaks".into());
+    }
+    let mut updated = source.to_owned();
+    let mut applied = None;
+    for (line, _) in segments.into_iter().rev() {
+        let line = range.start + line.start..range.start + line.end;
+        let inner = standard_text_position(&source[line.clone()]).map_or(line.clone(), |position| {
+            line.start + position.content.start..line.start + position.content.end
+        });
+        let (candidate, _, step_x, step_y) = position_text_range(&updated, inner, dx, dy, document)?;
+        if applied.is_some_and(|(x, y): (f64, f64)| (x - step_x).abs() > 0.00001 || (y - step_y).abs() > 0.00001) {
+            return Err("The selected lines cannot move by the same offset".into());
+        }
+        applied = Some((step_x, step_y));
+        updated = candidate;
+    }
+    let end = updated.len() - (source.len() - range.end);
+    let (step_x, step_y) = applied.ok_or("Empty group")?;
+    Ok((updated, range.start..end, step_x, step_y))
+}
+
+/// Use a LaTeX box whose width and height/depth match the original text.
+/// The caller must prove those dimensions and the rendered translation.
+pub fn position_text_range(
+    source: &str, range: Range<usize>, dx: f64, dy: f64, document: &str,
+) -> Result<(String, Range<usize>, f64, f64)> {
+    let content = source.get(range.clone()).ok_or("Invalid source selection")?;
+    if content.is_empty() || content.contains(['\r', '\n']) || visible_line_end(content) != content.len() || content.contains("\\\\") || content.contains("\\par") {
+        return Err("Free dragging supports one complete text line at a time".into());
+    }
+    validate_movable_text(content, document)?;
+    let existing = source_line_position(source, &range);
+    let (replace, old_dx, old_dy) = match existing {
+        Some((line, position)) => (line, position.dx, position.dy),
+        None => (range, 0.0, 0.0),
+    };
+    let round_offset = |value: f64| {
+        let rounded = (value * 100.0).round() / 100.0;
+        if rounded == 0.0 { 0.0 } else { rounded }
+    };
+    let target_dx = round_offset(old_dx + dx);
+    let target_dy = round_offset(old_dy + dy);
+    if target_dx == 0.0 && target_dy == 0.0 {
+        let start = replace.start;
+        let mut updated = source.to_owned();
+        updated.replace_range(replace, content);
+        return Ok((updated, start..start + content.len(), -old_dx, -old_dy));
+    }
+    let prefix = format!("\\raisebox{{{}bp}}[\\height][\\depth]{{\\kern{}bp\\relax ",
+        number(-target_dy, false)?, number(target_dx, false)?);
+    let suffix = format!("\\kern{}bp\\relax}}", number(-target_dx, false)?);
+    let start = replace.start + prefix.len();
+    let mut updated = source.to_owned();
+    updated.replace_range(replace, &format!("{prefix}{content}{suffix}"));
+    Ok((updated, start..start + content.len(), target_dx - old_dx, target_dy - old_dy))
 }
 
 pub fn ensure_objects_package(source: &str) -> Result<String> {
@@ -350,6 +477,41 @@ pub fn replace_plain_text(fragment: &str, value: &str, document: &str) -> Result
 mod tests {
     use super::*;
     const DOC: &str = "\\documentclass{article}\n\\newcommand{\\Person}{Dr. Example}\n\\begin{document}\nFirst paragraph.\nIt wraps over source lines.\n\n\\begin{minipage}{\\linewidth}\nBest regards,\\\\[10mm]\n\\textbf{\\Person}\\\\[2pt]\nExample Department\\\\[2pt]\nExample University\n\\end{minipage}\n\nFollowing paragraph.\n\\end{document}";
+    #[test]
+    fn repeat_positioning_preserves_forced_breaks_comments_and_original_bytes() {
+        let source = "\\begin{document}\r\n\\textbf{Name}\\\\[2pt] % Keep this\r\nDepartment\r\n\\end{document}\r\n";
+        let original = resolve_text_unit(source, 2).unwrap();
+        let (moved, range, dx, dy) = position_text_range(source, original.range, 3.126, -4.5, source).unwrap();
+        assert_eq!((dx, dy), (3.13, -4.5));
+        assert_eq!(
+            moved,
+            source.replace("\\textbf{Name}", "\\raisebox{4.5bp}[\\height][\\depth]{\\kern3.13bp\\relax \\textbf{Name}\\kern-3.13bp\\relax}"),
+        );
+        assert_eq!(resolve_text_unit(&moved, 2).unwrap().range, range);
+        let (restored, _, _, _) = position_text_range(&moved, range, -3.13, 4.5, &moved).unwrap();
+        assert_eq!(restored, source);
+    }
+
+    #[test]
+    fn positioning_refuses_multi_line_ranges_and_nonfinite_offsets() {
+        let source = "First\nSecond";
+        assert!(position_text_range(source, 0..source.len(), 10.0, 0.0, source).is_err());
+        assert!(position_text_range(source, 0..5, f64::INFINITY, 0.0, source).is_err());
+    }
+
+    #[test]
+    fn explicit_line_group_preserves_breaks_and_can_be_moved_again() {
+        let source = "Opening.\\\\[2pt]\r\nSecond.\r\n";
+        let range = 0..source.trim_end().len();
+        let (moved, span, _, _) = position_text_group(source, range, 6.0, 12.0, source).unwrap();
+        let units = [resolve_text_unit(&moved, 1).unwrap(), resolve_text_unit(&moved, 2).unwrap()];
+        assert_eq!(combine_text_units(&moved, &units).unwrap().range, span);
+        assert!(moved.contains("\\\\[2pt]\r\n"));
+        let (restored, _, _, _) = position_text_group(&moved, span, -6.0, -12.0, &moved).unwrap();
+        assert_eq!(restored, source);
+        assert!(position_text_group("wrapped\ntext", 0..12, 1.0, 2.0, source).is_err());
+    }
+
     #[test] fn soft_wrapped_prose_is_one_unit() { let u = resolve_text_unit(DOC, 5).unwrap(); assert_eq!(u.kind,"paragraph"); assert_eq!((u.first_line,u.last_line),(4,5)); }
     #[test] fn page_breaks_bound_adjacent_paragraphs_without_becoming_movable_content() {
         for page_break in ["\\newpage", "\\clearpage", "\\cleardoublepage", "\\pagebreak", "\\pagebreak[2]", "\\nopagebreak[4]"] {
@@ -364,6 +526,17 @@ mod tests {
         }
         let inline = "\\documentclass{article}\n\\begin{document}\nText.\\newpage\nAfter.\n\\end{document}";
         assert!(resolve_text_unit(inline, 3).is_err(), "inline structural content must still refuse");
+    }
+    #[test]
+    fn standalone_structure_stays_outside_adjacent_text_selections() {
+        for structure in [r"\part{Title}", r"\subsubsection*{Title}", r"\label{sec:title}", r"\par"] {
+            let source = format!("\\documentclass{{report}}\n\\begin{{document}}\nBefore.\n{structure}\nAfter.\n\\end{{document}}");
+            let before = resolve_text_unit(&source, 3).unwrap();
+            let after = resolve_text_unit(&source, 5).unwrap();
+            assert_eq!(before.content, "Before.");
+            assert_eq!(after.content, "After.");
+            assert!(resolve_text_unit(&source, 4).is_err());
+        }
     }
     #[test] fn signature_line_keeps_its_break_outside() { let u = resolve_text_unit(DOC,9).unwrap(); assert_eq!(u.content,"\\textbf{\\Person}"); assert_eq!(u.kind,"line"); }
     #[test] fn last_signature_line_is_independent() { assert_eq!(resolve_text_unit(DOC,11).unwrap().content,"Example University"); }
