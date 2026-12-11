@@ -14,6 +14,13 @@ use std::{
 };
 
 const MAX_PDF_BYTES: u64 = 60 * 1024 * 1024;
+const MIKTEX_MAKETFM_AUTOINSTALL: &str = "MIKTEX_MIKTEXMAKETFM_MPM_AUTOINSTALL";
+
+/// Keep MiKTeX's font-metric helper from prompting to install packages.
+/// The engine's `--disable-installer` flag does not suppress this helper's prompt.
+pub fn disable_miktex_font_package_installation(environment: &mut BTreeMap<String, String>) {
+    environment.insert(MIKTEX_MAKETFM_AUTOINSTALL.into(), "f".into());
+}
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -103,10 +110,14 @@ struct CompilerProfile {
 }
 
 fn probe_environment(environment: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    // These values are constructed from the fresh snapshot directory on each
-    // build. They affect compilation but don't identify the engine version.
+    // Snapshot paths and the font helper policy affect compilation after the version probe.
     environment.iter()
-        .filter(|(key, _)| !matches!(key.as_str(), "TEXMFOUTPUT" | "BIBINPUTS" | "BSTINPUTS"))
+        .filter(|(key, _)| {
+            !matches!(
+                key.as_str(),
+                "TEXMFOUTPUT" | "BIBINPUTS" | "BSTINPUTS" | MIKTEX_MAKETFM_AUTOINSTALL
+            )
+        })
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect()
 }
@@ -304,6 +315,8 @@ fn build_inner(
     .into();
     if miktex {
         args.push("--disable-installer".into());
+        disable_miktex_font_package_installation(&mut environment);
+        receipt.environment = environment.clone();
     }
     args.push(request.main.into());
     receipt.arguments = args.clone();
@@ -690,7 +703,9 @@ mod tests {
         let c = profile_receipt("a", "lualatex");
         for receipt in [&a, &b, &c] {
             assert!(profiles.take(receipt).is_none());
-            profiles.remember(receipt, true, "runtime".into());
+            let mut compiled = receipt.clone();
+            disable_miktex_font_package_installation(&mut compiled.environment);
+            profiles.remember(&compiled, true, "runtime".into());
         }
         assert!(profiles.take(&a).is_some());
         assert!(profiles.take(&a).is_none());

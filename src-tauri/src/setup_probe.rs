@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 use texloom_build::{
+    engine::disable_miktex_font_package_installation,
     process::{self, CommandSpec},
     scheduler::Cancellation,
 };
@@ -58,14 +59,14 @@ fn check_compilers(compilers: &[PathBuf], source: &str, install_packages: bool) 
 }
 
 fn compile_sample(compiler: &Path, directory: &Path, install_packages: bool) -> bool {
-    let run = |arguments: &[&str], seconds| {
+    let run = |arguments: &[&str], environment: &BTreeMap<String, String>, seconds| {
         let args: Vec<_> = arguments.iter().map(|arg| (*arg).into()).collect();
         process::run(
             &CommandSpec {
                 program: compiler,
                 args: &args,
                 directory,
-                env: &BTreeMap::new(),
+                env: environment,
                 timeout: Some(seconds),
                 memory_bytes: 2 * 1024 * 1024 * 1024,
             },
@@ -73,7 +74,10 @@ fn compile_sample(compiler: &Path, directory: &Path, install_packages: bool) -> 
         )
         .ok()
     };
-    let Some(version) = run(&["--version"], Duration::from_secs(5)).filter(|result| result.success) else {
+    let mut environment = BTreeMap::new();
+    let Some(version) = run(&["--version"], &environment, Duration::from_secs(5))
+        .filter(|result| result.success)
+    else {
         return false;
     };
     let banner = version.text.to_ascii_lowercase();
@@ -87,6 +91,7 @@ fn compile_sample(compiler: &Path, directory: &Path, install_packages: bool) -> 
         arguments.push(if install_packages {
             "--enable-installer"
         } else {
+            disable_miktex_font_package_installation(&mut environment);
             "--disable-installer"
         });
     } else if !banner.contains("tex live") {
@@ -107,7 +112,7 @@ fn compile_sample(compiler: &Path, directory: &Path, install_packages: bool) -> 
         let Some(remaining) = deadline.checked_duration_since(Instant::now()).filter(|time| !time.is_zero()) else {
             return false;
         };
-        let Some(result) = run(&arguments, remaining) else {
+        let Some(result) = run(&arguments, &environment, remaining) else {
             return false;
         };
         if result.success {
