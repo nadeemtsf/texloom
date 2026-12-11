@@ -418,6 +418,90 @@ fn first_text_target_page(view: &Inspection) -> Option<usize> {
     view.glyphs.iter().filter(|glyph| glyph.target).map(|glyph| glyph.page).min()
 }
 
+/// Compare visible pages rendered by the same inspector, ignoring row padding.
+pub fn same_raster_appearance(before: &Inspection, after: &Inspection) -> Result<bool> {
+    validate(before)?;
+    validate(after)?;
+    Ok(before.rasters.len() == after.rasters.len()
+        && before.rasters.iter().zip(&after.rasters).all(|(old, new)| {
+            old.width == new.width
+                && old.height == new.height
+                && old.channels == new.channels
+                && old.scale == new.scale
+                && visible_rows_match(old, new)
+        }))
+}
+
+fn visible_rows_match(old: &Raster, new: &Raster) -> bool {
+    let row_bytes = old.width * old.channels;
+    old.pixels
+        .chunks_exact(old.stride)
+        .zip(new.pixels.chunks_exact(new.stride))
+        .all(|(old_row, new_row)| old_row[..row_bytes] == new_row[..row_bytes])
+}
+
+/// Reordering may translate a paragraph vertically on its original page.
+/// A paragraph entering or leaving the heading's first slot can reflow if its
+/// first glyph changes indentation. The caller must check that the two
+/// paragraphs exchanging that slot have opposite indentation changes.
+pub fn verify_reordered_glyph_geometry(
+    before: &Inspection,
+    after: &Inspection,
+    changes_heading_slot: bool,
+) -> Result<f64> {
+    let mut old = before.glyphs.iter().filter(|glyph| glyph.target).peekable();
+    let mut new = after.glyphs.iter().filter(|glyph| glyph.target).peekable();
+    let baseline = old.peek().ok_or("Missing original reorder glyphs")?;
+    let candidate = new.peek().ok_or("Missing candidate reorder glyphs")?;
+    let vertical_shift = candidate.bounds.y - baseline.bounds.y;
+    let indent_shift = candidate.bounds.x - baseline.bounds.x;
+    let allows_reflow = changes_heading_slot && indent_shift.abs() > NEIGHBOR_TOLERANCE;
+
+    for original in old {
+        let candidate = new.next().ok_or("Reordering omitted a marked glyph")?;
+        let geometry_matches = if allows_reflow {
+            (original.bounds.width - candidate.bounds.width).abs() <= NEIGHBOR_TOLERANCE
+                && (original.bounds.height - candidate.bounds.height).abs() <= NEIGHBOR_TOLERANCE
+        } else {
+            original.bounds.translated(0.0, vertical_shift).near(candidate.bounds, NEIGHBOR_TOLERANCE)
+        };
+        require(
+            original.page == candidate.page && geometry_matches,
+            "Reordering changed the marked paragraph layout",
+        )?;
+    }
+    require(new.next().is_none(), "Reordering added a marked glyph")?;
+    Ok(indent_shift)
+}
+
+pub fn verify_reordered_heading_indents(leaving: f64, entering: f64) -> Result<()> {
+    require(
+        leaving >= -NEIGHBOR_TOLERANCE
+            && entering <= NEIGHBOR_TOLERANCE
+            && (leaving + entering).abs() <= NEIGHBOR_TOLERANCE,
+        "The exchanged heading paragraphs disagree on indentation",
+    )
+}
+
+/// A same-page reorder permits paint changes only on the selected page.
+pub fn compare_outside_reorder_page(before: &Inspection, after: &Inspection, target_page: usize) -> Result<()> {
+    validate(before)?;
+    validate(after)?;
+    require(
+        before.rasters.len() == after.rasters.len() && target_page < before.rasters.len(),
+        "Reordering changed the PDF page count",
+    )?;
+    for (page, (old, new)) in before.rasters.iter().zip(&after.rasters).enumerate() {
+        if page != target_page {
+            require(
+                old.same_format(new) && visible_rows_match(old, new),
+                "Reordering changed the appearance of an unrelated PDF page",
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn compare_earlier_rasters(a: &Inspection, b: &Inspection, prefix: usize) -> Result<()> {
     if prefix == 0 {
         return Ok(());
@@ -427,10 +511,8 @@ fn compare_earlier_rasters(a: &Inspection, b: &Inspection, prefix: usize) -> Res
     let old_pages = a.rasters.get(..prefix).ok_or("Missing original earlier-page raster")?;
     let new_pages = b.rasters.get(..prefix).ok_or("Missing candidate earlier-page raster")?;
     for (old, new) in old_pages.iter().zip(new_pages) {
-        let row_bytes = old.width * old.channels;
         require(
-            old.same_format(new) && old.pixels.chunks_exact(old.stride).zip(new.pixels.chunks_exact(new.stride))
-                .all(|(old_row, new_row)| old_row[..row_bytes] == new_row[..row_bytes]),
+            old.same_format(new) && visible_rows_match(old, new),
             "Text reflow changed raster appearance on an earlier page",
         )?;
     }

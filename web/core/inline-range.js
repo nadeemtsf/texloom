@@ -124,6 +124,33 @@ export function currentRangeCaret(index,{entry,offset,row,affinity}){
   return null;
 }
 
+function bidiEdgeCluster(row,offset,affinity){
+  if(affinity!=='leading'&&affinity!=='trailing')return null;
+  return row?.clusters?.find(cluster=>(affinity==='leading'?cluster.start:cluster.end)===offset)??null;
+}
+
+function matchesBidiStop(row,offset,{start,end,direction,text,affinity}){
+  const cluster=bidiEdgeCluster(row,offset,affinity);
+  return cluster&&cluster.start===start&&cluster.end===end&&cluster.direction===direction&&cluster.text===text&&
+    rangeCaretStop(row,offset,affinity);
+}
+
+export function provenBidiCaret(index,point){
+  const {offset,affinity}=point;
+  const placement=affinity&&currentRangeCaret(index,point);
+  const cluster=placement&&bidiEdgeCluster(placement.row,offset,affinity);
+  if (!cluster?.text) return null;
+  const { start, end, direction, text } = cluster;
+  return { start, end, direction, text, affinity };
+}
+
+export function restoreProvenBidiCaret(index,{entry,offset},proof){
+  const rows=entry.rows.filter(row=>matchesBidiStop(row,offset,proof));
+  if(rows.length!==1)return null;
+  const point={entry,offset,row:rows[0],affinity:proof.affinity};
+  return currentRangeCaret(index,point)?point:null;
+}
+
 export function reprojectRangePoint(index,point){
   const {file,start}=point.entry;
   return reprojectRangePointInEntry(index.bySource.get(file)?.get(start),point);
@@ -135,14 +162,12 @@ export function reprojectRangePointInEntry(entry,{entry:original,offset,row:orig
       !isMappedBoundary(entry,offset))return null;
   // Affinity names an edge of an authored cluster. A match must keep that
   // cluster and its direction, even when its physical position has moved.
-  const edge=cluster=>affinity==='leading'?cluster.start:cluster.end;
   const originalCluster=affinity!=null&&original.rows.includes(originalRow)&&
-    originalRow.clusters?.find(cluster=>edge(cluster)===offset);
+    bidiEdgeCluster(originalRow,offset,affinity);
   if(affinity!=null&&(!originalCluster||!rangeCaretStop(originalRow,offset,affinity)))return null;
   const atStop=row=>{
     if(affinity==null)return row.clusters?rangeCaretStop(row,offset):row.offsets.includes(offset);
-    return row.clusters?.some(cluster=>cluster.start===originalCluster.start&&cluster.end===originalCluster.end&&
-      cluster.direction===originalCluster.direction)&&rangeCaretStop(row,offset,affinity);
+    return matchesBidiStop(row,offset,{...originalCluster,affinity});
   };
   const trailing=originalRow?.end===offset&&originalRow.start!==offset;
   const row=trailing?entry.rows.find(atStop):entry.rows.findLast(atStop);

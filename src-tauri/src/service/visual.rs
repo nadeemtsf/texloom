@@ -986,6 +986,7 @@ pub(super) struct ReorderPlan {
     pub(super) after_probe: BTreeMap<String, String>,
     pub(super) original_order: Vec<String>,
     pub(super) new_order: Vec<usize>,
+    pub(super) starts_after_heading: bool,
 }
 
 pub(super) fn plan_paragraph_reorder(request: &ObjectEditRequest) -> Result<ReorderPlan> {
@@ -1040,9 +1041,10 @@ pub(super) fn plan_paragraph_reorder_with_session(
         .map(|(index, range)| (range.clone(), names[*index].as_str())).collect();
     let before_probe = mark_text_ranges(request, source, &before_ranges, true)?;
     let after_probe = mark_text_ranges(request, &sources[&request.file], &after_ranges, true)?;
+    let starts_after_heading = projection.follows_standalone_heading(plan.original[0].start);
     Ok(ReorderPlan {
         intent: plan.intent,
-        sources, before_probe, after_probe,
+        sources, before_probe, after_probe, starts_after_heading,
         original_order: names.into_iter().map(|name| format!("Texloom_{name}")).collect(),
         new_order: plan.reordered.into_iter().map(|(index, _)| index).collect(),
     })

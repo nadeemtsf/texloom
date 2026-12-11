@@ -12,6 +12,7 @@ import type { Command, NativeInvoke, Snapshot, Sources } from './document-protoc
 export { editorText, sameSources } from './document-protocol.js';
 type Args<C extends Command> = Omit<DocumentRequests[C], 'projectId' | 'revision'>;
 type Options = { changed?: (snapshot: Snapshot) => void; failed?: (error: Error) => void };
+type HistorySnapshot = Snapshot & { visualEntryRevision?: number };
 function errorOf(value: unknown): Error { return value instanceof Error ? value : new Error(String(value)); }
 export class VisualCommitRefused extends Error {
   constructor(message: string) { super(message); this.name = 'VisualCommitRefused'; }
@@ -41,7 +42,7 @@ export class DocumentClient {
     assertSnapshot(snapshot); this.snapshot = snapshot;
     this.changed = options.changed ?? (() => {}); this.failed = options.failed ?? (() => {});
   }
-  private enqueue<C extends Command>(name: C, args: Args<C>, fatal = true, mutating = true): Promise<Snapshot> {
+  private enqueue<C extends Command>(name: C, args: Args<C>, fatal = true, mutating = true): Promise<HistorySnapshot> {
     if (name !== 'document_selection') this.queuedSelection = null;
     this.outstanding++; if (mutating) this.pending++;
     const job = this.tail.then(async () => {
@@ -63,7 +64,7 @@ export class DocumentClient {
         compiled.requestId !== this.compileSerial)) {
         throw new VisualCommitRefused('The visual candidate build is no longer current.');
       }
-      let accepted;
+      let accepted: ReturnType<typeof acceptReply>;
       try {
         accepted = acceptReply(name, request, await this.invoke(name, request), this.snapshot);
         if (candidate) assertVisualCommitSnapshot(accepted.snapshot, this.snapshot, candidate.context);
@@ -82,7 +83,8 @@ export class DocumentClient {
       if (accepted.snapshot.revision !== this.snapshot.revision) this.candidates.clear();
       this.snapshot = accepted.snapshot;
       if (accepted.sourceChanged) this.unpublished = true;
-      return this.snapshot;
+      return accepted.visualEntryRevision === undefined ? this.snapshot :
+        { ...this.snapshot, visualEntryRevision: accepted.visualEntryRevision };
     }).catch((value: unknown) => {
       const error = errorOf(value);
       if (!(error instanceof SourceIntentResolutionRequired) && (fatal || error instanceof DocumentProtocolError) && !this.error) { this.error = error; this.failed(error); }
@@ -157,7 +159,7 @@ export class DocumentClient {
     return this.enqueue('document_edit', { file, changes, group });
   }
   profile(main: string, engine: string): Promise<Snapshot> { return this.enqueue('document_profile', { main, engine }); }
-  history(redo: boolean): Promise<Snapshot> { return this.enqueue('document_history', { redo }); }
+  history(redo: boolean): Promise<HistorySnapshot> { return this.enqueue('document_history', { redo }); }
   save(): Promise<Snapshot> { return this.enqueue('save_document', {}, false); }
   retryRecovery(): Promise<Snapshot> { return this.enqueue('retry_typing_recovery', {}, false); }
   selection(file: string, anchor: number, head: number, secondary: EditorRange[] = []): Promise<Snapshot> {

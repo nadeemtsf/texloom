@@ -29,7 +29,7 @@ import { validateSelectionProbe } from './core/selection-proof.js';
 import { bidiCaretAtX, bidiRangeEdge, moveBidiCaret } from './core/bidi-geometry.js';
 import { bindBidiPage, buildInlineIndex, findBidiCandidates, findInlineFlow, findSplitBullet, insertedAtInlineChange, isRTLLine, adjacentBulletJoin } from './core/inline-text.js';
 import { InlineSurface, inlineSelectionMark } from './core/inline-surface.js';
-import { currentRangeCaret, exactPdfParagraph, exactPdfParagraphSplit, extendPlainParagraphDelete, generatedSourceUseAtRow, inlineRangeParts, literalPdfHistoryRange, moveRangeHead, moveRangeRow, moveRangeWord, planAdjacentPdfDelete, planPlainParagraphChange, planPlainParagraphDelete, rangePointAtRow, reprojectRangePoint, sourceCaretForPdfPoint, tailPdfParagraph } from './core/inline-range.js';
+import {currentRangeCaret,exactPdfParagraph,exactPdfParagraphSplit,extendPlainParagraphDelete,generatedSourceUseAtRow,inlineRangeParts,literalPdfHistoryRange,moveRangeHead,moveRangeRow,moveRangeWord,planAdjacentPdfDelete,planPlainParagraphChange,planPlainParagraphDelete,rangePointAtRow,provenBidiCaret,reprojectRangePoint,restoreProvenBidiCaret,sourceCaretForPdfPoint,tailPdfParagraph} from './core/inline-range.js';
 import { createWorkspaceInvoke } from './core/workspace-protocol.js';
 import { ProjectControls, renderProjectRecents } from './core/project-controls.js';
 import { HomeLauncher } from './core/home-launcher.js';
@@ -96,6 +96,7 @@ const state = {
   busy: false, pending: false, compileFeedback: null, previewZooming: false, zoom: 0, mode: 'inline', compileTimer: null, renderSerial: 0, renderAbort: null, dialog: null, compileApproved: false
 };
 let inlineEditContext = null, inlineTransaction = null, pdfTextRange = null, pdfHistorySelection = null;
+const pdfHistoryCarets=new WeakMap();
 let inlineSessions = new Set();
 let sourceCompositionEpoch = 0;
 const projectSessions = new ProjectSessions();
@@ -461,7 +462,7 @@ async function navigateProjectSource(client, file, line = null) {
 }
 async function cancelCompile() {
   preliminary?.clear();
-  const running = state.busy;
+  const running=state.busy,client=state.client;
   const preview = projectSessions.active?.previewJob;
   if (preview) preview.cancelled = true;
   const compositionIdentity = sessionIdentity(state);
@@ -476,7 +477,8 @@ async function cancelCompile() {
   }
   updateControls();
   if (running || preview) {
-    try { await state.client?.cancel() } catch (error) { toast(message(error)) }
+    const ownsFeedback=previewFeedbackOwner(client);
+    try{await client?.cancel()}catch(error){if(ownsFeedback()&&state.cancelRequested)toast(message(error))}
   }
 }
 function renderFiles() {
@@ -542,13 +544,14 @@ function parkInlineDrafts() {
   clearPdfTextRange();
   const fragment = document.createDocumentFragment();
   const current = inlineEditContext;
-  const selection = current?.surface.selection || current?.lastSelection || null;
   for (const context of inlineSessions) {
-    if (!inlineDirty(context) && (context !== current || !selection)) {
+    // A clean input is a focus host, not an owned draft to park.
+    if(!inlineDirty(context)){
       closeInlineEdit(context); continue;
     }
     clearTimeout(context.timer); context.timer = null;
     const input = context.surface.element;
+    if(document.activeElement===input)surfaceElements.scroller.focus({preventScroll:true});
     if (input.id === 'inline-text') {
       // Leave the shared input template available for the next project.
       const template = input.cloneNode(false);
@@ -560,7 +563,8 @@ function parkInlineDrafts() {
     }
     fragment.append(input);
   }
-  const parked = { contexts: inlineSessions, current: inlineSessions.has(current) ? current : null, selection, fragment };
+  const parked={contexts:inlineSessions,current:inlineSessions.has(current)?current:null,
+    dirty:inlineSessions.size>0,fragment,view:state.view};
   inlineSessions = new Set(); inlineEditContext = null;
   return parked;
 }
@@ -569,18 +573,14 @@ function restoreInlineDrafts(parked) {
   if (!parked?.contexts.size) return;
   inlineSessions = parked.contexts;
   surfaceElements.scroller.append(parked.fragment);
+  inlineEditContext=parked.current||[...inlineSessions].at(-1)||null;
   for (const context of inlineSessions) {
-    const page = state.view?.pages.find(page => page.number === context.entry.page);
+    const page=parked.view===state.view&&state.view?.pages.find(page=>page.number===context.entry.page);
     if (page) context.surface.position(page, context.entry, state.view.scale, surfaceElements.scroller);
-    if (!closingTabs && inlineDirty(context) && !context.error) queueInlineEdit(context);
+    if(page&&!closingTabs&&inlineDirty(context)&&!context.error)queueInlineEdit(context);
   }
-  const { current, selection } = parked;
-  if (current && selection) {
-    const { surface } = current;
-    surface.select(selection.head, surface.rowAt(selection.head), selection.anchor, surface.verticalX);
-    surface.drawSelection();
-  }
-  inlineEditContext = current || [...inlineSessions].at(-1) || null;
+  // Returning to the project does not authorize that draft to capture input.
+  // Its browser focus is established only by an explicit caret action.
   editorReadOnly();
 }
 
@@ -631,8 +631,9 @@ function restoreProjectTab(id) {
   status(); updateControls();
 }
 function canSwitchTabs() {
-  const preview = !!projectSessions.active?.previewJob;
-  return canParkProject(state, { preview }) && !inlineTransaction && ![...inlineSessions].some(context => context.composing);
+  const job=projectSessions.active?.previewJob;
+  return canParkProject(state,{preview:!!job&&!job.recovering})&&!inlineTransaction&&
+    ![...inlineSessions].some(context=>context.composing);
 }
 function resumeProjectCompile() {
   if (closingTabs || state.busy) return;
@@ -717,7 +718,7 @@ async function openProject(path = null, supplied = null, { compileOnOpen = false
       $('banner').classList.remove('hidden'); return;
     }
     if (!supplied && (project.recoveries?.length || project.recovery_error)) {
-      $('save-copy').classList.remove('hidden'); await showSaveRecovery(); return;
+      $('save-copy').classList.remove('hidden');await showSaveRecovery({fromOpen:true});return;
     }
     if (!state.compileApproved) {
       // Projects' explicit existing-path open compiles after its lock releases.
@@ -743,30 +744,67 @@ async function openProject(path = null, supplied = null, { compileOnOpen = false
   }
   await compile('auto');
 }
+function saveWorkspace() {
+  const { client, project } = state;
+  const generation = homeLauncher.generation;
+  return {
+    client,
+    project,
+    current: () => state.client === client && state.project === project && homeLauncher.generation === generation,
+  };
+}
+
 async function saveProject() {
+  const { client, project, current } = saveWorkspace();
+  const canStart = () => client && project && current() &&
+    !state.saving && !state.opening && !state.mutating && !state.composing;
+  if (!canStart()) return;
   if (inlineEditContext && !await finishInlineEdit({ verify: true, keepFocus: true })) return;
-  if (!state.project || state.saving || state.opening || state.mutating || state.composing) return;
+  if (!canStart()) return;
   if (state.busy) return toast('Wait for the current compilation before saving.');
   state.saving = true; editorReadOnly(); updateControls();
   try {
-    await state.client.flush(); const sources = { ...state.sources };
-    await state.client.save(); state.saved = sources; state.savedProfile = { main: state.project.main, engine: state.engine }; state.restoredDirty = false; state.project.draft_warning = null; status(); toast('Project source saved.')
+    await client.flush();
+    if (!current()) return;
+    const saved = await client.save();
+    if (state.client !== client || state.project !== project) return;
+    state.saved = { ...saved.sources };
+    state.savedProfile = { main: saved.main, engine: saved.engine };
+    state.restoredDirty = false;
+    project.draft_warning = null;
+    status();
+    if (current()) toast('Project source saved.');
+  } catch (error) {
+    if (current()) {
+      toast(message(error));
+      $('save-copy').classList.remove('hidden');
+      await refreshSaveRecoveries({ client, project, owns: current }).catch(() => {});
+    }
+  } finally {
+    state.saving = false; editorReadOnly(); updateControls();
   }
-  catch (error) { toast(message(error)); $('save-copy').classList.remove('hidden'); await refreshSaveRecoveries().catch(() => { }) }
-  finally { state.saving = false; editorReadOnly(); updateControls() }
 }
 async function saveProjectCopy() {
-  if (!state.project || state.saving || state.opening || state.mutating || state.composing) return;
+  const { client, project, current } = saveWorkspace();
+  if (!client || !project || state.saving || state.opening || state.mutating || state.composing) return;
   if (state.busy) return toast('Wait for the current compilation before saving a copy.');
   state.saving = true; editorReadOnly(); updateControls();
   try {
-    await state.client.flush();
+    await client.flush();
+    if (!current()) return;
+    const revision = client.snapshot.revision;
     const parent = await open({ directory: true, multiple: false, title: 'Choose a folder outside this project for its copy' });
-    if (!parent) return;
-    const path = await invoke('copy_document', { projectId: state.project.id, revision: state.revision, parent });
-    toast((state.project.source_only ? 'Recovered source files saved to ' : 'Project copy saved to ') + path + '. The original project remains open.');
-  } catch (error) { toast(message(error)) }
-  finally { state.saving = false; editorReadOnly(); updateControls() }
+    if (!parent || !current()) return;
+    if (client.snapshot.revision !== revision) return toast('The source changed. Choose Save a copy again.');
+    const path = await invoke('copy_document', { projectId: project.id, revision, parent });
+    if (current()) {
+      toast((project.source_only ? 'Recovered source files saved to ' : 'Project copy saved to ') + path + '. The original project remains open.');
+    }
+  } catch (error) {
+    if (current()) toast(message(error));
+  } finally {
+    state.saving = false; editorReadOnly(); updateControls();
+  }
 }
 function renderSaveRecoveries() {
   const saves = state.project?.recoveries || [];
@@ -778,67 +816,138 @@ function renderSaveRecoveries() {
   });
   renderRecoveryFiles();
 }
+function saveRecoveryDraftGuidance() {
+  if (hasInlineDrafts()) {
+    return 'To keep pending PDF edits, return to the editor, choose Compile, and save a project copy.';
+  }
+  return dirty() ? 'Save a project copy first to keep your unsaved source edits.' : '';
+}
 function renderRecoveryFiles() {
   const draft = state.project?.recoveries?.find(item => item.id === $('recovery-choice').value);
   $('recovery-files').textContent = draft?.files.join('\n') || '';
-  $('recovery-warning').textContent = dirty() ?
-    'Recovery reopens files from disk. Save a project copy first if you want to retain the current unsaved editor version.' :
+  const guidance = saveRecoveryDraftGuidance();
+  $('recovery-warning').textContent = guidance ?
+    `Recovery reopens files from disk and discards unsaved edits. ${guidance}` :
     'Choose whether to finish the previous Save or restore its earlier files. Your project will reopen afterward.';
 }
-async function refreshSaveRecoveries() {
-  if (!state.project) return [];
-  const client = state.client, project = state.project;
+async function refreshSaveRecoveries({client=state.client,project=state.project,
+  owns=()=>state.client===client&&state.project===project}={}){
+  if(!project||!owns())return [];
   try {
     const saves = await invoke('project_recoveries', { projectId: project.id });
-    if (state.client !== client) return [];
+    if(!owns())return [];
     project.recoveries = saves; project.recovery_error = null; renderSaveRecoveries(); return saves;
   } catch (error) {
-    if (state.client === client) { project.recovery_error = message(error); renderSaveRecoveries(); $('save-copy').classList.remove('hidden') }
+    if(owns()){project.recovery_error=message(error);renderSaveRecoveries();$('save-copy').classList.remove('hidden')}
     throw error;
   }
 }
-async function showSaveRecovery() {
-  if (!state.project || state.saving) return;
+let recoveryDialogContext=null,recoveryOpenRequest=null;
+function ownsSaveRecovery(context){
+  return !!context&&state.client===context.client&&state.project===context.project&&
+    homeLauncher.generation===context.generation&&!homeLauncher.onHome;
+}
+function ownsSaveRecoveryDialog(context){
+  return !!context&&context===recoveryDialogContext&&$('recovery-dialog').open&&ownsSaveRecovery(context);
+}
+function closeSaveRecovery({ reopened = false } = {}) {
+  const dialog = $('recovery-dialog');
+  if (!dialog.open) {
+    return;
+  }
+  const restoreFocus = dialog.contains(document.activeElement) &&
+    (reopened || ownsSaveRecovery(recoveryDialogContext));
+
+  dialog.close();
+  if (restoreFocus && document.activeElement === document.body &&
+      !document.querySelector('dialog[open]')) {
+    activeProjectTabButton?.focus({ preventScroll: true });
+  }
+}
+async function showSaveRecovery({fromOpen=false}={}){
+  recoveryOpenRequest?.abort();
+  if(!state.client||!state.project||state.saving||state.opening!==fromOpen||homeLauncher.onHome||
+      document.querySelector('dialog[open]'))return;
+  const context={client:state.client,project:state.project,generation:homeLauncher.generation};
+  const origin=document.activeElement,attempt=new AbortController(),{signal}=attempt,cancel=()=>attempt.abort();
+  recoveryOpenRequest=attempt;
+  origin?.addEventListener('blur',cancel,{once:true,signal});
+  document.addEventListener('focusin',event=>{if(event.target!==origin)cancel()},{signal});
+  document.addEventListener('pointerdown',cancel,{capture:true,signal});
+  document.addEventListener('keydown',cancel,{capture:true,signal});
+  window.addEventListener('blur',cancel,{signal});
+  const owns=()=>!signal.aborted&&ownsSaveRecovery(context)&&document.activeElement===origin&&
+    state.opening===fromOpen&&!state.saving&&!document.querySelector('dialog[open]');
   try {
-    await state.client.flush(); const saves = await refreshSaveRecoveries();
+    await context.client.flush();
+    if(!owns())return;
+    const saves=await refreshSaveRecoveries({...context,owns});
+    if(!owns())return;
     if (!saves.length) return toast('No interrupted Save needs recovery.');
-    renderRecoveryFiles(); if (!$('recovery-dialog').open) $('recovery-dialog').showModal();
-  } catch (error) { toast('Save recovery could not be read. Your editor text is retained. ' + message(error)) }
+    renderRecoveryFiles();recoveryDialogContext=context;$('recovery-dialog').showModal();
+  }catch(error){if(owns())toast('Save recovery could not be read. Your editor text is retained. '+message(error))}
+  finally{cancel();if(recoveryOpenRequest===attempt)recoveryOpenRequest=null}
 }
 function selectedSaveRecovery() {
-  if (state.saving || state.opening || state.mutating || state.composing || state.busy) return null;
-  return state.project?.recoveries?.find(item => item.id === $('recovery-choice').value);
+  const context=recoveryDialogContext;
+  if(!ownsSaveRecoveryDialog(context)||state.saving||state.opening||state.mutating||state.composing||state.busy)return null;
+  const draft=context.project.recoveries?.find(item=>item.id===$('recovery-choice').value);
+  return draft?{context,draft,revision:state.revision}:null;
+}
+function stillSelectedSaveRecovery({context,draft,revision}){
+  if(!ownsSaveRecoveryDialog(context))return false;
+  if(state.revision===revision&&$('recovery-choice').value===draft.id&&context.project.recoveries?.includes(draft))return true;
+  toast('The project or selected recovery draft changed. Reopen Save Recovery.');
+  return false;
 }
 async function applySaveRecovery(finish) {
-  const draft = selectedSaveRecovery(); if (!draft) return;
-  const client = state.client, project = state.project;
+  const request=selectedSaveRecovery();if(!request)return;
+  const {context,draft,revision}=request,{client,project}=context;
   let reopened = null; state.saving = true; editorReadOnly(); updateControls();
   try {
-    if ((dirty() || hasInlineDrafts()) && !await confirm('Recovery will reopen files from disk and discard the current unsaved editor version. Save a project copy first to retain it. Continue?', { title: 'Reopen recovered files', kind: 'warning' })) return;
+    const guidance = saveRecoveryDraftGuidance();
+    if (guidance && !await confirm(
+      `Recovery will reopen files from disk and discard your unsaved edits. ${guidance} Continue?`,
+      { title: 'Reopen recovered files', kind: 'warning' }
+    )) {
+      return;
+    }
+    if(!stillSelectedSaveRecovery(request))return;
     await client.flush();
-    reopened = await invoke('recover_document', { projectId: project.id, revision: state.revision, transactionId: draft.id, finish });
-    if (state.client !== client) throw Error('The open project changed. Reopen the recovered project to review its files.');
+    if(!stillSelectedSaveRecovery(request))return;
+    reopened=await invoke('recover_document',{projectId:project.id,revision,transactionId:draft.id,finish});
+    if(!ownsSaveRecoveryDialog(context)){
+      if(ownsSaveRecovery(context))toast('Files were recovered. Reopen the project to review them.');
+      return;
+    }
     await openProject(null, reopened, { replaceRecovered: client });
     if (state.project?.id !== reopened.id) throw Error('The recovered files could not be displayed. Reopen the project to review them.');
-    $('recovery-dialog').close();
+    closeSaveRecovery({ reopened: true });
     const outcome = finish ? 'The interrupted Save was completed.' : 'Earlier files restored. The recovery draft is retained until you discard it.';
     toast(outcome + ' Review the source and choose Compile to rebuild the PDF.');
-  } catch (error) { toast(message(error)) }
+  }catch(error){if(ownsSaveRecoveryDialog(context)||reopened&&state.project?.id===reopened.id)toast(message(error))}
   finally {
     if (reopened && state.project?.id !== reopened.id) await invoke('close_document', { projectId: reopened.id }).catch(() => { });
     state.saving = false; editorReadOnly(); updateControls();
   }
 }
 async function discardSaveRecovery() {
-  const draft = selectedSaveRecovery(); if (!draft) return;
+  const request=selectedSaveRecovery();if(!request)return;
+  const {context,draft,revision}=request,{client,project}=context;
   state.saving = true; editorReadOnly(); updateControls();
   try {
     if (!await confirm('Keep the current project files and discard this recovery draft? Edits stored only in the draft will be removed.', { title: 'Discard save draft', kind: 'warning' })) return;
-    await state.client.flush();
-    state.project.recoveries = await invoke('discard_document_recovery', { projectId: state.project.id, revision: state.revision, transactionId: draft.id });
-    renderSaveRecoveries(); if (!state.project.recoveries.length) $('recovery-dialog').close();
+    if(!stillSelectedSaveRecovery(request))return;
+    await client.flush();
+    if(!stillSelectedSaveRecovery(request))return;
+    project.recoveries=await invoke('discard_document_recovery',{projectId:project.id,revision,transactionId:draft.id});
+    if(!ownsSaveRecoveryDialog(context))return;
+    renderSaveRecoveries();
+    if (!project.recoveries.length) {
+      closeSaveRecovery();
+    }
     toast('Save recovery draft discarded. Project files were kept.');
-  } catch (error) { toast(message(error)) }
+  }catch(error){if(ownsSaveRecoveryDialog(context))toast(message(error))}
   finally { state.saving = false; editorReadOnly(); updateControls() }
 }
 const selectionProofs = new WeakMap();
@@ -1014,6 +1123,11 @@ function compileFailureFeedback(error, canceled, hasPreview) {
       'Compilation failed. Open Compiler output for details.'
   };
 }
+function previewFeedbackOwner(client){
+  const generation=homeLauncher.generation,epoch=state.buildEpoch;
+  return ()=>state.client===client&&state.buildEpoch===epoch&&!state.opening&&
+    !homeLauncher.onHome&&homeLauncher.generation===generation;
+}
 function publishPrepared(prepared, result, { preserveAnchor = false } = {}) {
   clearPdfTextRange();
   preliminary?.clear();
@@ -1040,11 +1154,13 @@ function publishPrepared(prepared, result, { preserveAnchor = false } = {}) {
   state.renderSerial++; state.renderAbort?.abort();
   state.pdf = prepared.pdf; state.result = prepared.result; state.compiled = state.revision;
   state.view = prepared; state.previewZooming = false;
-  try { previousView?.dispose?.() } catch (error) { toast(message(error)) }
+  const client=state.client,ownsFeedback=previewFeedbackOwner(client);
+  const report=error=>{if(ownsFeedback()&&state.view===prepared)toast(message(error))};
+  try{previousView?.dispose?.()}catch(error){report(error)}
   if (previous && previous !== prepared.pdf) {
-    try { Promise.resolve(previous.destroy()).catch(error => toast(message(error))) } catch (error) { toast(message(error)) }
+    try{Promise.resolve(previous.destroy()).catch(report)}catch(error){report(error)}
   }
-  state.client.pin(result.build_id).catch(error => toast(message(error)));
+  client.pin(result.build_id).catch(report);
   surfaceElements.pages.classList.remove('zooming');
   pdfSearch.reset();
   void pdfSearch.refreshFocused();
@@ -1173,7 +1289,7 @@ async function compile(reason = 'manual') {
   const { main } = configuration, engine = state.engine;
   let settled;
   const done = new Promise(resolve => { settled = resolve });
-  const job = { cancelled: false, done };
+  const job={cancelled:false,done,recovering};
   session.previewJob = job;
   const target = () => projectSessions.stateFor(session, state);
   const identity = { session, revision, main, engine };
@@ -1185,7 +1301,10 @@ async function compile(reason = 'manual') {
       interruptedByComposition = true;
       return null;
     }
-    return (destination !== state || ownsDrafts()) && !client.pending && !client.error &&
+    // A parked draft has no live input/placement host. Leave its last-good
+    // view untouched instead of replacing the layout that owns the draft.
+    const ownsPresentation=destination===state?ownsDrafts():!recovering&&!session.presentation?.inline?.dirty;
+    return ownsPresentation&&!client.pending&&!client.error&&
       destination.revision === revision && snapshot.revision === revision &&
       snapshot.main === main && snapshot.engine === engine ? identity : null;
   };
@@ -1297,6 +1416,7 @@ async function commitSources(
     trace = null,
     historySelection,
     historyDestination = null,
+    historyCaret = null,
   } = {},
 ) {
   if (!fresh() || sessionIdentity(state) !== expectedIdentity || state.result.build_id !== baselineBuildId) {
@@ -1312,6 +1432,13 @@ async function commitSources(
     client.snapshot.revision === baseRevision && state.result?.build_id === baselineBuildId ?
     sessionIdentity(state) : null;
   let nativeCandidate = null, prepared = null, committed = false, commitAttempted = false;
+  const rememberCommittedCaret = snapshot => {
+    if (snapshot.revision > baseRevision &&
+      snapshot.revision === nativeCandidate?.revision &&
+      samePdfHistorySelection(historyCaret?.selection, historySelection)) {
+      rememberPdfHistoryCaret(client, snapshot.revision, 'before', historyCaret);
+    }
+  };
   state.busy = true; state.cancelRequested = false; clearTimeout(state.compileTimer); updateControls();
   try {
     nativeCandidate = await client.prepare(sources, baselineBuildId, operation);
@@ -1343,8 +1470,9 @@ async function commitSources(
     }
     if (getIdentity() !== expectedIdentity) throw new StaleCandidate();
     commitAttempted = true;
-    await client.commit(nativeCandidate.token, candidate.result.build_id, history);
+    const snapshot = await client.commit(nativeCandidate.token, candidate.result.build_id, history);
     committed = true;
+    rememberCommittedCaret(snapshot);
     trace?.mark('native-committed');
     state.file = file; state.lastHistory = 0; syncEditor();
     publishPrepared(prepared, candidate.result, { preserveAnchor: inlinePublicationKinds.has(policy?.kind) }); prepared = null;
@@ -1355,7 +1483,10 @@ async function commitSources(
     const acknowledged = committed || commitAttempted && nativeCandidate && client.snapshot.revision > baseRevision &&
       client.snapshot.revision === nativeCandidate.revision && sameSources(client.snapshot.sources, sources);
     if (acknowledged) {
-      if (!committed) trace?.mark('native-committed');
+      if (!committed) {
+        trace?.mark('native-committed');
+        rememberCommittedCaret(client.snapshot);
+      }
       try { acceptDocument(client.snapshot) } catch { }
       state.file = Object.hasOwn(state.sources, file) ? file : state.project.main; state.lastHistory = 0;
       state.compiled = -1;
@@ -1397,7 +1528,7 @@ async function commitSources(
     }
   }
 }
-async function textOperation(selection, { dx, dy, content, literalEdits, spacingEdits, plain = false, detach = false, inlinePolicy = null, inlineFormat = null, historySelection, historyDestination = null } = {}, trace = diagnostics.begin('text-edit')) {
+async function textOperation(selection,{dx,dy,content,literalEdits,spacingEdits,plain=false,detach=false,inlinePolicy=null,inlineFormat=null,historySelection,historyDestination=null,historyCaret=null}={},trace=diagnostics.begin('text-edit')){
   if (!fresh()) { trace?.finish('refused'); return toast('Compile the current source before changing the canvas.') }
   if (selection.kind === 'source' && state.sources[selection.file] !== selection.expected_source) { trace?.finish('stale'); return toast('That source selection changed. Select it again.') }
   const identity = sessionIdentity(state);
@@ -1496,7 +1627,7 @@ async function textOperation(selection, { dx, dy, content, literalEdits, spacing
     }
     const ok = await commitSources(plan.sources, {
       file: plan.file, expectedIdentity: identity, baselineBuildId,
-      operation, trace, policy, historySelection, historyDestination
+      operation, trace, policy, historySelection, historyDestination, historyCaret
     });
     accepted = !!ok;
     if (ok && !detach && !direct) canvas.selectObject(id, { record: false });
@@ -1779,6 +1910,8 @@ async function undo(redo = false) {
   pdfHistorySelection?.controller.abort();
   pdfHistorySelection = null;
   const restore = inlineEditContext && document.activeElement === inlineEditContext.surface.element && $('auto').checked;
+  const departureClient=state.client,departureRevision=state.revision;
+  const departing=restore&&hasCurrentPdfCaret()?capturePdfHistoryCaret(inlineEditContext):null;
   const controller = restore ? new AbortController() : null;
   if (controller) {
     const cancel = () => controller.abort(), signal = controller.signal;
@@ -1807,11 +1940,21 @@ async function undo(redo = false) {
       });
       state.suppress = true; editor.setSelections(selections); state.suppress = false;
       editor.revealPositionInCenter(model.getPositionAt(snapshot.selection.head));
-      if (controller && !controller.signal.aborted && !snapshot.selection.secondary?.length)
+      if (controller && !controller.signal.aborted && !snapshot.selection.secondary?.length) {
+        const revision = snapshot.visualEntryRevision;
+        if (departureClient === state.client && snapshot.revision === departureRevision + 1) {
+          rememberPdfHistoryCaret(state.client, revision, redo ? 'before' : 'after', departing);
+        }
+        const remembered = pdfHistoryCarets.get(state.client)?.get(revision)?.[redo ? 'after' : 'before'];
         pdfHistorySelection = {
-          controller, source: snapshot.selection, identity: sessionIdentity(state),
-          client: state.client, focus: document.activeElement
+          controller,
+          source: snapshot.selection,
+          identity: sessionIdentity(state),
+          client: state.client,
+          focus: document.activeElement,
+          proof: samePdfHistorySelection(remembered?.selection, snapshot.selection) ? remembered.proof : null,
         };
+      }
     }
   } catch (error) { syncFailed(error) } finally {
     if (pdfHistorySelection?.controller !== controller) controller?.abort();
@@ -1830,7 +1973,10 @@ async function restorePdfHistorySelection() {
     const { inlineIndex: index } = view;
     const saved = literalPdfHistoryRange(index, restore.source);
     if (!saved) return;
-    const head = reprojectRangePoint(index, saved.head), anchor = reprojectRangePoint(index, saved.anchor);
+    const head = restore.proof
+      ? restoreProvenBidiCaret(index, saved.head, restore.proof)
+      : reprojectRangePoint(index, saved.head);
+    const anchor = reprojectRangePoint(index, saved.anchor);
     if (!anchor || !head) return;
     const page = head.row.line.page ?? head.entry.page;
     if (view.lazy) await view.ensurePage(page);
@@ -2258,9 +2404,29 @@ function pdfSourceSelection(entry, selection) {
   return anchor && head ? { file: entry.file, anchor: anchor.position, head: head.position } : null;
 }
 function collapsedSelection(offset) { return { anchor: offset, head: offset } }
+function samePdfHistorySelection(a,b){
+  return !!(a&&b&&!b.secondary?.length&&a.file===b.file&&a.anchor===b.anchor&&a.head===b.head);
+}
+function rememberPdfHistoryCaret(client,revision,side,caret){
+  if(revision===undefined||!caret)return;
+  let history=pdfHistoryCarets.get(client);
+  if(!history){history=new Map();pdfHistoryCarets.set(client,history)}
+  const entry=history.get(revision)??{};
+  if(entry[side]&&!samePdfHistorySelection(entry[side].selection,caret.selection))return;
+  entry[side]=caret;
+  history.set(revision,entry);
+  if(history.size>120)history.delete(history.keys().next().value);
+}
+function capturePdfHistoryCaret({entry,surface},selection=surface.selection,source=pdfSourceSelection(entry,selection)){
+  if(!source)return null;
+  const {head}=selection;
+  const proof=provenBidiCaret(state.view?.inlineIndex,{entry,offset:head,row:surface.rowAt(head),affinity:surface.affinityAt(head)});
+  return proof?{selection:source,proof}:null;
+}
 function capturePdfDraftSelection(context, selection = context.surface.selection) {
   if (!selection || inlineDirty(context) || context.inFlight) return;
-  context.historyBefore = { entry: context.entry, selection: pdfSourceSelection(context.entry, selection) };
+  const source=pdfSourceSelection(context.entry,selection);
+  context.historyBefore={entry:context.entry,selection:source,caret:capturePdfHistoryCaret(context,selection,source)};
 }
 function selectedInlineText(context) {
   const selection = context.surface.selection;
@@ -2976,21 +3142,24 @@ function queueInlineEdit(context) {
     context.timer = timer;
   }
 }
-function restoreInlineCaret(context, original, editAt, target, targetAt, operation, { targetDraft = false, deferred = false } = {}) {
+function restoreInlineCaret(context, original, editAt, target, targetAt, operation, {targetDraft=false}={}) {
   const { surface } = context;
-  const previousFocus = document.activeElement;
-  const active = previousFocus === surface.element;
+  const active=document.activeElement===surface.element;
   const selection = surface.selection;
   const inserted = insertedAtInlineChange(original, surface.value, editAt);
-  const other = [...inlineSessions].find(candidate => candidate !== context && candidate.entry === target.entry);
+  const other=target&&[...inlineSessions].find(candidate=>candidate!==context&&candidate.entry===target.entry);
   if (targetDraft && !context.composing && inserted === '') { closeInlineEdit(context); return }
-  const moveCaret = active || (deferred && inserted);
-  if (targetDraft || context.composing || inserted === null || (!moveCaret && inserted) ||
-    (other && other.surface.value !== target.entry.text)) {
+  if(targetDraft||context.composing||inserted===null||(!active&&inserted)||
+      (other&&(other.composing||inlineDirty(other)))){
     context.error = 'The ' + operation + ' completed. Your additional draft is still on the page.';
     return;
   }
-  if (!moveCaret) { closeInlineEdit(context); return }
+  if(!active){closeInlineEdit(context);return}
+  if(!target){
+    if(inserted)context.error='The '+operation+' completed. Your additional draft is still on the page.';
+    else {closeInlineEdit(context);toast('The '+operation+' completed, but the PDF caret could not be restored.')}
+    return;
+  }
   const page = target.page ?? state.view.pages.find(page => page.number === target.entry.page);
   const initial = target.entry.rows.find(row => row.start <= targetAt && targetAt <= row.end) || target.entry.rows[0];
   if (!page || !openInlineEdit(initial.line, page, initial.line.x)) {
@@ -3005,7 +3174,7 @@ function restoreInlineCaret(context, original, editAt, target, targetAt, operati
     const expected = target.entry.text.slice(0, targetAt) + inserted + target.entry.text.slice(targetAt);
     if (nextSurface.value !== expected) {
       closeInlineEdit(next);
-      surface.element.focus();
+      if(document.activeElement===document.body)surface.element.focus({preventScroll:true});
       context.error = 'The ' + operation + ' completed. Your additional draft is still on the page.';
       return;
     }
@@ -3016,9 +3185,9 @@ function restoreInlineCaret(context, original, editAt, target, targetAt, operati
     }
   }
   nextSurface.drawSelection();
-  if (active) revealInlineRow(page, nextSurface.rowAt(nextSurface.selection?.head ?? targetAt).line);
+  if(document.activeElement===nextSurface.element)
+    revealInlineRow(page,nextSurface.rowAt(nextSurface.selection?.head??targetAt).line);
   closeInlineEdit(context);
-  if (!active) previousFocus?.focus?.({ preventScroll: true });
 }
 
 function currentDraftRecovery(context) {
@@ -3221,6 +3390,7 @@ async function flushInlineEdit(context, format = null, { automatic = false, spli
     format ? pdfSourceSelection(entry, latestSelection) :
       context.historyBefore?.entry === entry ? context.historyBefore.selection : null;
   const historySelection = (paragraphSplit ?? exact)?.history ?? recorded;
+  const historyCaret=context.historyBefore?.entry===entry?context.historyBefore.caret:null;
   const afterSelection = latestSelection ? { anchor: latestSelection.anchor, head: latestSelection.head } : null;
   const historyDestination = view => {
     if (paragraphSplit || multilineReplacement) {
@@ -3243,7 +3413,7 @@ async function flushInlineEdit(context, format = null, { automatic = false, spli
   context.inFlight = true;
   inlineTransaction = (async () => {
     if (!await textOperation(continuation?.selection || paragraphSplit?.selection || exact?.selection || join?.selection || entry, {
-      content, plain: true, inlinePolicy: policy, inlineFormat: format, historySelection, historyDestination
+      content,plain:true,inlinePolicy:policy,inlineFormat:format,historySelection,historyDestination,historyCaret
     })) {
       if (!format) context.error = cut ? 'Text copied. The cut could not be verified. Your draft is still on the page.' :
         'Texloom could not verify this edit. Your draft is still on the page.';
@@ -3283,25 +3453,25 @@ async function flushInlineEdit(context, format = null, { automatic = false, spli
         other.historyBefore = { entry: other.entry, selection };
       }
     }
-    if (split) restoreInlineCaret(context, caretBase, caretBaseOffset, findSplitBullet(state.view, policy), 0, 'bullet split', { deferred });
+    if(split)restoreInlineCaret(context,caretBase,caretBaseOffset,findSplitBullet(state.view,policy),0,'bullet split');
     if (join) {
       const joinedAt = join.first.text.length + (forwardJoin ? 0 : 1);
       restoreInlineCaret(context, text, caretBaseOffset, findInlineFlow(state.view, policy), joinedAt,
-        'bullet join', { targetDraft: joinedDraft, deferred });
+        'bullet join',{targetDraft:joinedDraft});
     }
     if (paragraphSplit) {
       const target = state.view.verifiedParagraphSplit;
-      restoreInlineCaret(context, caretBase, caretBaseOffset, target, target.offset, 'paragraph split', { deferred });
+      restoreInlineCaret(context,caretBase,caretBaseOffset,target,target?.offset,'paragraph split');
     }
     if (multilineReplacement) {
       const target = state.view.verifiedParagraphSplit;
       const insertedTail = replacement.replacement.split('\n').at(-1).length;
       const caret = replacement.displayRange.start + replacement.replacement.length;
-      restoreInlineCaret(context, draft, caret, target, target.offset + insertedTail, 'paste');
+      restoreInlineCaret(context,draft,caret,target,target&&target.offset+insertedTail,'paste');
     }
     if (continuation) {
       const target = state.view.verifiedContinuation;
-      restoreInlineCaret(context, caretBase, caretBaseOffset, target, target.offset + continuationBody.length, 'new passage', { deferred });
+      restoreInlineCaret(context,caretBase,caretBaseOffset,target,target&&target.offset+continuationBody.length,'new passage');
     }
     return !inlineSessions.has(context) || context.entry !== entry;
   })().catch(error => {
@@ -3316,7 +3486,8 @@ async function flushInlineEdit(context, format = null, { automatic = false, spli
     inlineTransaction = null; context.inFlight = false; updateControls();
     if (!inlineSessions.has(context)) return;
     const latest = context.surface.value;
-    if (inlineDirty(context) && (!context.error || latest !== draft && fresh())) queueInlineEdit(context);
+    const mapped=state.view?.inlineIndex?.bySource.get(context.entry.file)?.get(context.entry.start)===context.entry;
+    if(inlineDirty(context)&&(!context.error||latest!==draft&&mapped&&fresh()))queueInlineEdit(context);
     else if (!context.error && document.activeElement !== context.surface.element) closeInlineEdit(context);
   });
   return inlineTransaction;
@@ -3878,10 +4049,20 @@ $('controls-dialog').addEventListener('close', () => { if (!$('controls-dialog')
 $('controls-style-apply').onclick = () => applyLayoutControl(layoutContext, { control: null, selection: layoutContext?.selection, key: 'style', value: $('controls-style').value });
 $('recovery-finish').onclick = () => applySaveRecovery(true);
 $('recovery-rollback').onclick = () => applySaveRecovery(false);
-$('recovery-copy').onclick = saveProjectCopy;
+$('recovery-copy').onclick=()=>{if(ownsSaveRecoveryDialog(recoveryDialogContext))return saveProjectCopy()};
 $('recovery-discard').onclick = discardSaveRecovery;
-$('recovery-close').onclick = () => { if (!state.saving) $('recovery-dialog').close() };
-$('recovery-dialog').addEventListener('cancel', event => { if (state.saving) event.preventDefault() });
+$('recovery-close').onclick = () => {
+  if (!state.saving) {
+    closeSaveRecovery();
+  }
+};
+$('recovery-dialog').addEventListener('cancel', event => {
+  event.preventDefault();
+  if (!state.saving) {
+    closeSaveRecovery();
+  }
+});
+$('recovery-dialog').addEventListener('close',()=>{if(!$('recovery-dialog').open)recoveryDialogContext=null});
 setMode('inline');
 async function launchApp() {
   try {

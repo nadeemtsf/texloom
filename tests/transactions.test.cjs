@@ -47,7 +47,11 @@ async function setup({tracing=false,presentation=false,includedSources={}}={}){
  const context=vm.createContext({
   createCompileInvoke,startPDFWorker,PreliminaryPreview,PreliminaryPDFSurface,renderPreliminaryPDF,acceptUnverifiedPreview,
   capturePDFScrollAnchor:()=>null,Channel:class{constructor(callback){this.onmessage=callback}},
-  InlineSurface:class { constructor(element){this.element=element}get value(){return this.element.value}initialize(entry){this.element.value=entry.text}position(){}adoptPage(){}drawSelection(){}clearSelection(){}refresh(){}dispose(){}offsetAt(row,x){return row.offsets[inlineText.caretOffset(row.stops,x)]}select(i){this.element.range=[i,i]}insert(s){const el=this.element,pos=el.range[0];el.value=el.value.slice(0,pos)+s+el.value.slice(el.range[1]);this.select(pos+s.length);el.oninput({})}},
+  InlineSurface:class { constructor(element){this.element=element}get value(){return this.element.value}
+   initialize(entry){this.entry=entry;this.element.value=entry.text}
+   rowAt(offset){return this.entry?.rows.find(row=>row.start<=offset&&offset<=row.end)}
+   affinityAt(){return null}
+   position(){}adoptPage(){}drawSelection(){}clearSelection(){}refresh(){}dispose(){}offsetAt(row,x){return row.offsets[inlineText.caretOffset(row.stops,x)]}select(i){this.element.range=[i,i]}insert(s){const el=this.element,pos=el.range[0];el.value=el.value.slice(0,pos)+s+el.value.slice(el.range[1]);this.select(pos+s.length);el.oninput({})}},
   ...transactions,...selectionProof,...inlineText,...rangeBindings,...bidiGeometry,inlineSelectionMark,bindPDFScrolling,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,validateSelectionProbe:(...args)=>control.prove?control.prove(...args):selectionProof.validateSelectionProbe(...args),DocumentClient,editorText,sameSources,VisualCommitRefused,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,renderProjectRecents,HomeLauncher,canParkProject,ProjectSessions,PDFSearch,PDFPageActions,SetupHelp,installPerformanceDiagnostics,performanceOutcome,initialSnapshot:native.snapshot(),inside:()=>true,PDFPageView:class{},EventBus:class{},SimpleLinkService:class{},self:{},EditorWorker:class{},pdfWorkerURL:'test-worker',
   CanvasController:class{clear(){}bind(){}selectObject(){}},
   monaco:{languages:{register(){},setMonarchTokensProvider(){},setLanguageConfiguration(){}},editor:{defineTheme(){},createModel:()=>model,create:()=>editor,EndOfLineSequence:{LF:0}},KeyMod:{CtrlCmd:1,Shift:2},KeyCode:{KeyS:1,Enter:2,KeyZ:3,KeyY:4}},
@@ -184,6 +188,53 @@ test('a second tab close cannot open a competing close prompt',async()=>{
  assert.equal(t.run('closingProjectTab'),false);
 });
 
+
+test('Save cannot follow a different project after PDF draft verification',async()=>{
+ const t=await setup();
+ const release=Promise.withResolvers();
+ const saveCalls=[];
+ t.run(`(finish, calls) => {
+   state.saving=false;
+   inlineEditContext={};
+   finishInlineEdit=async()=>{
+     const verified=await finish;
+     inlineEditContext=null;
+     return verified;
+   };
+   self.saveCalls=calls;
+ }`)(release.promise,saveCalls);
+ const saving=t.run('saveProject()');
+ t.run(`{
+   state.client={flush:async()=>{},save:async()=>{
+     self.saveCalls.push('replacement');
+     return initialSnapshot;
+   }};
+   state.project={id:'replacement',main:'main.tex'};
+ }`);
+ release.resolve(true);
+ await saving;
+ assert.deepEqual(saveCalls,[]);
+ assert.equal(t.run('state.saving'),false);
+});
+
+test('Save a copy refuses when the source revision changes in the folder picker',async()=>{
+ const t=await setup();
+ const picker=Promise.withResolvers(),release=Promise.withResolvers(),copies=[];
+ t.run('(opened, result)=>{open=()=>{opened();return result}}')(picker.resolve,release.promise);
+ const invoke=t.native.invoke.bind(t.native);
+ t.native.invoke=async(name,args)=>{
+   if(name==='copy_document'){copies.push(args);return 'test-copy'}
+   return invoke(name,args);
+ };
+ const copying=t.run('saveProjectCopy()');
+ await picker.promise;
+ t.run("state.client.snapshot={...state.client.snapshot,revision:1};state.revision=1");
+ release.resolve('test-folder');
+ await copying;
+ assert.deepEqual(copies,[]);
+ assert.equal(t.run('state.saving'),false);
+ assert.match(t.elements.get('toast').textContent,/source changed/i);
+});
 
 test('PDF wheel scrolling and Ctrl zoom never compile or mutate native document history',async()=>{
  const t=await setup();let compiles=0;t.control.compile=async()=>{compiles++;throw Error('unexpected compile')};
@@ -3308,17 +3359,36 @@ test('a verified structural result finds the new row on its physical page',async
    state.view.pages=[page1,page2];
    document.activeElement=old;
    const current={surface:{element:old,value:'First\nSecond',selection:{anchor:6,head:6}}};
-   const surface={page:page2,rowAt:()=>inserted,select(head){this.selection={head}},
-     drawSelection(){}};
-   openInlineEdit=(line,page)=>{self.opened=[line.x,page.number];inlineEditContext={surface};return true};
+   const surface={element:$('new-inline-host'),page:page2,rowAt:()=>inserted,
+     select(head){this.selection={head}},drawSelection(){}};
+   openInlineEdit=(line,page)=>{
+     self.opened=[line.x,page.number];inlineEditContext={surface};
+     document.activeElement=surface.element;return true;
+   };
    revealInlineRow=(page,line)=>{self.revealed=[page.number,line.x]};
    closeInlineEdit=()=>{};
-   restoreInlineCaret(current,'First\nSecond',6,target,target.offset,'paragraph split',{deferred:true});
+   restoreInlineCaret(current,'First\nSecond',6,target,target.offset,'paragraph split');
    self.result=surface.selection.head;
  }`);
  assert.deepEqual(Array.from(t.run('self.opened')),[20,2]);
  assert.deepEqual(Array.from(t.run('self.revealed')),[2,20]);
  assert.equal(t.run('self.result'),6);
+});
+
+test('an inactive structural draft retains additional typing without taking focus',async()=>{
+ const t=await setup();
+ t.run(`{
+   const old=$('old-inline-host'),outside=$('outside');
+   const current={surface:{element:old,value:'First!'}};
+   const row={start:0,end:6,line:{x:20}};
+   const target={page:{number:2},entry:{text:'Second',rows:[row]}};
+   document.activeElement=outside;
+   openInlineEdit=()=>{throw Error('inactive draft took focus')};
+   restoreInlineCaret(current,'First',5,target,0,'paragraph split',{deferred:true});
+   self.retainedError=current.error;
+ }`);
+ assert.equal(t.run("document.activeElement.id"),"outside");
+ assert.match(t.run('self.retainedError'),/additional draft is still on the page/);
 });
 
 test('a queued structural draft rebinds its source bytes after a previous publication',async()=>{

@@ -65,7 +65,21 @@
 <textarea id="edit-text" spellcheck="false" aria-label="Edit text"></textarea>
 <p id="edit-help">Edit the selected text and check the PDF for its typeset appearance.</p>
 <button class="primary" type="submit">Apply changes</button></form></dialog>
-<dialog id="recovery-dialog"><div class="modal-heading"><h2>Recover an interrupted Save</h2><button id="recovery-close" type="button" aria-label="Close recovery">×</button></div><p id="recovery-warning"></p><label>Recovery draft<select id="recovery-choice"></select></label><pre id="recovery-files"></pre><div class="object-actions"><button id="recovery-finish" class="primary" type="button">Finish Save</button><button id="recovery-rollback" type="button">Restore earlier files</button><button id="recovery-copy" type="button">Save editor version as a copy</button><button id="recovery-discard" type="button">Discard recovery draft</button></div></dialog>
+<dialog id="recovery-dialog" aria-labelledby="recovery-title" aria-describedby="recovery-warning">
+  <div class="modal-heading">
+    <h2 id="recovery-title">Recover an interrupted Save</h2>
+    <button id="recovery-close" type="button" aria-label="Close recovery">×</button>
+  </div>
+  <p id="recovery-warning"></p>
+  <label>Recovery draft<select id="recovery-choice"></select></label>
+  <pre id="recovery-files"></pre>
+  <div class="object-actions">
+    <button id="recovery-finish" class="primary" type="button">Finish Save</button>
+    <button id="recovery-rollback" type="button">Restore earlier files</button>
+    <button id="recovery-copy" type="button">Save current source as a copy</button>
+    <button id="recovery-discard" type="button">Discard recovery draft</button>
+  </div>
+</dialog>
 <dialog id="unsaved-close-dialog" aria-labelledby="unsaved-close-title">
   <form method="dialog">
     <h2 id="unsaved-close-title">Save changes before closing?</h2>

@@ -76,6 +76,47 @@ fn moved(a: &Inspection, dx: f64, dy: f64) -> Inspection {
 fn compare_move(a: &Inspection, b: &Inspection) -> Result<Verified> {
     compare(a, b, Operation::Displace { dx: 3.0, dy: 8.0 })
 }
+
+#[test]
+fn a_reordered_paragraph_keeps_its_glyph_geometry_on_the_same_page() {
+    let mut before = baseline();
+    before.glyphs[1].target = true;
+    let after = moved(&before, 0.0, 8.0);
+    assert!(verify_reordered_glyph_geometry(&before, &after, false).is_ok());
+    assert!(verify_reordered_glyph_geometry(&before, &moved(&before, 3.0, 8.0), false).is_err());
+
+    let alterations: [fn(&mut Inspection); 5] = [
+        |view: &mut Inspection| view.glyphs[1].bounds.width += 1.0,
+        |view: &mut Inspection| view.glyphs[1].bounds.y += 1.0,
+        |view: &mut Inspection| view.glyphs[1].page = 1,
+        |view: &mut Inspection| view.glyphs[1].target = false,
+        |view: &mut Inspection| view.glyphs.push(view.glyphs[1].clone()),
+    ];
+    for alter in alterations {
+        let mut changed = after.clone();
+        alter(&mut changed);
+        assert!(verify_reordered_glyph_geometry(&before, &changed, false).is_err());
+    }
+}
+
+#[test]
+fn reorder_reflow_requires_matching_heading_indents_and_preserves_glyph_size() {
+    let mut before = baseline();
+    before.glyphs[1].target = true;
+    let mut after = moved(&before, 8.0, 5.0);
+    after.glyphs[1].bounds = bounds(10.0, 28.0);
+
+    assert!(verify_reordered_glyph_geometry(&before, &after, false).is_err());
+    let leaving = verify_reordered_glyph_geometry(&before, &after, true).unwrap();
+    let entering = verify_reordered_glyph_geometry(&after, &before, true).unwrap();
+    assert!(verify_reordered_heading_indents(leaving, entering).is_ok());
+    assert!(verify_reordered_heading_indents(entering, leaving).is_err());
+    assert!(verify_reordered_heading_indents(leaving, entering + 1.0).is_err());
+
+    after.glyphs[1].bounds.height += 2.0;
+    assert!(verify_reordered_glyph_geometry(&before, &after, true).is_err());
+}
+
 #[test]
 fn fractional_prediction_checks_every_pixel_and_keeps_neighbor_geometry_strict(){
     let a=baseline();let b=moved(&a,0.13,4.27);let mut prediction=a.clone();prediction.rasters=b.rasters.clone();

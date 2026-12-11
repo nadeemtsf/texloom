@@ -193,6 +193,7 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
       addEventListener(){},replaceChildren(...children){this.children=children},
       append(...children){for(const child of children)child.parentElement=this;this.children.push(...children)},
       remove(){if(this.parentElement)this.parentElement.children=this.parentElement.children.filter(x=>x!==this)},
+      contains(node){for(let current=node;current;current=current.parentElement)if(current===this)return true;return false},
       focus(){context.document.activeElement=this;this.onfocus?.()},showModal(){this.open=true},close(){this.open=false}};
   }
   for(const match of markup.matchAll(/\bid="([^"]+)"/g)){
@@ -223,7 +224,9 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
       KeyMod:{CtrlCmd:1,Shift:2},KeyCode:{KeyS:3,Enter:4,KeyZ:5,KeyY:6}},
     CanvasController:class{clear(){}bind(){}unbindPages(){}},
     document:{getElementById:id=>elements.get(id)||null,createElement:()=>element(),createDocumentFragment:()=>element(),
-      querySelectorAll:selector=>selector==='dialog[open]'?[...elements.values()].filter(e=>e.open):[],addEventListener:(name,fn)=>{handlers[name]=fn}},
+      querySelectorAll:selector=>selector==='dialog[open]'?[...elements.values()].filter(e=>e.open):[],
+      querySelector(selector){return this.querySelectorAll(selector)[0]??null},
+      addEventListener:(name,fn)=>{handlers[name]=fn}},
     window:{addEventListener(){}},
     setTimeout(fn,delay){const id=++nextTimer;if(delay===800)autoTimers.set(id,fn);return id},
     clearTimeout:id=>autoTimers.delete(id),

@@ -440,12 +440,22 @@ impl Backend {
         Ok(slot.snapshot())
     }
     pub fn document_history(&self, id: &str, base: u64, redo: bool) -> Result<DocumentSnapshot> {
+        use crate::document_protocol::DocumentHistoryReply::{Plain, Visual};
+        self.document_history_reply(id, base, redo).map(|reply| match reply {
+            Plain(snapshot) | Visual { snapshot, .. } => snapshot,
+        })
+    }
+    pub fn document_history_reply(
+        &self, id: &str, base: u64, redo: bool,
+    ) -> Result<crate::document_protocol::DocumentHistoryReply> {
+        use crate::document_protocol::DocumentHistoryReply::{Plain, Visual};
         let mut docs = self.documents.lock().map_err(fail)?;
         let slot = docs.get_mut(id).ok_or("Reopen this project")?;
         slot.require_resolved_source_intents()?;
         if slot.session.revision() != Revision(base) {
             return Err("The source revision changed".into());
         }
+        let visual_entry = slot.session.next_visual_history_revision(redo);
         if (redo && slot.session.can_redo()) || (!redo && slot.session.can_undo()) {
             self.mark_cache_unclean()?;
         }
@@ -459,7 +469,11 @@ impl Backend {
             self.scheduler.cancel_project(id);
             self.record_typing_recovery(id, slot, base, if redo {texloom_build::recovery::Mutation::Redo} else {texloom_build::recovery::Mutation::Undo});
         }
-        Ok(slot.snapshot())
+        let snapshot = slot.snapshot();
+        Ok(match visual_entry {
+            Some(Revision(visual_entry_revision)) => Visual { snapshot, visual_entry_revision },
+            None => Plain(snapshot),
+        })
     }
     #[cfg(test)]
     pub fn document_prepare(

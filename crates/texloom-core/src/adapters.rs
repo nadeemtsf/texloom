@@ -384,6 +384,26 @@ pub fn apply(source: &str, expected: &str, id: usize, key: &str, value: &str) ->
 pub fn apply_project(
     sources: &Sources, main: &str, file: &str, expected: &str, id: usize, key: &str, value: &str,
 ) -> Result<(String, bool)> {
+    apply_project_with_effect(sources, main, file, expected, id, key, value)
+        .map(|(source, effect)| (source, effect == ParameterEffect::ParagraphSpacing))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParameterEffect {
+    Layout,
+    ParagraphSpacing,
+    LocalRasterResize,
+}
+
+pub fn apply_project_with_effect(
+    sources: &Sources,
+    main: &str,
+    file: &str,
+    expected: &str,
+    id: usize,
+    key: &str,
+    value: &str,
+) -> Result<(String, ParameterEffect)> {
     let source = sources.get(file).ok_or("The source file is missing")?;
     if source != expected {
         return Err("The source changed. Review its controls again.".into());
@@ -391,12 +411,19 @@ pub fn apply_project(
     apply_control(source, scan(source, project_break_flows(source, sources, main, file)), id, key, value)
 }
 
-fn apply_control(source: &str, mut controls: Vec<Parsed>, id: usize, key: &str, value: &str) -> Result<(String, bool)> {
+fn apply_control(source: &str, mut controls: Vec<Parsed>, id: usize, key: &str, value: &str) -> Result<(String, ParameterEffect)> {
     if id >= controls.len() {
         return Err("That source control no longer exists".into());
     }
     let parsed = controls.swap_remove(id);
     let paragraph_spacing = parsed.control.kind == "paragraph-spacing";
+    let effect = if paragraph_spacing {
+        ParameterEffect::ParagraphSpacing
+    } else if parsed.control.removable_image && matches!(key, "width" | "height" | "scale") {
+        ParameterEffect::LocalRasterResize
+    } else {
+        ParameterEffect::Layout
+    };
     if let Some(reason) = parsed.control.reason {
         return Err(reason);
     }
@@ -406,7 +433,7 @@ fn apply_control(source: &str, mut controls: Vec<Parsed>, id: usize, key: &str, 
         }
         let mut result = source.to_owned();
         result.replace_range(parsed.command, "");
-        return Ok((result, false));
+        return Ok((result, ParameterEffect::Layout));
     }
     let index = parsed
         .control
@@ -423,7 +450,7 @@ fn apply_control(source: &str, mut controls: Vec<Parsed>, id: usize, key: &str, 
         if let Some(number) = spacing::numeric_replacement(parameter, value)? {
             result.replace_range(parameter.range.clone(), &number);
         }
-        return Ok((result, paragraph_spacing));
+        return Ok((result, effect));
     }
     let value = value.trim();
     let valid = match key {
@@ -489,7 +516,7 @@ fn apply_control(source: &str, mut controls: Vec<Parsed>, id: usize, key: &str, 
                         (slot.clone(), format!("{key}={value}"))
                     }
                 } else if value.is_empty() {
-                    return Ok((source.into(), paragraph_spacing));
+                    return Ok((source.into(), effect));
                 } else {
                     (
                         range.end..range.end,
@@ -497,18 +524,18 @@ fn apply_control(source: &str, mut controls: Vec<Parsed>, id: usize, key: &str, 
                     )
                 }
             } else if value.is_empty() {
-                return Ok((source.into(), paragraph_spacing));
+                return Ok((source.into(), effect));
             } else {
                 (*after..*after, format!("[{key}={value}]"))
             }
         }
     };
     if source[range.clone()] == replacement {
-        return Ok((source.into(), paragraph_spacing));
+        return Ok((source.into(), effect));
     }
     let mut result = source.to_string();
     result.replace_range(range, &replacement);
-    Ok((result, paragraph_spacing))
+    Ok((result, effect))
 }
 
 pub fn style(
