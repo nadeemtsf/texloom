@@ -124,11 +124,41 @@ export class CanvasController {
     this.cancelGesture?.();
     const {pointerId,clientX,clientY}=event,{shell}=page;
     const x=(clientX-shell.getBoundingClientRect().left)/view.scale;
-    const select=this.inlineEdit(line,page,x,{extend:event.shiftKey,drag:true});
+    const trace = event.isTrusted && !event.shiftKey && !event.altKey && !event.ctrlKey && !event.metaKey ?
+      this.diagnostics?.begin('pdf-caret-entry', event.timeStamp) : null;
+    let moved = false;
+    let select;
+    try {
+      select = this.inlineEdit(line, page, x, { extend: event.shiftKey, drag: true });
+    } catch (error) {
+      trace?.finish(performanceOutcome(error));
+      throw error;
+    }
+    if (trace) {
+      const host = document.activeElement;
+      const initial = document.getSelection();
+      if ((select === true || typeof select === 'function') && host?.matches('.pdf-typing') &&
+        host.isContentEditable && initial?.isCollapsed && host.contains(initial.anchorNode)) {
+        const { anchorNode, anchorOffset } = initial;
+        const scale = view.scale;
+        trace.mark('selection-ready');
+        trace.finish('selected', {
+          paint: true,
+          isCurrent: () => {
+            const selection = document.getSelection();
+            return !moved && this.view === view && view.scale === scale &&
+              document.activeElement === host && document.hasFocus() && this.getSession().mode === 'inline' &&
+              selection?.isCollapsed && selection.anchorNode === anchorNode && selection.anchorOffset === anchorOffset;
+          },
+        });
+      } else {
+        trace.finish('refused');
+      }
+    }
     if(typeof select!=='function'){recordClick();return select===true}
     const scroller=shell.closest?.('#preview-scroll');
     const animation=this.eventWindow;
-    let moved=false,lastPoint=null,frame=null;
+    let lastPoint=null,frame=null;
     const selectPoint=(x,y)=>{
       if(this.view!==view){cancel();return}
       // Pointer capture keeps events on the first page. Hit-test the actual

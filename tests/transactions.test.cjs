@@ -36,9 +36,9 @@ async function setup({tracing=false,presentation=false,includedSources={}}={}){
  const {positionDialogNear,clearDialogPosition}=await import('../web/core/dialog-anchor.js');
  const elements=new Map();
  function element(id){if(!elements.has(id))elements.set(id,{id,get ownerDocument(){return context.document},value:'',checked:false,disabled:false,open:false,textContent:'',style:{},dataset:{},classList:{add(){},remove(){},toggle(){},contains(){return false}},setAttribute(){},getAttribute(){return null},replaceChildren(){},append(){},listeners:new Map(),addEventListener(name,fn){this.listeners.set(name,fn)},removeEventListener(name,fn){if(this.listeners.get(name)===fn)this.listeners.delete(name)},contains(){return false},focus(){},showModal(){this.open=true},close(){this.open=false}});return elements.get(id)}
- const model={setValue(){},setEOL(){},getValue:()=>'',getOffsetAt:p=>p.column-1};
+ const model={setValue(){},setEOL(){},getValue:()=>'',getVersionId:()=>1,getOffsetAt:p=>p.column-1};
  const composition={};
- const editor={onDidChangeModelContent(fn){control.onEdit=fn},onDidChangeCursorPosition(){},onDidChangeCursorSelection(fn){control.onSelection=fn},addCommand(){},
+ const editor={getModel:()=>model,onDidChangeModelContent(fn){control.onEdit=fn},onDidChangeCursorPosition(){},onDidChangeCursorSelection(fn){control.onSelection=fn},addCommand(){},
   createContextKey(name,value){const key={value,set(next){this.value=next}};(control.contextKeys??=new Map()).set(name,key);return key},
   addAction(action){(control.actions??=[]).push(action)},hasTextFocus:()=>false,updateOptions(){},onDidCompositionStart(fn){composition.compositionstart=fn},onDidCompositionEnd(fn){composition.compositionend=fn}};
  const control={frames:new Map(),frameId:0,compile:async()=>({ok:true,log:'',seconds:0,engine:'pdflatex',build_id:'new-pdf',objects:[]}),prepare:async result=>({result,pdf:{destroy:async()=>{}},pageCount:1,objects:new Map(),unclosed:new Set(),pageSizes:new Map()})};
@@ -713,13 +713,22 @@ test('enabled tracing observes the production compile and source-feedback bounda
 });
 
 test('a published compile schedules its frame proxy before the busy flag is released',async()=>{
- const t=await setup({tracing:true,presentation:true});await t.run('compile()');
+ const t=await setup({tracing:true,presentation:true});await t.run('homeLauncher.showEditor(); compile()');
  assert.equal(t.run('diagnostics.snapshot().records.length'),0);assert.equal(t.control.frames.size,1);
  for(let n=0;n<2;n++){const [id,callback]=t.control.frames.entries().next().value;t.control.frames.delete(id);callback()}
  const record=t.run('diagnostics.snapshot().records[0]');assert.equal(record.frame_status,'observed');
  assert.equal(record.outcome,'published');assert.ok(Number.isFinite(record.frame_proxy_ms));
  // Synthetic animation callbacks test scheduling only, never measured Windows presentation.
  assert.equal(t.run('state.busy'),false);assert.equal(t.native.history.length,0);
+});
+test('a project parked on Home cannot claim a presentation proxy for its completed compile', async()=>{
+ const t=await setup({tracing:true,presentation:true});
+ await t.run('compile()');
+ const [record]=t.run('diagnostics.snapshot().records');
+ assert.equal(record.outcome,'published');
+ assert.equal(record.frame_status,'superseded');
+ assert.equal(record.frame_proxy_ms,null);
+ assert.equal(t.control.frames.size,0);
 });
 test('typing during compile prevents the older candidate from committing',async()=>{
  const t=await setup();let finish;t.control.compile=()=>new Promise(r=>finish=r);

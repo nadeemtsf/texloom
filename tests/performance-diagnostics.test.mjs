@@ -34,6 +34,41 @@ test('failed random identity stays explicitly unknown and invalid/discarded star
   assert.equal(snapshot.invalid_starts,1);assert.equal(snapshot.discarded,1);assert.equal(snapshot.records.length,0);
 });
 
+test('trusted event starts preserve pre-handler time and reject invalid clock origins', () => {
+  const h = harness();
+  for (const timestamp of [-1, 101, NaN, Infinity]) {
+    assert.equal(h.diagnostics.begin('pdf-draft-feedback', timestamp), null);
+  }
+  const trace = h.diagnostics.begin('pdf-draft-feedback', 92);
+  trace.mark('input-received');
+  h.at(103);
+  trace.mark('feedback-updated');
+  trace.finish('feedback', {paint: true});
+  h.frame(110);
+  h.frame(126);
+  const snapshot = h.diagnostics.snapshot();
+  assert.equal(snapshot.invalid_starts, 4);
+  const [record] = snapshot.records;
+  assert.equal(record.started_ms, 92);
+  assert.equal(record.operation_ms, 11);
+  assert.equal(record.frame_proxy_ms, 34);
+  assert.deepEqual(record.phases.map(phase => phase.offset_ms), [8, 11]);
+});
+
+test('a document becoming hidden finalizes the pending proxy without waiting for a frame', () => {
+  const document = new EventTarget();
+  document.visibilityState = 'visible';
+  const h = harness({document});
+  h.diagnostics.begin('pdf-caret-entry').finish('selected', {paint: true});
+  document.visibilityState = 'hidden';
+  document.dispatchEvent(new Event('visibilitychange'));
+  const [record] = h.diagnostics.snapshot().records;
+  assert.equal(record.frame_status, 'hidden');
+  assert.equal(record.frame_proxy_ms, null);
+  assert.equal(h.diagnostics.snapshot().active, 0);
+  assert.equal(h.frames.size + h.timers.size, 0);
+});
+
 test('publication and the two-frame opportunity are distinct, bounded timestamps',()=>{
   const h=harness(),trace=h.diagnostics.begin('text-move');
   h.at(130);trace.mark('build-returned');h.at(150);trace.mark('published');
