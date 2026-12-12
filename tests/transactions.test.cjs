@@ -217,6 +217,41 @@ test('Save cannot follow a different project after PDF draft verification',async
  assert.equal(t.run('state.saving'),false);
 });
 
+test('Save revisits a focused passage edited during sibling verification', async () => {
+  const t = await setup();
+  const events = [];
+  t.run(`events => {
+    const focused = { entry: { text: 'Original' }, surface: { value: 'First draft' } };
+    inlineSessions.add(focused);
+    inlineEditContext = focused;
+    let pass = 0;
+    finishInlineEdit = async ({ verify, keepFocus }) => {
+      events.push({ verify, keepFocus, draft: focused.surface.value });
+      focused.entry.text = focused.surface.value;
+      state.sources['main.tex'] = focused.entry.text;
+      if (pass++ === 0) {
+        focused.surface.value = 'Newer draft';
+      }
+      return true;
+    };
+    state.client.flush = async () => events.push('flush');
+    state.client.save = async () => {
+      events.push('save');
+      return { sources: { ...state.sources }, main: 'main.tex', engine: state.engine };
+    };
+  }`)(events);
+
+  await t.run('saveProject()');
+  assert.deepEqual(structuredClone(events), [
+    { verify: true, keepFocus: true, draft: 'First draft' },
+    { verify: true, keepFocus: true, draft: 'Newer draft' },
+    'flush',
+    'save',
+  ]);
+  assert.equal(t.run('state.saved["main.tex"]'), 'Newer draft');
+  assert.equal(t.run('inlineEditContext.saving'), false);
+});
+
 test('Save a copy refuses when the source revision changes in the folder picker',async()=>{
  const t=await setup();
  const picker=Promise.withResolvers(),release=Promise.withResolvers(),copies=[];
@@ -2643,7 +2678,18 @@ test('exact Backspace drafts locally with Auto compile off and sends exact selec
      this.selection={anchor,head:anchor};
    }};
  const context={entry,surface};
- t.run('(context, sent)=>{state.pdf={};state.sources[context.entry.file]=context.entry.expected_source;$("auto").checked=false;inlineSessions.add(context);textOperation=async(selection,options)=>{sent.push({selection,options});return false}}')(context,sent);
+ t.run(`(context, sent) => {
+   const { entry } = context;
+   state.pdf = {};
+   state.sources[entry.file] = entry.expected_source;
+   state.view.inlineIndex = { entries: [entry], bySource: new Map([[entry.file, new Map([[entry.start, entry]])]]) };
+   $('auto').checked = false;
+   inlineSessions.add(context);
+   textOperation = async (selection, options) => {
+     sent.push({ selection, options });
+     return false;
+   };
+ }`)(context,sent);
  let prevented=0;
  t.run('inlineKeydown')({key:'Backspace',preventDefault(){prevented++}},context);
  assert.equal(prevented,1);
@@ -2950,6 +2996,7 @@ test('a completely erased PDF paragraph commits the exact deletion and reopens a
    const context={entry,surface};
    inlineSessions.add(context);inlineEditContext=context;document.activeElement=surface.element;
    state.sources['main.tex']=raw;$('auto').checked=false;
+   state.view.inlineIndex = { entries: [entry], bySource: new Map([[entry.file, new Map([[entry.start, entry]])]]) };
    const target={entry:{file:'main.tex'},offset:7};
    textOperation=async(selection,options)=>{requests.push({selection,options});state.sources['main.tex']=raw.replace('Quiet text.','');return true};
    state.view.caretAfterDeletion=target;
@@ -2967,6 +3014,26 @@ test('a completely erased PDF paragraph commits the exact deletion and reopens a
  assert.equal(requests[0].options.inlinePolicy.emptyPlainParagraph,true);
  assert.equal(requests[0].options.inlinePolicy.caretAfter,7);
  assert.equal(t.run('self.focused'),true);
+});
+
+test('a PDF deletion draft cannot publish after its passage mapping is replaced', async () => {
+  const fixture = await clipboardPDFDraft();
+  const { t } = fixture;
+  const context = t.run('inlineEditContext');
+  t.elements.get('auto').checked = false;
+  fixture.select(8, 3);
+  t.run('inlineKeydown')({ key: 'Delete', preventDefault() {} }, context);
+  const draft = fixture.surface.value;
+  assert.notEqual(draft, fixture.original);
+
+  t.run(`{
+    const { entry } = inlineEditContext;
+    state.view.inlineIndex.bySource.get(entry.file).set(entry.start, { ...entry });
+  }`);
+  assert.equal(await t.run('flushInlineEdit')(context), false);
+  assert.equal(fixture.builds(), 0);
+  assert.equal(fixture.surface.value, draft);
+  assert.equal(t.run('state.sources["main.tex"]'), fixture.original);
 });
 
 async function browserCompositionHandoff(){

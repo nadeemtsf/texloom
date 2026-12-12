@@ -215,9 +215,14 @@ function dirty(projectState = state) {
   return restoredDirty || !!client?.pending || !!client?.error || !sameSources(sources, saved) ||
     !!savedProfile && (project?.main !== savedProfile.main || engine !== savedProfile.engine);
 }
-function status(text) {
-  const label = text || (dirty() ? 'Unsaved changes' : 'All changes saved'), element = $('status');
-  if (element.textContent !== label) element.textContent = label;
+let showingDraftStatus = false;
+function status(text, inlinePending = hasInlineDrafts()) {
+  showingDraftStatus = inlinePending;
+  const label = inlinePending ? 'Unsaved PDF edits' : text || (dirty() ? 'Unsaved changes' : 'All changes saved');
+  const element = $('status');
+  if (element.textContent !== label) {
+    element.textContent = label;
+  }
 }
 function acceptDocument(snapshot) {
   if (snapshot.revision !== state.revision || snapshot.engine !== state.engine || snapshot.main !== state.project?.main) {
@@ -275,6 +280,9 @@ function updateControls() {
   typingRecovery?.renderProtection();
   pdfPageActions.update();
   const inlinePending = hasInlineDrafts();
+  if (inlinePending !== showingDraftStatus) {
+    status(undefined, inlinePending);
+  }
   if (activeProjectTabButton && activeProjectTabButton.dataset.projectTab === state.project?.id)
     setProjectTabUnsaved(activeProjectTabButton, inlinePending || dirty());
   const ready = fresh() && !inlinePending, object = ready && !!state.objectSelection;
@@ -470,6 +478,8 @@ async function cancelCompile() {
   // Cancel invalidates the Compile request. A composition already bound to
   // the current passage can still settle against the same source and PDF.
   for (const context of inlineSessions) {
+    clearTimeout(context.timer);
+    context.timer = null;
     context.compileAfterComposition = null;
     const selection = context.compositionSelection;
     if (selection?.identity === compositionIdentity && selection.entry === context.entry)
@@ -575,6 +585,9 @@ function restoreInlineDrafts(parked) {
   surfaceElements.scroller.append(parked.fragment);
   inlineEditContext=parked.current||[...inlineSessions].at(-1)||null;
   for (const context of inlineSessions) {
+    if (context.surface.unmapped) {
+      continue;
+    }
     const page=parked.view===state.view&&state.view?.pages.find(page=>page.number===context.entry.page);
     if (page) context.surface.position(page, context.entry, state.view.scale, surfaceElements.scroller);
     if(page&&!closingTabs&&inlineDirty(context)&&!context.error)queueInlineEdit(context);
@@ -756,24 +769,55 @@ function saveWorkspace() {
 
 async function saveProject() {
   const { client, project, current } = saveWorkspace();
+  const epoch = state.buildEpoch;
   const canStart = () => client && project && current() &&
-    !state.saving && !state.opening && !state.mutating && !state.composing;
-  if (!canStart()) return;
-  if (inlineEditContext && !await finishInlineEdit({ verify: true, keepFocus: true })) return;
-  if (!canStart()) return;
-  if (state.busy) return toast('Wait for the current compilation before saving.');
-  state.saving = true; editorReadOnly(); updateControls();
+    state.buildEpoch === epoch && !state.saving && !state.opening && !state.mutating && !state.composing;
+  if (!canStart()) {
+    return;
+  }
+  // A focused passage can receive more input while a later passage verifies.
+  // Revisit it before locking the source for the native Save.
+  if (inlineEditContext) {
+    do {
+      const finished = await finishInlineEdit({ verify: true, keepFocus: true });
+      if (!finished || !canStart()) {
+        return;
+      }
+    } while (hasInlineDrafts());
+  }
+  if (state.busy) {
+    return toast('Wait for the current compilation before saving.');
+  }
+  // Only the focused host survives the flush. Its next draft belongs to
+  // a later Save and can start verification once this write releases the lock.
+  const focused = inlineEditContext;
+  if (focused) {
+    focused.saving = true;
+  }
+  state.saving = true;
+  editorReadOnly();
+  updateControls();
   try {
     await client.flush();
-    if (!current()) return;
+    if (!current() || state.buildEpoch !== epoch) {
+      return;
+    }
+    if (hasInlineDrafts()) {
+      toast('The PDF text changed before saving. Choose Save again.');
+      return;
+    }
     const saved = await client.save();
-    if (state.client !== client || state.project !== project) return;
+    if (state.client !== client || state.project !== project) {
+      return;
+    }
     state.saved = { ...saved.sources };
     state.savedProfile = { main: saved.main, engine: saved.engine };
     state.restoredDirty = false;
     project.draft_warning = null;
     status();
-    if (current()) toast('Project source saved.');
+    if (current()) {
+      toast(hasInlineDrafts() ? 'Project source saved. Newer PDF edits are still unsaved.' : 'Project source saved.');
+    }
   } catch (error) {
     if (current()) {
       toast(message(error));
@@ -781,7 +825,15 @@ async function saveProject() {
       await refreshSaveRecoveries({ client, project, owns: current }).catch(() => {});
     }
   } finally {
-    state.saving = false; editorReadOnly(); updateControls();
+    state.saving = false;
+    editorReadOnly();
+    updateControls();
+    if (focused) {
+      focused.saving = false;
+      if (inlineSessions.has(focused) && !focused.composing && inlineDirty(focused)) {
+        queueInlineEdit(focused);
+      }
+    }
   }
 }
 async function saveProjectCopy() {
@@ -2157,7 +2209,7 @@ function openInlineEdit(line, page, x, { extend = false, drag = false, word = fa
       context.selectionInput = null;
       if (!acceptsInput(event)) { event.preventDefault(); return }
       if (!event.isComposing && !context.composing) capturePdfDraftSelection(context);
-      if (selectionOnly || context.pendingAdjacentDelete || pdfTextRange?.owner === context) {
+      if (selectionOnly || (surface.unmapped && !context.composing) || context.pendingAdjacentDelete || pdfTextRange?.owner === context) {
         event.preventDefault(); return;
       }
       if (!event.isTrusted || event.inputType !== 'insertText' || !event.data || event.isComposing ||
@@ -2259,12 +2311,23 @@ function openInlineEdit(line, page, x, { extend = false, drag = false, word = fa
         context.trustedCompositionInput = null;
         sameHostCompositionInput = null;
         context.compositionBlurred = false;
-        if (!ownsInput()) releaseInput();
+        if (!ownsInput() || surface.unmapped) {
+          releaseInput();
+        }
         const request = context.compileAfterComposition;
         context.compileAfterComposition = null;
         const resume = ownsDeferredCompile(request);
         const original = context.compositionSelection;
         context.compositionSelection = null;
+        if (surface.unmapped) {
+          if (inlineDirty(context)) {
+            surface.refresh();
+            updateControls();
+          } else {
+            closeInlineEdit(context);
+          }
+          return;
+        }
         if (context.virtualComposition) {
           context.virtualComposition = false;
           restoreVirtualDraft();
@@ -2300,7 +2363,9 @@ function openInlineEdit(line, page, x, { extend = false, drag = false, word = fa
     node.addEventListener('compositionend', context.onCompositionEnd);
     node.onfocus = () => {
       context.compositionBlurred = false;
-      if (!selectionOnly) node.contentEditable = 'plaintext-only';
+      if (!selectionOnly && !surface.unmapped) {
+        node.contentEditable = 'plaintext-only';
+      }
       inlineEditContext = context; updateControls();
     };
     node.onblur = event => {
@@ -2312,10 +2377,16 @@ function openInlineEdit(line, page, x, { extend = false, drag = false, word = fa
       // Let a composition that began here finish before disabling its host.
       if (!context.composing) releaseInput();
       // Pointer focus can move to another passage while verification is pending.
+      const epoch = state.buildEpoch;
       setTimeout(() => {
-        if (!inlineSessions.has(context) || node.contains(document.activeElement)) return;
-        if (!context.composing && !inlineDirty(context) && !context.inFlight) closeInlineEdit(context);
-        else if (!context.composing) queueInlineEdit(context);
+        if (!inlineSessions.has(context) || node.contains(document.activeElement) || context.composing || context.inFlight) {
+          return;
+        }
+        if (!inlineDirty(context)) {
+          closeInlineEdit(context);
+        } else if (!context.error && state.buildEpoch === epoch) {
+          queueInlineEdit(context);
+        }
       }, 0);
     };
     node.onkeydown = event => inlineKeydown(event, context);
@@ -2686,6 +2757,9 @@ function copyInlineText(event, context) {
 
 async function cutInlineText(event, context) {
   event.preventDefault();
+  if (context.surface.unmapped) {
+    return toast(context.error);
+  }
   if (!event.isTrusted || context.composing || document.activeElement !== context.surface.element) return;
   const range = pdfTextRange?.owner === context ? pdfTextRange : null;
   if (!range && isPdfSelectionOnly(context.entry)) return toast('Use the source editor to change this passage.');
@@ -2732,6 +2806,9 @@ async function cutInlineText(event, context) {
 
 function pasteInlineText(event, context) {
   event.preventDefault();
+  if (context.surface.unmapped) {
+    return toast(context.error);
+  }
   if (document.activeElement !== context.surface.element) return;
   if (isPdfSelectionOnly(context.entry)) return toast('Use the source editor to change this passage.');
   if (pdfTextRange?.owner === context) return toast('Select one editable PDF passage before pasting.');
@@ -2897,8 +2974,11 @@ async function commitAdjacentPdfDelete(context, automatic) {
       if (other === context) continue;
       const previous = other.entry;
       if (previous.file === entry.file && previous.start < entry.end && entry.start < previous.end) {
-        if (!inlineDirty(other) && !other.composing) closeInlineEdit(other);
-        else other.error = 'The deletion changed this passage. Your additional draft is still available.';
+        if (!inlineDirty(other) && !other.composing) {
+          closeInlineEdit(other);
+        } else {
+          retainUnmappedDraft(other);
+        }
         continue;
       }
       const start = previous.file === entry.file && previous.start >= entry.end ? previous.start + delta : previous.start;
@@ -2921,6 +3001,22 @@ async function commitAdjacentPdfDelete(context, automatic) {
 }
 
 function inlineKeydown(event, context) {
+  if (context.surface.unmapped) {
+    if (event.isComposing || context.composing) {
+      return;
+    }
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      closeInlineEdit(context);
+    } else if (event.ctrlKey && event.key.toLowerCase() === 'a') {
+      event.preventDefault();
+      document.getSelection()?.selectAllChildren(context.surface.element);
+    } else if (event.ctrlKey && ['s', 'enter', 'x', 'v', 'z', 'y'].includes(event.key.toLowerCase())) {
+      event.preventDefault();
+      toast(context.error);
+    }
+    return;
+  }
   const vertical = event.key === 'ArrowUp' || event.key === 'ArrowDown';
   if (!vertical || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey)
     context.surface.verticalX = null;
@@ -3130,6 +3226,10 @@ function inlineKeydown(event, context) {
 
 function queueInlineEdit(context) {
   if (!inlineSessions.has(context)) return;
+  if (context.surface.unmapped || context.saving) {
+    updateControls();
+    return;
+  }
   if (context.previewRecovery && !restoreDraftFromPreview(context)) { updateControls(); return }
   context.error = ''; updateControls();
   clearTimeout(context.timer);
@@ -3223,14 +3323,39 @@ function restoreDraftFromPreview(context) {
   context.previewRecovery = null;
   return true;
 }
+function retainUnmappedDraft(context) {
+  clearTimeout(context.timer);
+  context.timer = null;
+  context.error = 'The PDF changed. Copy this draft, then press Escape to dismiss it.';
+  const { surface } = context;
+  // The old page canvas has been removed. Keep the actual text visible for
+  // copying, and let any composition already in progress finish on its host.
+  surface.unmapped = true;
+  surface.element.setAttribute('aria-readonly', 'true');
+  if (!context.composing) {
+    surface.element.contentEditable = 'false';
+  }
+  surface.refresh();
+}
+
 function rebindInlineContext(context, start, text) {
-  const next = state.view.inlineIndex?.bySource.get(context.entry.file)?.get(start);
-  if (!next || next.text !== text) {
-    context.error = 'The edited passage moved outside its mapped page. Your draft is still available.';
+  if (context.surface.unmapped) {
     return;
   }
-  const { surface } = context, page = state.view.pages.find(p => p.number === next.page);
   const previous = context.entry;
+  const next = state.view.inlineIndex?.bySource.get(previous.file)?.get(start);
+  // The input host was created with the original passage's editing permissions.
+  // Reflow can split a sibling paragraph across pages or remove its mapping.
+  if (!next || next.text !== text || isPdfSelectionOnly(next) !== isPdfSelectionOnly(previous)) {
+    if (!context.composing && !inlineDirty(context)) {
+      closeInlineEdit(context);
+      return;
+    }
+    retainUnmappedDraft(context);
+    return;
+  }
+  const { surface } = context;
+  const page = state.view.pages.find(p => p.number === next.page);
   context.entry = next;
   if (context.historyBefore?.entry === previous) {
     const selection = context.historyBefore.selection;
@@ -3271,7 +3396,13 @@ function rebindInlineContext(context, start, text) {
     }
   }
   const activeRow = surface.adoptPage(page, next, state.view.scale, surfaceElements.scroller, { composing: context.composing });
-  if (activeRow) revealInlineRow(page, activeRow.line);
+  if (activeRow) {
+    const destination = next.multiPage ? state.view.pages.find(p => p.number === activeRow.line.page) : page;
+    if (destination && destination !== page) {
+      surface.position(destination, next, state.view.scale, surfaceElements.scroller);
+    }
+    revealInlineRow(destination ?? page, activeRow.line);
+  }
 }
 
 async function flushInlineEdit(context, format = null, { automatic = false, splitAt = null, join = null } = {}) {
@@ -3279,8 +3410,19 @@ async function flushInlineEdit(context, format = null, { automatic = false, spli
   context.timer = null;
   // Serialize source transactions. All active surfaces remain editable while
   // older drafts are being compiled and independently verified.
-  while (inlineTransaction) await inlineTransaction;
+  const epoch = state.buildEpoch;
+  while (inlineTransaction) {
+    const samePassage = context.inFlight;
+    const accepted = await inlineTransaction;
+    if (state.buildEpoch !== epoch || (!accepted && (samePassage || !automatic))) {
+      return false;
+    }
+  }
   if (!inlineSessions.has(context)) return true;
+  if (context.surface.unmapped) {
+    toast(context.error);
+    return false;
+  }
   if (context.composing || context.previewRecovery) return false;
   if (context.pendingAdjacentDelete) return commitAdjacentPdfDelete(context, automatic);
   const entry = context.entry, draft = context.surface.value;
@@ -3336,6 +3478,11 @@ async function flushInlineEdit(context, format = null, { automatic = false, spli
   if ((format || structure) && text !== entry.text) return false;
   if (!format && !structure && text === entry.text) return true;
   if (automatic && !$('auto').checked) return false;
+  if (isPdfSelectionOnly(entry) || state.view?.inlineIndex?.bySource.get(entry.file)?.get(entry.start) !== entry) {
+    context.error = draftRecoveryMatchFailure;
+    updateControls();
+    return false;
+  }
   if (!fresh() || state.sources[entry.file] !== entry.expected_source) {
     context.error = 'The source changed. Your draft is still on the page.'; updateControls(); return false;
   }
@@ -3419,6 +3566,7 @@ async function flushInlineEdit(context, format = null, { automatic = false, spli
         'Texloom could not verify this edit. Your draft is still on the page.';
       return false;
     }
+    context.error = '';
     context.historyBefore = null;
     if (context.pendingPlainDelete === pendingDelete) context.pendingPlainDelete = null;
     if (context.pendingReplacement === pendingReplacement) context.pendingReplacement = null;
@@ -3431,8 +3579,12 @@ async function flushInlineEdit(context, format = null, { automatic = false, spli
       const old = other.entry;
       if ((structure || multilineReplacement) && other === context) continue;
       if (join && (old === join.first || old === join.second)) {
-        if (other.surface.value === old.text && !other.composing) closeInlineEdit(other);
-        else { joinedDraft = true; other.error = 'The bullet join completed. Your additional draft is still on the page.' }
+        if (other.surface.value === old.text && !other.composing) {
+          closeInlineEdit(other);
+        } else {
+          joinedDraft = true;
+          retainUnmappedDraft(other);
+        }
         continue;
       }
       if (other === context && (policy.emptyPlainParagraph || !text.trim())) {
@@ -3486,9 +3638,17 @@ async function flushInlineEdit(context, format = null, { automatic = false, spli
     inlineTransaction = null; context.inFlight = false; updateControls();
     if (!inlineSessions.has(context)) return;
     const latest = context.surface.value;
-    const mapped=state.view?.inlineIndex?.bySource.get(context.entry.file)?.get(context.entry.start)===context.entry;
-    if(inlineDirty(context)&&(!context.error||latest!==draft&&mapped&&fresh()))queueInlineEdit(context);
-    else if (!context.error && document.activeElement !== context.surface.element) closeInlineEdit(context);
+    const mapped = state.view?.inlineIndex?.bySource.get(context.entry.file)?.get(context.entry.start) === context.entry;
+    if (context.composing) {
+      return;
+    }
+    if (inlineDirty(context)) {
+      if (state.buildEpoch === epoch && (!context.error || (latest !== draft && mapped && fresh()))) {
+        queueInlineEdit(context);
+      }
+    } else if (!context.error && document.activeElement !== context.surface.element) {
+      closeInlineEdit(context);
+    }
   });
   return inlineTransaction;
 }
@@ -3501,6 +3661,9 @@ async function finishInlineEdit({ verify = false, keepFocus = false } = {}) {
   for (const context of inlineSessions) {
     while (inlineSessions.has(context)) {
       if (!await flushInlineEdit(context, null, { automatic: !verify })) return false;
+      if (context.composing) {
+        return false;
+      }
       if (context.surface.value === context.entry.text) {
         if (!keepFocus || document.activeElement !== context.surface.element) closeInlineEdit(context);
         break;
@@ -3769,7 +3932,9 @@ function relayoutWorkspacePDF() {
   }
   // A width change moves the page shell. Keep the draft at its existing PDF coordinates.
   for (const { surface, entry } of inlineSessions) {
-    if (surface.page) surface.position(surface.page, entry, view.scale, surfaceElements.scroller);
+    if (surface.page && !surface.unmapped) {
+      surface.position(surface.page, entry, view.scale, surfaceElements.scroller);
+    }
   }
 }
 const paneDivider = $('pane-divider'), workspacePanes = $('workspace-panes');

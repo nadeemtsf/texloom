@@ -69,6 +69,7 @@ function paragraphDraftText(element){
 export class InlineSurface {
   constructor(element) {
     this.element=element;
+    this.unmapped = false;
     this.markers=element.ownerDocument.createElement('div');
     this.markers.className='pdf-typing-selection';
     this.markers.setAttribute('aria-hidden','true');
@@ -206,10 +207,12 @@ export class InlineSurface {
       this.caretBoundaries=graphemeBoundaries(value);
     }
     this.textOffsets=simpleTextOffsets(this.element,value);
-    this.draftRows=changed?paintInlineDraft(this.draft,this.page,this.entry,value,this.scale,this.preferredRow):null;
+    this.draftRows = changed && !this.unmapped
+      ? paintInlineDraft(this.draft, this.page, this.entry, value, this.scale, this.preferredRow)
+      : null;
     this.draft.hidden=!this.draftRows;
     this.updateDraftHit();
-    this.element.classList.toggle('pdf-typing-draft',changed&&!this.draftRows);
+    this.element.classList.toggle('pdf-typing-draft', this.unmapped || (changed && !this.draftRows));
     this.drawSelection();
   }
   clearDraftHit() {
