@@ -21,7 +21,7 @@ function setup({failure=null,parent='COPY-PARENT',busy=false,drafts=[],confirmed
   const saved=state.saved;
   const acknowledged={revision:2,main:'main.tex',engine:'pdflatex',sources:{...state.sources}};
   state.client.snapshot=acknowledged;
-  const context={state,inlineEditContext:null,clone:structuredClone,editorReadOnly:()=>events.push(['readonly',!!state.saving]),updateControls:()=>{},
+  const context={state,inlineEditContext:null,inlineTransaction:null,inlineSessions:new Set(),clone:structuredClone,editorReadOnly:()=>events.push(['readonly',!!state.saving]),updateControls:()=>{},
     status:()=>events.push('status'),toast:text=>events.push(['toast',text]),message:error=>error.message||String(error),
     $:element,document:{createElement:()=>({}),addEventListener(){},
       querySelector:selector=>selector==='dialog[open]'&&element('recovery-dialog').open?element('recovery-dialog'):null},

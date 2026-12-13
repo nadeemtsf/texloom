@@ -252,6 +252,51 @@ test('Save revisits a focused passage edited during sibling verification', async
   assert.equal(t.run('inlineEditContext.saving'), false);
 });
 
+for (const outcome of ['accepted', 'refused', 'superseded']) test(
+  'Save waits for a committing PDF edit when the transaction is ' + outcome,
+  async () => {
+    const t = await setup();
+    const transaction = Promise.withResolvers();
+    const events = [];
+    t.run(`(pending, events) => {
+      const original = state.sources['main.tex'];
+      state.busy = true;
+      state.mutating = true;
+      inlineEditContext = { entry: { text: 'Original' }, surface: { value: 'Edited' } };
+      inlineSessions.add(inlineEditContext);
+      inlineTransaction = pending.then(accepted => {
+        inlineSessions.clear();
+        inlineEditContext = null;
+        inlineTransaction = null;
+        state.busy = false;
+        state.mutating = false;
+        if (accepted) state.sources['main.tex'] = original + '\\n% Committed PDF edit';
+        return accepted;
+      });
+      state.client.flush = async () => events.push('flush');
+      state.client.save = async () => {
+        events.push('save');
+        return { sources: { ...state.sources }, main: 'main.tex', engine: 'auto' };
+      };
+    }`)(transaction.promise, events);
+
+    const saving = t.run('saveProject()');
+    const repeated = t.run('saveProject()');
+    await Promise.resolve();
+    assert.deepEqual(events, []);
+    if (outcome === 'superseded') t.run('state.buildEpoch++');
+    transaction.resolve(outcome !== 'refused');
+    await Promise.all([saving, repeated]);
+
+    if (outcome === 'accepted') {
+      assert.deepEqual(events, ['flush', 'save']);
+      assert.match(t.run('state.saved["main.tex"]'), /% Committed PDF edit$/u);
+    } else {
+      assert.deepEqual(events, []);
+      assert.doesNotMatch(t.run('state.saved["main.tex"]'), /% Committed PDF edit$/u);
+    }
+  });
+
 test('Save a copy refuses when the source revision changes in the folder picker',async()=>{
  const t=await setup();
  const picker=Promise.withResolvers(),release=Promise.withResolvers(),copies=[];

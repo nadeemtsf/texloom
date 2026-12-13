@@ -770,21 +770,24 @@ function saveWorkspace() {
 async function saveProject() {
   const { client, project, current } = saveWorkspace();
   const epoch = state.buildEpoch;
-  const canStart = () => client && project && current() &&
-    state.buildEpoch === epoch && !state.saving && !state.opening && !state.mutating && !state.composing;
-  if (!canStart()) {
-    return;
+  const ownsRequest = () => client && project && current() && state.buildEpoch === epoch &&
+    !state.saving && !state.opening && !state.composing;
+  // The new PDF can already be visible while the inline transaction still
+  // owns the mutation lock. A structural edit may also retire its input host.
+  // Wait on the transaction itself, then resolve the surviving hosts afresh.
+  while (true) {
+    if (!ownsRequest()) return;
+    if (inlineTransaction) {
+      if (!await inlineTransaction) return;
+      continue;
+    }
+    if (state.mutating) return;
+    if (!inlineEditContext && !inlineSessions.size) break;
+    if (!await finishInlineEdit({ verify: true, keepFocus: true }) || !ownsRequest()) return;
+    // A focused passage can receive more input while a sibling verifies.
+    if (!hasInlineDrafts()) break;
   }
-  // A focused passage can receive more input while a later passage verifies.
-  // Revisit it before locking the source for the native Save.
-  if (inlineEditContext) {
-    do {
-      const finished = await finishInlineEdit({ verify: true, keepFocus: true });
-      if (!finished || !canStart()) {
-        return;
-      }
-    } while (hasInlineDrafts());
-  }
+  if (!ownsRequest() || state.mutating) return;
   if (state.busy) {
     return toast('Wait for the current compilation before saving.');
   }
@@ -3661,6 +3664,7 @@ async function finishInlineEdit({ verify = false, keepFocus = false } = {}) {
   for (const context of inlineSessions) {
     while (inlineSessions.has(context)) {
       if (!await flushInlineEdit(context, null, { automatic: !verify })) return false;
+      if (!inlineSessions.has(context)) break;
       if (context.composing) {
         return false;
       }
