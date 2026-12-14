@@ -52,7 +52,7 @@ test('paused draft recovery offers Save, Discard or Cancel without touching a dr
     Object.assign(t.controller,{
       isDirty:()=>dirty,
       chooseUnsavedAction:async()=>choice,
-      saveProject:async()=>{saved=true;if(saveSucceeds)dirty=false},
+      saveProject:async()=>{saved=true;if(saveSucceeds)dirty=false;return saveSucceeds},
     });
     t.state.recovery=null;
     await t.controller.handle(first);
@@ -68,4 +68,21 @@ test('paused draft recovery offers Save, Discard or Cancel without touching a dr
       assert.ok(!t.events.some(e=>e[0]==='close_document'));
     }
   }
+});
+
+test('a refused PDF edit cannot authorize close merely because the original source is clean', async () => {
+  const t = setup();
+  let dirty = true;
+  Object.assign(t.controller, {
+    isDirty: () => dirty,
+    chooseUnsavedAction: async () => 'save',
+    saveProject: async () => { dirty = false; return false },
+  });
+  const event = t.event();
+  await t.controller.handle(event);
+  assert.equal(event.prevented, true);
+  assert.equal(dirty, false);
+  assert.equal(t.controller.approvedClose, false);
+  assert.equal(t.events.includes('request-close'), false);
+  assert.equal(t.events.some(e => Array.isArray(e) && e[0] === 'close_document'), false);
 });

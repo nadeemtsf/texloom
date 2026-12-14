@@ -556,6 +556,14 @@ impl Backend {
         {
             return Err("Choose a .pdf output filename".into());
         }
+        let parent = target.parent().ok_or("Missing export folder")?.canonicalize().map_err(fail)?;
+        let destination = parent.join(target.file_name().ok_or("Missing PDF name")?);
+        if let Ok(relative) = destination.strip_prefix(&build.receipt.project_root) {
+            let name = relative.to_string_lossy().replace('\\', "/").to_ascii_lowercase();
+            if texloom_build::assets::owned(&name) || name.starts_with(".texloom-assets/") {
+                return Err("Choose a PDF destination outside the imported image storage".into());
+            }
+        }
         if let Ok(resolved) = target.canonicalize() {
             if build.receipt.assets.iter().any(|(name, asset)| {
                 asset.path == resolved && build.receipt.used_project_inputs.contains(name)

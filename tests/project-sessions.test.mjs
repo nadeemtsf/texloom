@@ -9,6 +9,75 @@ function projectFixture(id, revision) {
     canUndo:true,canRedo:false,view:{owner:id},pdf:{owner:id}};
 }
 
+test('a command belongs to one activation even when its project and PDF return unchanged', () => {
+  const sessions = new ProjectSessions();
+  const state = {...projectFixture('first', 1), buildEpoch: 0};
+  const {project, client, view} = state;
+  sessions.remember(project, client);
+  const commands = sessions.commands({
+    getState: () => state,
+    available: name => name === 'save' && !state.saving,
+    handlers: {save: owns => owns},
+  });
+  const owns = commands.run('save');
+  assert.equal(owns(), true);
+  sessions.park(state, {});
+  assert.equal(commands.can('save'), false);
+  sessions.activate(project.id, state);
+  assert.equal(state.view, view);
+  assert.equal(owns(), false);
+  assert.equal(commands.run('save')(), true);
+  state.saving = true;
+  assert.equal(commands.run('save'), undefined);
+});
+
+test('tab rendering preserves the focused control, respects a new focus owner and disposes shortcuts', () => {
+  const sessions = new ProjectSessions();
+  const state = projectFixture('first', 0);
+  sessions.remember(state.project, state.client);
+  const listeners = new Map();
+  const eventWindow = {
+    addEventListener(type, fn) { listeners.set(type, fn); },
+    removeEventListener(type, fn) { if (listeners.get(type) === fn) listeners.delete(type); },
+  };
+  const document = {
+    body: {}, querySelectorAll: () => [],
+    createElement() {
+      return {
+        dataset: {}, attributes: {}, focus() { document.activeElement = this; },
+        setAttribute(name, value) { this.attributes[name] = value; },
+        append(...children) { this.children = children; },
+      };
+    },
+  };
+  const homeButton = document.createElement();
+  const strip = {
+    children: [], fallback: document.body,
+    contains(button) { return this.children.some(group => group.children.includes(button)); },
+    replaceChildren(...groups) {
+      if (this.contains(document.activeElement)) document.activeElement = this.fallback;
+      this.children = groups;
+    },
+  };
+  const tabs = sessions.createTabControls({
+    document, eventWindow, strip, homeButton, onHome: () => false,
+    isUnsaved: () => false, activate() {}, close() {},
+  });
+  tabs.render();
+  strip.children[0].children[1].focus();
+  tabs.render();
+  assert.equal(document.activeElement, strip.children[0].children[1]);
+  tabs.updateActive('first', true);
+  assert.equal(tabs.focusDestination().attributes['aria-label'], 'first, unsaved changes');
+  strip.fallback = homeButton;
+  tabs.render();
+  assert.equal(document.activeElement, homeButton);
+  assert.equal(listeners.has('keydown'), true);
+  tabs.dispose();
+  assert.equal(listeners.size, 0);
+  assert.equal(strip.children.length, 0);
+});
+
 test('parking and activating a tab preserves its own source, history, and compiled preview',()=>{
   const first=projectFixture('first',4),second=projectFixture('second',9);
   const state={...first,buildEpoch:1,lastHistory:100};

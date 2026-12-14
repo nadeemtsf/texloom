@@ -97,6 +97,20 @@ Copy uses the text's reading order. Cut copies first, then checks that the sourc
 
 Paste reads plain text. In supported prose it replaces the exact selected LaTeX range, escapes characters such as percent signs and ampersands, and can insert an ordinary paragraph break. A selection spanning separately mapped passages can be copied or cut when the range qualifies. Paste into one editable passage or make the replacement in the source editor. Apply a pending clipboard edit with Compile or Save when Auto compile is off.
 
+## Keyboard navigation and document order
+
+Press **F6** to move between the source editor and the PDF preview. In the preview, **Enter** starts at a visible mapped passage in Type in PDF mode. **Shift+Tab** returns from the passage to the preview. In Select objects mode, press **Enter** in the preview, move between selectable lines with **Up** or **Down**, and activate a line to map its source. **Escape** clears the selection.
+
+To move a paragraph or list item, put the caret inside it and press **Alt+Page Up** or **Alt+Page Down**. The source editor also offers these actions in its context menu. A selection must stay within one supported body. Texloom exchanges neighboring plain paragraphs or simple sibling items within a list. A heading, a custom item label or an ambiguous boundary can prevent the move. The source editor remains available for those cases.
+
+## Images and tables
+
+**Import image** stages a copy for the current project. The inserted path identifies its contents. Save writes the required image before the source that refers to it. An unsaved project copy or ZIP can include the referenced staged bytes. Undo and **Remove image reference** retain the image file because other documents or macros may still use it. Restore a changed or missing published image before saving again.
+
+Use **Layout controls** to edit a supported caption or move a simple figure next to a compatible figure. A caption can turn a standalone image or table into a float. LaTeX determines where floats appear.
+
+For a supported `tabular` grid of up to eight rows and eight columns, choose **Edit table** in Layout controls. Select a cell with the pointer or navigate using **Alt** and the arrow keys. Apply or reset pending cell or caption text before changing rows or columns. Insertions go after the selected row or column. Use the source editor for merged cells, custom commands and complex math.
+
 ## Compositor as a direct comparison
 
 Compositor advertises direct editing of typeset LaTeX, a source editor, standard LaTeX files, local operation, and visual equation editing on macOS and Windows. Its author describes a source-backed editing model and a typeset view handling keyboard input in a 2018 article. The 2026 release notes document incremental typesetting work, including avoidance of a full pass in one scrolling workflow. Those notes establish that Compositor does incremental work without specifying the coverage of every edit in the current product. [Compositor](https://compositorapp.com/) · [Author’s engineering article](https://compositorapp.com/blog/2018-09-29/Testing/) · [Incremental typesetting release notes](https://compositorapp.com/blog/2026-10-12/Compositor-Windows-092/)

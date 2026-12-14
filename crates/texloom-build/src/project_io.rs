@@ -166,9 +166,19 @@ pub fn read_archive_bytes(bytes: &[u8]) -> Result<Files> {
     if !files.keys().any(|n| n.ends_with(".tex")) {
         return Err("Project ZIP has no .tex source".into());
     }
+    verify_imports(&files)?;
     Ok(files)
 }
+fn verify_imports(files: &Files) -> Result<()> {
+    for (name, data) in files {
+        if crate::assets::owned(name) {
+            crate::assets::verify_identity(name, &crate::snapshot::Fingerprint::bytes(data))?;
+        }
+    }
+    Ok(())
+}
 pub fn archive_bytes(files: &Files) -> Result<Vec<u8>> {
+    verify_imports(files)?;
     if files.len() > 600 || files.values().map(|b| b.len() as u64).sum::<u64>() > MAX_BYTES {
         return Err("Project export exceeds 600 files or 60 MiB".into());
     }

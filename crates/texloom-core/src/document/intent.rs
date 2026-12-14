@@ -353,6 +353,60 @@ impl Session {
         self.plan_paragraph_order(target, neighbor, position, 8)
     }
 
+    /// Adjacent movement from a caret or an oriented selection within one
+    /// body. Use source occurrences, never a text search for the neighbor.
+    pub fn plan_adjacent_document_order(
+        &self,
+        file: &str,
+        selection: Range<usize>,
+        position: ParagraphPosition,
+    ) -> Result<(ParagraphOrderPlan, bool), PlanError> {
+        use super::structure::SourceScope;
+        let projection = self.source_projection(file)?;
+        if selection.start > selection.end || !(matches!(projection.scope(), SourceScope::Included { .. })
+            || (file == self.profile().main && matches!(projection.scope(), SourceScope::Document)))
+        {
+            return Err(PlanError::UnsupportedTarget);
+        }
+        let contains = |range: &Range<usize>| {
+            range.start <= selection.start && selection.end <= range.end
+        };
+        let earlier = position == ParagraphPosition::Before;
+        let adjacent = |index: usize| {
+            if earlier { index.checked_sub(1) } else { index.checked_add(1) }
+                .ok_or(PlanError::ExpectedAdjacentParagraphs)
+        };
+        let separated = self.order_regions(file);
+        let regions = separated.as_deref().unwrap_or_else(|| projection.regions());
+        let paragraph = regions.iter().position(|region| {
+            region.kind() == RegionKind::PlainParagraph && contains(&region.range())
+        });
+        let (target, neighbor, list) = if let Some(index) = paragraph {
+            let separator = adjacent(index)?;
+            if !regions.get(separator).is_some_and(|region|
+                matches!(region.kind(), RegionKind::Trivia | RegionKind::ParagraphBreak))
+            {
+                return Err(PlanError::ExpectedAdjacentParagraphs);
+            }
+            let other = regions.get(adjacent(separator)?)
+                .filter(|region| region.kind() == RegionKind::PlainParagraph)
+                .ok_or(PlanError::ExpectedAdjacentParagraphs)?;
+            (regions[index].range(), other.range(), false)
+        } else {
+            let items = self.list_bodies(file, &selection).ok_or(PlanError::UnsupportedTarget)?;
+            let index = items.iter().position(contains).ok_or(PlanError::UnsupportedTarget)?;
+            let other = items.get(adjacent(index)?).ok_or(PlanError::ExpectedAdjacentParagraphs)?;
+            (items[index].clone(), other.clone(), true)
+        };
+        let original = if earlier {
+            vec![neighbor.clone(), target.clone()]
+        } else {
+            vec![target.clone(), neighbor.clone()]
+        };
+        let plan = self.rotate_units(file, original, vec![1, 0], target, neighbor, position)?;
+        Ok((plan, list))
+    }
+
     fn plan_paragraph_order(
         &self,
         target: &EntityReference,
@@ -401,8 +455,19 @@ impl Session {
         let destination = neighbor_slot - usize::from(target_slot < neighbor_slot)
             + usize::from(position == ParagraphPosition::After);
         order.insert(destination, moved);
+        self.rotate_units(target.file(), original, order, target_range, neighbor_range, position)
+    }
 
-        let source = projection.source();
+    fn rotate_units(
+        &self,
+        file: &str,
+        original: Vec<Range<usize>>,
+        order: Vec<usize>,
+        target_range: Range<usize>,
+        neighbor_range: Range<usize>,
+        position: ParagraphPosition,
+    ) -> Result<ParagraphOrderPlan, PlanError> {
+        let source = &self.sources()[file];
         let mut edits = Vec::new();
         let mut reordered = Vec::with_capacity(original.len());
         let mut start = original[0].start;
@@ -426,7 +491,7 @@ impl Session {
         }
         let intent = IntentPlan {
             kind: OperationKind::ReorderContent,
-            prepared: self.prepare_source_edit(self.revision(), target.file(), edits)?,
+            prepared: self.prepare_source_edit(self.revision(), file, edits)?,
             required_proof: RequiredProof::ParagraphReorder {
                 original_target: target_range,
                 original_neighbor: neighbor_range,

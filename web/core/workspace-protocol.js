@@ -140,7 +140,9 @@ export function acceptWorkspaceReply(name, args, value) {
     }
     else if (name === 'import_image') {
         record(value, ['asset', 'sha256']);
-        require(text(value.asset) && /^images\/image-[0-9a-f]{32}\.(png|jpe?g|pdf)$/u.test(value.asset) && hash(value.sha256));
+        require(text(value.asset) && hash(value.sha256));
+        const owned = /^images\/texloom-([0-9a-f]{64})\.(png|jpe?g|pdf)$/u.exec(value.asset);
+        require(owned ? owned[1] === value.sha256 : /^images\/image-[0-9a-f]{32}\.(png|jpe?g|pdf)$/u.test(value.asset));
     }
     else if (name === 'review_encoding') {
         record(value, ['root', 'fingerprint', 'files']);

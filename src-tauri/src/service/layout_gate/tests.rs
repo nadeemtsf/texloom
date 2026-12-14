@@ -1393,6 +1393,54 @@ fn native_reorder_keeps_a_source_caret_in_an_unchanged_paragraph_separator() {
 }
 
 #[test]
+#[ignore = "requires installed pdfLaTeX and the pinned Windows verifier"]
+fn caret_list_move_verifies_reading_order_and_round_trips_history() {
+    let original = concat!(
+        "\\documentclass{article}\n\\pagestyle{empty}\n\\begin{document}\n",
+        "Before the list.\n\\begin{enumerate}\n",
+        "\\item First item.\n% keep this separator\n\\item Second item.\n",
+        "\\end{enumerate}\nAfter the list.\n\\end{document}\n"
+    );
+    let changed = original.replace(
+        "First item.\n% keep this separator\n\\item Second item.",
+        "Second item.\n% keep this separator\n\\item First item.",
+    );
+    let mut fixture = Fixture::new(original);
+    prepare_test_verifier(&mut fixture);
+    let path = fixture.root.join("project/main.tex");
+    let backend = &fixture.backend;
+    let project = backend.open_project_with_profile(
+        Some(path.to_string_lossy().into_owned()),
+        Some(ProjectProfile { schema: 1, main: "main.tex".into(), engine: "pdflatex".into() }),
+    ).unwrap();
+    let id = &project.id;
+    let baseline = backend.compile_document(id, 0, None, None, 1).unwrap();
+    assert!(baseline.ok && baseline.verification_eligible, "{}", baseline.log);
+    let caret = original.find("Second").unwrap() + 2;
+    let request: ObjectEditRequest = serde_json::from_value(json!({
+        "sources": project.sources, "main": "main.tex", "file": "main.tex",
+        "action": "reorder_paragraph", "id": "list-caret", "selection": [caret, caret],
+        "before_neighbor": true
+    })).unwrap();
+    let plan = visual::plan_object_edit(request.clone()).unwrap();
+    assert_eq!(plan.sources, sources(&changed));
+    let prepared = backend.document_prepare_visual(
+        id, 0, plan.sources, &baseline.build_id, Some(VisualOperation::Text { request }),
+    ).unwrap();
+    let result = backend.compile_document(id, 0, Some(&prepared.token), None, 2).unwrap();
+    assert!(result.ok && result.verification_eligible, "{}", result.log);
+    assert_eq!(fs::read_to_string(&path).unwrap(), original);
+    let committed = backend.document_commit(id, &prepared.token, &result.build_id).unwrap();
+    assert_eq!(committed.sources, sources(&changed));
+    let undo = backend.document_history(id, committed.revision, false).unwrap();
+    assert_eq!(undo.sources, sources(original));
+    let redo = backend.document_history(id, undo.revision, true).unwrap();
+    assert_eq!(redo.sources, sources(&changed));
+    backend.save_document(id, redo.revision).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+}
+
+#[test]
 #[ignore = "requires the installed TeX engines and the pinned Windows verifier"]
 fn verified_reorder_real_engine_workflow() {
     let long = "First paragraph wraps across PDF lines. ".repeat(5).trim_end().to_owned();
@@ -1763,11 +1811,13 @@ fn inline_list_item_real_engine_workflow() {
 #[test]
 #[ignore = "requires the pinned native PDFium verifier and three local TeX engines"]
 fn inline_format_real_engine_workflow() {
+    // Construct the override at TeX runtime so this fixture still exercises the
+    // rendered proof when the source guard cannot identify the command name.
     for (engine, style, command, preamble) in [
         ("pdflatex", "bold", r"\textbf", ""),
         ("xelatex", "italic", r"\textit", ""),
         ("lualatex", "bold", r"\textbf", ""),
-        ("pdflatex", "bold", r"\textbf", "\\renewcommand{\\textbf}[1]{#1}\n"),
+        ("pdflatex", "bold", r"\textbf", "\\expandafter\\def\\csname textbf\\endcsname#1{#1}\n"),
     ] {
         let source = format!(
             "\\documentclass{{article}}\n\\usepackage{{lmodern,microtype}}\n{preamble}\
@@ -2015,7 +2065,7 @@ fn inline_underline_real_engine_workflow() {
 #[test]
 #[ignore = "requires installed pdfLaTeX and the pinned Windows verifier"]
 fn inline_underline_no_op_override_real_engine_workflow() {
-    let source = "\\documentclass{article}\n\\renewcommand{\\underline}[1]{#1}\n\
+    let source = "\\documentclass{article}\n\\expandafter\\def\\csname underline\\endcsname#1{#1}\n\
                   \\pagestyle{empty}\n\\begin{document}\nMark this word today.\n\
                   \nAnother paragraph contains \\rule{12pt}{0.4pt} near text.\n\\end{document}\n";
     let mut fixture = Fixture::new(source);
@@ -2220,7 +2270,7 @@ fn inline_heading_format_real_engine_workflow() {
         ("pdflatex", "italic", r"\textit", "", true),
     ] {
         let override_bookmark = if altered_bookmark {
-            r"\pdfstringdefDisableCommands{\def\textit#1{Altered #1}}"
+            r"\pdfstringdefDisableCommands{\expandafter\def\csname textit\endcsname#1{Altered #1}}"
         } else { "" };
         let original = format!(
             "{common}{override_bookmark}\n\\begin{{document}}\n\\section{{Opening}}\n             Preceding prose stays here.\n\\subsection{star}{{A quiet heading}}\\label{{sec:heading}}\n             Following prose stays here.\n\\section{{Later}}\nFinal paragraph.\n\\end{{document}}\n",
@@ -2757,6 +2807,82 @@ fn paragraph_order_proof_distinguishes_equal_counts_in_a_different_order() {
     assert_ne!(before_order, after_order);
     assert_eq!(before_order, profile(&["Alpha\n", "Beta ", "Alpha"]).1);
     assert_eq!(before_order, profile(&["Al", "pha B", "etaAl", "pha"]).1);
+}
+
+#[test]
+#[ignore = "requires installed pdfLaTeX and the pinned Windows verifier"]
+fn staged_image_and_table_edit_survive_verification_export_and_save() {
+    let original = concat!(
+        "\\documentclass{article}\n\\usepackage{graphicx}\n\\pagestyle{empty}\n",
+        "\\begin{document}\nBefore the grid.\n\n",
+        "\\begin{tabular}{ll}\nLeft & Same \\\\\nRight & Same \\\\\n\\end{tabular}\n\n",
+        "After the grid.\n\n\\end{document}\n"
+    );
+    let mut fixture = Fixture::new(original);
+    prepare_test_verifier(&mut fixture);
+    let root = fixture.root.join("project");
+    let file = root.join("main.tex");
+    let asset = fixture.root.join("outside.png");
+    let bytes = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/fixtures/adapters/image.png"));
+    fs::write(&asset, bytes).unwrap();
+    let backend = &fixture.backend;
+    let project = backend.open_project_with_profile(
+        Some(file.to_string_lossy().into_owned()),
+        Some(ProjectProfile { schema: 1, main: "main.tex".into(), engine: "pdflatex".into() }),
+    ).unwrap();
+    let id = &project.id;
+    let imported = backend.import_image(id, 0, &asset.to_string_lossy()).unwrap();
+    let published = root.join(&imported.asset);
+    let cursor = original.find("\\end{document}").unwrap();
+    let inserted = original.replace(
+        "\\end{document}",
+        &format!("\n\\includegraphics[width=0.5\\linewidth,keepaspectratio]{{{}}}\n\\end{{document}}", imported.asset),
+    );
+    let changed = inserted.replace("Right & Same", "Right & Changed");
+    let grid = crate::service::adapters::describe(&inserted).unwrap().into_iter()
+        .find(|control| control.kind == "table-grid").unwrap();
+    for (base, input, expected, control, selection, key, value) in [
+        (0, original, inserted.as_str(), None, Some([cursor, cursor]), "insert_image", imported.asset.as_str()),
+        (1, inserted.as_str(), changed.as_str(), Some(grid.id), None, "cell_1_1", "Changed"),
+    ] {
+        let baseline = backend.compile_document(id, base, None, None, base * 2 + 1).unwrap();
+        assert!(baseline.ok && baseline.verification_eligible, "{}", baseline.log);
+        let request = crate::service::AdapterRequest {
+            sources: sources(input), main: "main.tex".into(), file: "main.tex".into(),
+            expected_source: input.into(), control, selection, key: key.into(), value: value.into(),
+        };
+        let plan = crate::service::plan_adapter(request.clone()).unwrap();
+        assert_eq!(plan.sources, sources(expected));
+        let prepared = backend.document_prepare_visual(
+            id, base, plan.sources, &baseline.build_id, Some(VisualOperation::Adapter { request }),
+        ).unwrap();
+        let result = backend.compile_document(id, base, Some(&prepared.token), None, base * 2 + 2).unwrap();
+        assert!(result.ok && result.verification_eligible, "{}", result.log);
+        let committed = backend.document_commit(id, &prepared.token, &result.build_id).unwrap();
+        assert_eq!(committed.sources, sources(expected));
+        assert_eq!(fs::read_to_string(&file).unwrap(), original);
+        assert!(!published.exists());
+    }
+    let archive = fixture.root.join("edited.zip");
+    backend.export_project_archive(id, 2, &archive.to_string_lossy()).unwrap();
+    let members = texloom_build::project_io::read_archive_bytes(&fs::read(archive).unwrap()).unwrap();
+    assert_eq!(members[&imported.asset].as_slice(), bytes);
+    assert_eq!(members["main.tex"], changed.as_bytes());
+    assert!(!published.exists());
+    let undo = backend.document_history(id, 2, false).unwrap();
+    assert_eq!(undo.sources, sources(&inserted));
+    let redo = backend.document_history(id, undo.revision, true).unwrap();
+    assert_eq!(redo.sources, sources(&changed));
+    backend.save_document(id, redo.revision).unwrap();
+    assert_eq!(fs::read_to_string(&file).unwrap(), changed);
+    assert_eq!(fs::read(published).unwrap().as_slice(), bytes);
+    assert_eq!(fs::read(asset).unwrap().as_slice(), bytes);
+    let reopened = backend.open_project(Some(file.to_string_lossy().into_owned())).unwrap();
+    assert_eq!(reopened.sources, sources(&changed));
+    let output = external_engine("pdflatex")
+        .args(["-no-shell-escape", "-halt-on-error", "-interaction=nonstopmode", "main.tex"])
+        .current_dir(&root).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stdout));
 }
 
 #[test]

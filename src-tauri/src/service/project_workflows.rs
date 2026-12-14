@@ -294,10 +294,17 @@ impl Backend {
         }
         let originals = read_files(&root)?;
         let original_hash = project_io::fingerprint(&originals);
+        let staged = texloom_build::assets::staged_files(&root, &snapshot.sources)?;
+        let staged_hash = project_io::fingerprint(&staged);
         let mut files = originals
             .into_iter()
             .filter(|(name, _)| texloom_build::snapshot::is_asset(Path::new(name)))
             .collect::<Files>();
+        for (name, bytes) in staged {
+            if files.insert(name, bytes).is_some() {
+                return Err("An image changed during export. Retry the export.".into());
+            }
+        }
         files.extend(
             snapshot
                 .sources
@@ -358,7 +365,8 @@ impl Backend {
         f.sync_all().map_err(fail)?;
         drop(f);
         let publish = (|| {
-            if project_io::fingerprint(&read_files(&root)?) != original_hash {
+            if project_io::fingerprint(&read_files(&root)?) != original_hash ||
+                project_io::fingerprint(&texloom_build::assets::staged_files(&root, &snapshot.sources)?) != staged_hash {
                 return Err("Project files changed during export; retry".into());
             }
             let docs = self.documents.lock().map_err(fail)?;
@@ -501,45 +509,35 @@ impl Backend {
         if !valid {
             return Err("The image header does not match its extension".into());
         }
-        let members = read_files(&root)?;
+        let mut members = read_files(&root)?;
+        members.extend(texloom_build::assets::staged_files(&root, &snapshot.sources)?);
+        let sha256 = Fingerprint::bytes(&bytes).sha256;
+        let name = format!("images/texloom-{sha256}.{extension}");
+        if let Some(existing) = members.get(&name) {
+            if existing != &bytes {
+                return Err("An existing image has changed. Its bytes were preserved.".into());
+            }
+        }
+        let additional = !members.contains_key(&name);
         let assets = members
             .iter()
             .filter(|(n, _)| texloom_build::snapshot::is_asset(Path::new(n)))
             .collect::<Vec<_>>();
         let total = assets.iter().map(|(_, b)| b.len()).sum::<usize>()
             + snapshot.sources.values().map(String::len).sum::<usize>()
-            + bytes.len();
-        if total > MAX_PROJECT_BYTES as usize || assets.len() + snapshot.sources.len() >= MAX_FILES
+            + if additional { bytes.len() } else { 0 };
+        if total > MAX_PROJECT_BYTES as usize || assets.len() + snapshot.sources.len() + usize::from(additional) > MAX_FILES
         {
             return Err("Image import would exceed the project limits".into());
         }
-        let images = root.join("images");
-        if !images.exists() {
-            fs::create_dir(&images).map_err(fail)?
+        let docs = self.documents.lock().map_err(fail)?;
+        if docs.get(id).is_none_or(|slot| slot.revision() != revision) {
+            return Err("The source changed during image import".into());
         }
-        texloom_build::snapshot::check_plain(&images)?;
-        let asset = format!("images/image-{}.{}", Uuid::new_v4().simple(), extension);
-        let target = root.join(&asset);
-        let temp = images.join(format!(".image-{}.tmp", Uuid::new_v4().simple()));
-        let result = (|| {
-            let mut f = fs::File::create_new(&temp).map_err(fail)?;
-            f.write_all(&bytes).map_err(fail)?;
-            f.sync_all().map_err(fail)?;
-            drop(f);
-            let docs = self.documents.lock().map_err(fail)?;
-            if docs.get(id).is_none_or(|slot| slot.revision() != revision) {
-                return Err("The source changed during image import".into());
-            }
-            fs::rename(&temp, &target).map_err(fail)?;
-            Ok(ImportedImage {
-                asset,
-                sha256: Fingerprint::bytes(&bytes).sha256,
-            })
-        })();
-        if temp.exists() {
-            let _ = fs::remove_file(temp);
-        }
-        result
+        let asset = texloom_build::assets::stage(
+            &root, &extension, &bytes, &Uuid::new_v4().simple().to_string(),
+        )?;
+        Ok(ImportedImage { asset, sha256 })
     }
 }
 
@@ -828,11 +826,39 @@ mod tests {
             .backend
             .import_image(&project.id, 0, &image.to_string_lossy())
             .unwrap();
-        assert_eq!(fs::read(f.project.join(imported.asset)).unwrap(), png);
+        let published = f.project.join(&imported.asset);
+        assert!(!published.exists());
+        let reference = format!("\\includegraphics{{{}}}", imported.asset);
+        let sources = std::collections::BTreeMap::from([("main.tex".into(), reference.clone())]);
+        let staged = texloom_build::assets::resolve(&f.project, &sources).unwrap();
+        let blob = &staged[&imported.asset];
+        assert_eq!(fs::read(blob).unwrap(), png);
         assert_eq!(fs::read(f.project.join("main.tex")).unwrap(), b"Source\r\n");
         assert_eq!(
             f.backend.document_snapshot(&project.id).unwrap().revision,
             0
+        );
+        let tracked_path = image.to_string_lossy();
+        let repeated = f.backend.import_image(&project.id, 0, &tracked_path).unwrap();
+        assert_eq!(repeated.asset, imported.asset);
+        let changed = f.backend.document_edit_delta(
+            &project.id, 0, "main.tex",
+            vec![EditorChange { offset: 0, length: 0, text: reference.clone() }],
+            None,
+        ).unwrap();
+        assert_eq!(fs::read(f.project.join("main.tex")).unwrap(), b"Source\r\n");
+        let undone = f.backend.document_history(&project.id, changed.revision, false).unwrap();
+        assert!(!undone.sources["main.tex"].contains(&reference));
+        assert!(!published.exists());
+        assert_eq!(fs::read(blob).unwrap(), png);
+        let redone = f.backend.document_history(&project.id, undone.revision, true).unwrap();
+        assert!(redone.sources["main.tex"].contains(&reference));
+        f.backend.save_document(&project.id, redone.revision).unwrap();
+        assert_eq!(fs::read(&published).unwrap(), png);
+        assert_eq!(fs::read(blob).unwrap(), png);
+        assert_eq!(
+            fs::read(f.project.join("main.tex")).unwrap(),
+            redone.sources["main.tex"].as_bytes()
         );
     }
     #[test]

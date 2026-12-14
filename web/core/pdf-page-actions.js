@@ -2,31 +2,33 @@ import {readPDFPageText} from './pdf-document.js';
 
 export class PDFPageActions {
   constructor({document,scroller,count,getContext,currentPage,copyText,notify}){
-    Object.assign(this,{scroller,count,getContext,currentPage,copyText,notify});
+    Object.assign(this,{document,scroller,count,getContext,currentPage,copyText,notify});
     const by=id=>document.getElementById(id);
     this.dialog=by('pdf-page-dialog');this.input=by('pdf-page-number');
     this.limit=by('pdf-page-limit');this.copy=by('pdf-copy-page');
     this.request=0;
-    this.count.onclick=()=>this.open();
+    this.count.onclick=()=>this.open(this.count);
     this.copy.onclick=()=>this.copyPage();
-    by('pdf-page-cancel').onclick=()=>this.dialog.close();
+    by('pdf-page-cancel').onclick=()=>this.close();
+    this.dialog.addEventListener('cancel',event=>{event.preventDefault();this.close()});
     this.dialog.addEventListener('close',()=>{if(!this.dialog.open)this.selected=null});
     by('pdf-page-form').onsubmit=event=>{event.preventDefault();this.go()};
     by('pdf-preview').addEventListener('keydown',event=>{
       if(event.defaultPrevented||event.isComposing||!event.ctrlKey||event.shiftKey||event.altKey||event.metaKey||
           event.key.toLowerCase()!=='g'||event.target?.closest?.('input,textarea,select,[contenteditable]'))return;
-      if(this.open()){event.preventDefault();event.stopPropagation()}
+      if(this.open(document.activeElement)){event.preventDefault();event.stopPropagation()}
     },{capture:true});
   }
 
   update(){
-    const {view,mode}=this.getContext(),pages=view?.pageCount??0;
+    const {view,mode,generation}=this.getContext(),pages=view?.pageCount??0;
     if(mode!==this.mode){this.mode=mode;this.request++}
     this.count.disabled=!pages;
     const label=pages?'Go to PDF page, '+pages+(pages===1?' page':' pages'):'Go to PDF page';
     if(this.count.getAttribute('aria-label')!==label)this.count.setAttribute('aria-label',label);
     this.copy.classList.toggle('hidden',mode!=='read');
     this.copy.disabled=mode!=='read'||!pages;
+    if(this.dialog.open&&(!view||this.selected?.context.generation!==generation))this.close();
   }
 
   current(context){
@@ -34,10 +36,10 @@ export class PDFPageActions {
     return current.view===context.view&&current.generation===context.generation&&current.epoch===context.epoch;
   }
 
-  open(){
+  open(origin=this.document.activeElement){
     const context=this.getContext(),{view}=context;
-    if(!view||this.dialog.open)return false;
-    this.selected=context;
+    if(!view||this.document.querySelector('dialog[open]'))return false;
+    this.selected={context,origin};
     this.input.max=String(view.pageCount);
     this.input.value=String(this.currentPage(view));
     this.limit.textContent=view.pageCount===1?'1 page':'Pages 1 to '+view.pageCount;
@@ -46,13 +48,33 @@ export class PDFPageActions {
     return true;
   }
 
+  close({restore=true}={}){
+    const selected=this.selected;
+    this.selected=null;
+    if(this.dialog.open)this.dialog.close();
+    const now=this.getContext();
+    if(!restore||!selected||!now.view||now.generation!==selected.context.generation||
+        this.document.activeElement!==this.document.body)return;
+    const {origin,context}=selected;
+    if(now.view===context.view&&origin?.isConnected&&!origin.closest('[hidden],[inert],:disabled'))
+      origin.focus({preventScroll:true});
+    if(this.document.activeElement===this.document.body)this.scroller.focus({preventScroll:true});
+  }
+
   go(){
-    const context=this.selected;
-    if(!context||!this.current(context)){this.dialog.close();return}
+    const context=this.selected?.context;
+    if(!this.dialog.open||!context)return;
+    if(!this.current(context)){
+      this.close();
+      const now=this.getContext();
+      if(now.view&&now.generation===context.generation)this.notify('The PDF changed. Reopen Go to PDF page.');
+      return;
+    }
     const page=this.input.valueAsNumber;
     const destination=Number.isInteger(page)&&page>0?context.view.pages[page-1]:null;
-    if(!destination)return;
-    this.dialog.close();
+    if(!destination||!this.scroller.contains(destination.shell))return;
+    this.close({restore:false});
+    if(!this.current(context)||!this.scroller.contains(destination.shell))return;
     const {scroller}=this;
     scroller.focus({preventScroll:true});
     scroller.scrollTop+=destination.shell.getBoundingClientRect().top-scroller.getBoundingClientRect().top;
