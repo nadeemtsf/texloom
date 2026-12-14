@@ -1394,7 +1394,7 @@ fn native_reorder_keeps_a_source_caret_in_an_unchanged_paragraph_separator() {
 
 #[test]
 #[ignore = "requires installed pdfLaTeX and the pinned Windows verifier"]
-fn caret_list_move_verifies_reading_order_and_round_trips_history() {
+fn caret_list_move_real_engine_workflow_verifies_reading_order_and_history() {
     let original = concat!(
         "\\documentclass{article}\n\\pagestyle{empty}\n\\begin{document}\n",
         "Before the list.\n\\begin{enumerate}\n",
@@ -2811,7 +2811,7 @@ fn paragraph_order_proof_distinguishes_equal_counts_in_a_different_order() {
 
 #[test]
 #[ignore = "requires installed pdfLaTeX and the pinned Windows verifier"]
-fn staged_image_and_table_edit_survive_verification_export_and_save() {
+fn staged_image_and_table_real_engine_workflow_verifies_export_and_save() {
     let original = concat!(
         "\\documentclass{article}\n\\usepackage{graphicx}\n\\pagestyle{empty}\n",
         "\\begin{document}\nBefore the grid.\n\n",

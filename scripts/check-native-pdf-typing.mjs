@@ -48,7 +48,7 @@ async function button(id){
   await until('!'+control(id)+'.disabled',id+' enabled');
   await evaluate(control(id)+'.click()');
 }
-async function clickLine(text,fraction=0){
+async function clickLine(text,fraction=0,{checkPress=false}={}){
   const point=await evaluate(`(()=>{
     const line=Array.from(document.querySelectorAll('.line-hit')).find(node=>node.ariaLabel==='Select text: '+${JSON.stringify(text)});
     if(!line)return null;
@@ -57,8 +57,18 @@ async function clickLine(text,fraction=0){
   })()`);
   assert.ok(point,'Missing rendered line '+text);
   await send('Input.dispatchMouseEvent',{type:'mouseMoved',...point});
-  for(const type of ['mousePressed','mouseReleased'])
-    await send('Input.dispatchMouseEvent',{type,...point,button:'left',clickCount:1});
+  await send('Input.dispatchMouseEvent',{type:'mousePressed',...point,button:'left',buttons:1,clickCount:1});
+  try {
+    if(checkPress){
+      const fill=await evaluate(`new Promise(resolve=>requestAnimationFrame(()=>{
+        const hit=document.querySelector('.line-hit:active');
+        resolve(hit&&getComputedStyle(hit).backgroundColor);
+      }))`);
+      assert.equal(fill,'rgba(0, 0, 0, 0)','An ordinary mouse press must leave the PDF text visible');
+    }
+  } finally {
+    await send('Input.dispatchMouseEvent',{type:'mouseReleased',...point,button:'left',buttons:0,clickCount:1});
+  }
   assert.equal(await evaluate("document.activeElement?.matches('.pdf-typing')"),true,'Caret focus after clicking '+text);
 }
 async function lineRaster(label='Head of the Example Department',surrounding=true,scroll=true){
@@ -305,7 +315,7 @@ async function checkLineBoundaries(){
   const wrapFile=await setup(wrapSource,'Backspace across a soft wrap');
   const wrapped=await evaluate("[...document.querySelectorAll('.line-hit[data-inline-source]')][1]?.ariaLabel.slice(13)");
   assert.ok(wrapped,'The paragraph has an editable second row');
-  await clickLine(wrapped,0.25);
+  await clickLine(wrapped,0.25,{checkPress:true});
   await key('Home',36);
   assert.equal(await caretOn(wrapped),true,'Home uses the typeset start of the wrapped row');
   const at=prose.indexOf(wrapped);

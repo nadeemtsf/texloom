@@ -219,7 +219,8 @@ header,.source,.home-recent{background:var(--workspace-sheet);border-color:var(-
 .toolbar button,.canvas-tools button,.canvas-tools label,.files-bottom label{font-size:11px}
 #status,#page-count,.canvas-tools,.footer,.footer button,.files-bottom p,.files-bottom label,.eyebrow{color:var(--workspace-secondary-text)}
 #banner,.setup-error-help{color:var(--workspace-warning-text);background:var(--workspace-warning-surface)}
-button:not(.primary):enabled:active{background:var(--selected-fill)}
+/* PDF hit targets overlay the page. Pressing one places the caret without painting a selection. */
+button:not(.primary,.line-hit,.text-object-hit):enabled:active{background:var(--selected-fill)}
 button.primary{background:var(--primary-fill);border-color:var(--primary-fill)}
 button.primary:hover:enabled{background:var(--primary-hover);border-color:var(--primary-hover)}
 button.primary:active:enabled{background:var(--primary-pressed);border-color:var(--primary-pressed)}
