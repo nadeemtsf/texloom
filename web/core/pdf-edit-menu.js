@@ -11,7 +11,7 @@ export class PDFEditMenu {
     trigger.onclick = () => {
       if (this.owner) return this.hide();
       const box = trigger.getBoundingClientRect();
-      this.show(box.left, box.bottom);
+      this.show(box.left, box.bottom, box);
     };
     menu.addEventListener('click', () => this.hide());
     scroller.addEventListener('pointerdown', event => {
@@ -50,7 +50,7 @@ export class PDFEditMenu {
     item.scrollIntoView({block: 'nearest'});
   }
 
-  show(x, y) {
+  show(x, y, anchor) {
     if (!this.enabled()) return;
     this.hide();
     this.refresh();
@@ -60,6 +60,17 @@ export class PDFEditMenu {
     this.owner = input || menu;
     menu.classList.remove('hidden');
     menu.scrollTop = 0;
+    menu.style.maxHeight = '';
+    menu.style.left = '0px';
+    if (anchor) {
+      // The footer button must remain a pointer target while the menu is open.
+      const above = Math.max(0, Math.floor(anchor.top) - 4);
+      const below = Math.max(0, eventWindow.innerHeight - Math.ceil(anchor.bottom) - 4);
+      const openAbove = menu.offsetHeight > below && above > below;
+      const space = openAbove ? above : below;
+      menu.style.maxHeight = space + 'px';
+      y = openAbove ? above - menu.offsetHeight : Math.ceil(anchor.bottom) + 4;
+    }
     menu.style.left = Math.max(0, Math.min(x, eventWindow.innerWidth - menu.offsetWidth)) + 'px';
     menu.style.top = Math.max(0, Math.min(y, eventWindow.innerHeight - menu.offsetHeight)) + 'px';
     trigger.setAttribute('aria-expanded', 'true');

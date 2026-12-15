@@ -2562,6 +2562,45 @@ test('right click and the primary Edit button preserve a PDF range and refuse an
  assert.equal(f.builds(),0);
 });
 
+test('the footer menu leaves its Edit button clickable for a second press',async()=>{
+ const f=await clipboardPDFDraft();
+ const {menu,doc,trigger}=pdfMenuFixture(f.t);
+ f.select(0,8);
+ trigger.onclick();
+ assert.equal(trigger.getAttribute('aria-expanded'),'true');
+ assert.equal(menu.menu.style.left,'720px');
+ const top=parseFloat(menu.menu.style.top);
+ assert.ok(top>=0 && top+menu.menu.offsetHeight<=trigger.getBoundingClientRect().top);
+ assert.equal(doc.activeElement,f.input);
+ trigger.onclick();
+ assert.equal(trigger.getAttribute('aria-expanded'),'false');
+ assert.equal(menu.owner,null);
+ assert.equal(doc.activeElement,f.input);
+ assert.deepEqual(f.input.range,[0,8]);
+ assert.equal(f.builds(),0);
+});
+
+test('short windows scroll the Edit menu on the roomier side and reset its height on right click',async()=>{
+ const t=await setup();
+ const {menu,trigger,scroller}=pdfMenuFixture(t);
+ menu.eventWindow.innerHeight=300;
+ let box;
+ trigger.getBoundingClientRect=()=>box;
+ Object.defineProperty(menu.menu,'offsetHeight',{get:()=>Math.min(400,parseFloat(menu.menu.style.maxHeight)||400)});
+ for(const [start,end,side] of [[178.5,202.5,'above'],[36.5,60.5,'below']]){
+   box={left:12,top:start,bottom:end};
+   trigger.onclick();
+   const top=parseFloat(menu.menu.style.top), height=menu.menu.offsetHeight;
+   assert.ok(height>0 && height<400 && top>=0 && top+height<=300);
+   if(side==='above')assert.ok(top+height<=start);
+   else assert.ok(top>=end);
+   trigger.onclick();
+ }
+ scroller.listeners.get('contextmenu')({clientX:12,clientY:32,preventDefault(){}});
+ assert.equal(menu.menu.style.maxHeight,'');
+ menu.hide();
+});
+
 test('append and the menu are scoped to Type in PDF and never hijack search or composition',async()=>{
  const t=await setup();
  const {menu,doc,scroller,key}=pdfMenuFixture(t);
