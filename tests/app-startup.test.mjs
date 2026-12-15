@@ -11,6 +11,7 @@ import {createWorkspaceInvoke} from '../web/core/workspace-protocol.js';
 import {ProjectControls,renderProjectRecents} from '../web/core/project-controls.js';
 import {HomeLauncher} from '../web/core/home-launcher.js';
 import {canParkProject,ProjectSessions,workspaceShortcut} from '../web/core/project-sessions.js';
+import {PDFEditMenu} from '../web/core/pdf-edit-menu.js';
 import {PDFSearch} from '../web/core/pdf-search.js';
 import {PDFPageActions} from '../web/core/pdf-page-actions.js';
 import {bindPDFScrolling} from '../web/core/pdf-scroll.js';
@@ -240,7 +241,7 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
     saveViewState:()=>({}),restoreViewState(){},setPosition(position){handlers.lastPosition=position},focus(){}};
   let nativeSource=source;
   const autoTimers=new Map();let nextTimer=0;
-  const context={buildInlineIndex,draftRecoveryEnabled:false,...transactions,bindPDFScrolling,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,DocumentClient,editorText,sameSources,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,renderProjectRecents,HomeLauncher,canParkProject,ProjectSessions,PDFSearch,PDFPageActions,SetupHelp,installPerformanceDiagnostics,performanceOutcome,AbortController,structuredClone,console,
+  const context={buildInlineIndex,draftRecoveryEnabled:false,...transactions,bindPDFScrolling,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,DocumentClient,editorText,sameSources,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,renderProjectRecents,HomeLauncher,canParkProject,ProjectSessions,PDFEditMenu,PDFSearch,PDFPageActions,SetupHelp,installPerformanceDiagnostics,performanceOutcome,AbortController,structuredClone,console,
     captureCloseEdits,workspaceShortcut,
     createCompileInvoke,startPDFWorker,PreliminaryPreview,PreliminaryPDFSurface,renderPreliminaryPDF,acceptUnverifiedPreview,
     capturePDFScrollAnchor:()=>null,parkPDFView:()=>({top:0,left:0}),returnPDFView(){},

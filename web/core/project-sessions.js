@@ -118,8 +118,8 @@ export class ProjectSessions {
 // Own the tab strip and its shortcuts. Project activation, draft storage and
 // confirmation remain with the session and the commands supplied by the app.
 class ProjectTabControls {
-  constructor(sessions, {document, eventWindow, strip, homeButton, onHome, isUnsaved, activate, close}) {
-    Object.assign(this, {sessions, document, eventWindow, strip, homeButton, onHome, isUnsaved, activate, close});
+  constructor(sessions, {document, eventWindow, strip, homeButton, onHome, isUnsaved, activate, close, openTab, closeNewTab}) {
+    Object.assign(this, {sessions, document, eventWindow, strip, homeButton, onHome, isUnsaved, activate, close, openTab, closeNewTab});
     this.activeButton = null;
     this.keydown = event => this.navigate(event);
     eventWindow.addEventListener('keydown', this.keydown, true);
@@ -200,7 +200,18 @@ class ProjectTabControls {
     if (event.defaultPrevented || event.isComposing || !event.ctrlKey || event.altKey ||
         event.metaKey || event.shiftKey || this.document.querySelectorAll('dialog[open]').length) return;
     const id = this.sessions.active?.project.id;
+    if ((event.key === 't' || event.key === 'T') && this.openTab) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!event.repeat) void this.openTab();
+      return;
+    }
     if (event.key === 'w' || event.key === 'W') {
+      if (event.repeat || this.closeNewTab?.()) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
       if (!id || this.onHome()) return;
       event.preventDefault();
       event.stopPropagation();

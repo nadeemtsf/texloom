@@ -157,3 +157,30 @@ test('tab switches are allowed for a preview compilation but not a pending visua
   assert.equal(canParkProject({...source,mutating:true},{preview:true}),false);
   assert.equal(canParkProject({...source,saving:true},{preview:true}),false);
 });
+
+test('Ctrl+T respects dialogs, composition and repeats, then Ctrl+W closes only the launcher', () => {
+  const sessions = new ProjectSessions();
+  const first = projectFixture('first', 4);
+  sessions.remember(first.project, first.client);
+  const calls = [];
+  let dialogs = [], pending = false;
+  const tabs = sessions.createTabControls({
+    document: { querySelectorAll: () => dialogs }, eventWindow: {addEventListener() {}},
+    openTab() { calls.push('new'); pending = true; },
+    closeNewTab() { if (!pending) return false; calls.push('dismiss'); pending = false; return true; },
+    onHome: () => pending, close: id => calls.push(id),
+  });
+  const key = (overrides = {}) => tabs.navigate({
+    key: 't', ctrlKey: true, preventDefault() {}, stopPropagation() {}, ...overrides,
+  });
+  dialogs = [{}];
+  key();
+  dialogs = [];
+  for (const flag of ['isComposing', 'repeat', 'defaultPrevented', 'altKey', 'metaKey', 'shiftKey'])
+    key({[flag]: true});
+  key();
+  key({key: 'w'});
+  key({key: 'w', repeat: true});
+  assert.deepEqual(calls, ['new', 'dismiss']);
+  assert.equal(sessions.active.project.id, 'first');
+});

@@ -23,6 +23,7 @@ const rangeNames = appSource.match(/^import \{([^}]+)\} from '\.\/core\/inline-r
 async function setup({tracing=false,presentation=false,includedSources={}}={}){
  const transactions=await import('../web/core/transactions.js');
  const {bindPDFScrolling}=await import('../web/core/pdf-scroll.js');
+ const {PDFEditMenu}=await import('../web/core/pdf-edit-menu.js');
  const selectionProof=await import('../web/core/selection-proof.js');
  const inlineText=await import('../web/core/inline-text.js');
  const inlineRange=await import('../web/core/inline-range.js');
@@ -67,7 +68,7 @@ async function setup({tracing=false,presentation=false,includedSources={}}={}){
    rowAt(offset){return this.entry?.rows.find(row=>row.start<=offset&&offset<=row.end)}
    affinityAt(){return null}
    position(){}adoptPage(){}drawSelection(){}clearSelection(){}refresh(){}dispose(){}offsetAt(row,x){return row.offsets[inlineText.caretOffset(row.stops,x)]}select(i){this.element.range=[i,i]}insert(s){const el=this.element,pos=el.range[0];el.value=el.value.slice(0,pos)+s+el.value.slice(el.range[1]);this.select(pos+s.length);el.oninput({})}},
-  ...transactions,...selectionProof,...inlineText,...rangeBindings,...bidiGeometry,inlineSelectionMark,bindPDFScrolling,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,validateSelectionProbe:(...args)=>control.prove?control.prove(...args):selectionProof.validateSelectionProbe(...args),DocumentClient,editorText,sameSources,VisualCommitRefused,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,renderProjectRecents,HomeLauncher,canParkProject,ProjectSessions,PDFSearch,PDFPageActions,SetupHelp,installPerformanceDiagnostics,performanceOutcome,initialSnapshot:native.snapshot(),inside:()=>true,PDFPageView:class{},EventBus:class{},SimpleLinkService:class{},self:{},EditorWorker:class{},pdfWorkerURL:'test-worker',
+  ...transactions,...selectionProof,...inlineText,...rangeBindings,...bidiGeometry,inlineSelectionMark,bindPDFScrolling,PDFEditMenu,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,validateSelectionProbe:(...args)=>control.prove?control.prove(...args):selectionProof.validateSelectionProbe(...args),DocumentClient,editorText,sameSources,VisualCommitRefused,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,renderProjectRecents,HomeLauncher,canParkProject,ProjectSessions,PDFSearch,PDFPageActions,SetupHelp,installPerformanceDiagnostics,performanceOutcome,initialSnapshot:native.snapshot(),inside:()=>true,PDFPageView:class{},EventBus:class{},SimpleLinkService:class{},self:{},EditorWorker:class{},pdfWorkerURL:'test-worker',
   captureCloseEdits,workspaceShortcut,intersects,normalizedRectangle,
   monaco:{languages:{register(){},setMonarchTokensProvider(){},setLanguageConfiguration(){}},editor:{defineTheme(){},createModel:()=>model,create:()=>editor,EndOfLineSequence:{LF:0}},KeyMod:{CtrlCmd:1,Shift:2},KeyCode:{KeyS:1,Enter:2,KeyZ:3,KeyY:4}},
   pdfjs:{GlobalWorkerOptions:{}},navigator:{clipboard:{}},structuredClone,AbortController,crypto:require('node:crypto').webcrypto,
@@ -2471,6 +2472,150 @@ async function clipboardPDFDraft(){
  const event=(data={})=>({isTrusted:true,preventDefault(){this.prevented=true},...data});
  return {...f,surface,clipboard,select,event};
 }
+
+function pdfMenuFixture(t) {
+ const menu=t.run('pdfEditMenu'), doc=t.run('document');
+ const {scroller,trigger}=menu;
+ const box=()=>({left:900,top:610,bottom:630});
+ Object.assign(menu.eventWindow,{innerWidth:960,innerHeight:640});
+ Object.assign(menu.menu,{offsetWidth:240,offsetHeight:400});
+ scroller.getBoundingClientRect=trigger.getBoundingClientRect=box;
+ const key=(key,modifiers={})=>{
+   const event={target:doc.activeElement,key,isTrusted:true,...modifiers,
+     preventDefault(){this.defaultPrevented=true},stopPropagation(){this.stopped=true}};
+   menu.keydown(event);
+   return event;
+ };
+ return {menu,doc,scroller,trigger,key,box};
+}
+
+test('the PDF menu keeps keyboard focus and selection while navigating and copying',async()=>{
+ const f=await clipboardPDFDraft();
+ const {menu,doc,key,box,trigger}=pdfMenuFixture(f.t);
+ f.input.getBoundingClientRect=box;
+ f.select(8,0);
+ let copied;
+ f.clipboard.writeText=async text=>{copied=text};
+ assert.equal(key('F10',{shiftKey:true}).defaultPrevented,true);
+ assert.equal(trigger.getAttribute('aria-expanded'),'true');
+ assert.equal(menu.menu.style.left,'720px');
+ assert.equal(menu.menu.style.top,'240px');
+ assert.equal(menu.menu.children.length,13);
+ for(const item of menu.menu.children){
+   assert.equal(item.getAttribute('role'),'menuitem');
+   assert.ok(item.getAttribute('aria-keyshortcuts'));
+ }
+ assert.equal(doc.activeElement,f.input);
+ assert.equal(menu.active.id,'pdf-append');
+ assert.equal(key('ArrowDown').stopped,true);
+ assert.equal(f.input.getAttribute('aria-activedescendant'),'pdf-copy-selection');
+ key('End');
+ assert.equal(menu.active,menu.items().at(-1));
+ key('ArrowDown');
+ assert.equal(menu.active,menu.items()[0]);
+ key('ArrowUp');
+ assert.equal(menu.active,menu.items().at(-1));
+ key('Home');
+ key('ArrowDown');
+ assert.equal(key('Enter').defaultPrevented,true);
+ assert.equal(copied,'Original');
+ assert.equal(f.input.getAttribute('aria-activedescendant'),null);
+ assert.equal(trigger.getAttribute('aria-expanded'),'false');
+ assert.equal(doc.activeElement,f.input);
+ assert.deepEqual(f.input.range,[8,0]);
+ assert.equal(f.builds(),0);
+});
+
+test('right click and the primary Edit button preserve a PDF range and refuse an unavailable action',async()=>{
+ const f=await clipboardPDFDraft();
+ const {menu,doc,scroller,trigger,key}=pdfMenuFixture(f.t);
+ f.select(0,8);
+ let copies=0;
+ f.clipboard.writeText=async()=>{copies++};
+ const press=f.event({button:2});
+ scroller.listeners.get('pointerdown')(press);
+ assert.equal(press.prevented,true);
+ const context=f.event({clientX:20,clientY:40});
+ scroller.listeners.get('contextmenu')(context);
+ assert.equal(context.prevented,true);
+ const copy=menu.items().find(item=>item.id==='pdf-copy-selection');
+ const click=f.event({button:0});
+ copy.onpointerdown(click);
+ assert.equal(click.prevented,true);
+ await copy.onclick(click);
+ menu.menu.listeners.get('click')();
+ assert.equal(copies,1);
+ const primary=f.event({button:0});
+ trigger.onpointerdown(primary);
+ assert.equal(primary.prevented,true);
+ trigger.onclick();
+ key('ArrowDown');
+ assert.equal(menu.active,copy);
+ f.select(0,0);
+ f.t.run('updatePdfInputCommands()');
+ assert.equal(copy.disabled,true);
+ key(' ');
+ assert.equal(copies,1);
+ key('Escape');
+ assert.equal(menu.owner,null);
+ assert.equal(doc.activeElement,f.input);
+ assert.equal(f.builds(),0);
+});
+
+test('append and the menu are scoped to Type in PDF and never hijack search or composition',async()=>{
+ const t=await setup();
+ const {menu,doc,scroller,key}=pdfMenuFixture(t);
+ const chord={ctrlKey:true,shiftKey:true};
+ const find=t.run("$('pdf-query')");
+ find.focus();
+ assert.ok(!key('Enter',chord).defaultPrevented);
+ assert.ok(!key('ContextMenu').defaultPrevented);
+ scroller.focus();
+ for(const mode of ['read','select']){
+   t.run('setMode')(mode);
+   assert.ok(!key('Enter',chord).defaultPrevented);
+   assert.ok(!key('F10',{shiftKey:true}).defaultPrevented);
+   assert.doesNotMatch(scroller.getAttribute('aria-keyshortcuts'),/Control\+Shift\+Enter/);
+ }
+ t.run("setMode('inline')");
+ assert.match(scroller.getAttribute('aria-keyshortcuts'),/Shift\+F10 Control\+Shift\+Enter/);
+ scroller.focus();
+ for(const flag of ['altKey','metaKey','isComposing','repeat','defaultPrevented']){
+   key('Enter',{...chord,[flag]:true});
+   assert.ok(!t.run('state.dialog'));
+ }
+ assert.equal(key('ContextMenu').defaultPrevented,true);
+ assert.equal(doc.activeElement,menu.menu);
+ key('Escape');
+ assert.equal(doc.activeElement,scroller);
+ assert.equal(key('Enter',chord).stopped,true);
+ assert.equal(t.run('state.dialog.kind'),'paragraph');
+ assert.equal(doc.activeElement,t.elements.get('edit-text'));
+ assert.equal(t.elements.get('edit-dialog').open,true);
+});
+
+test('Ctrl+T then Ctrl+W restores the same unsaved project and its history without closing it',async()=>{
+ const t=await setup();
+ t.run("state.project.name='Notes'; $('auto').checked=false; projectTabs.render(); editor.focus=()=>$('source').focus()");
+ t.control.onEdit({changes:[{rangeOffset:0,rangeLength:0,text:'Changed '}]});
+ await t.run('state.client.flush()');
+ const session=t.run('projectSessions.active'),client=t.run('state.client'),view=t.run('state.view');
+ const history=t.native.history.length;
+ const press=key=>t.run('projectTabs').navigate({key,ctrlKey:true,preventDefault(){},stopPropagation(){}});
+ press('t');
+ assert.equal(t.run('homeLauncher.newTab'),true);
+ assert.equal(t.run('document.activeElement'),t.elements.get('home-new'));
+ assert.equal(t.run('projectTabs.activeButton.dataset.unsaved'),'true');
+ press('w');
+ assert.equal(t.run('homeLauncher.onHome'),false);
+ assert.equal(t.run('projectSessions.active'),session);
+ assert.equal(t.run('state.client'),client);
+ assert.equal(t.run('state.view'),view);
+ assert.equal(t.run('state.sources["main.tex"]'),'Changed Original source');
+ assert.equal(t.run('dirty()'),true);
+ assert.equal(t.native.history.length,history);
+ assert.equal(t.run('document.activeElement'),t.elements.get('source'));
+});
 
 for (const operation of ['insert', 'replace', 'delete']) {
  test(`exact ${operation} refreshes after a committed PDF presentation failure`, async () => {

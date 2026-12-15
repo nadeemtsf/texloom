@@ -18,6 +18,7 @@ import { PreliminaryPreview } from './core/preliminary-preview.js';
 import { PreliminaryPDFSurface, renderPreliminaryPDF } from './core/preliminary-pdf.js';
 import { acceptUnverifiedPreview } from './core/build-protocol.js';
 import { CanvasController } from './core/canvas-controller.js';
+import { PDFEditMenu } from './core/pdf-edit-menu.js';
 import { bindPDFScrolling } from './core/pdf-scroll.js';
 import {pagesInVerticalRange} from './core/pdf-page-view.js';
 import { stageCandidate, sessionIdentity, StaleCandidate, CompilationFailure, CommittedPresentationFailure, CommitStatusUnknown, compileDiagnostic } from './core/transactions.js';
@@ -135,9 +136,16 @@ pdfRangeButton.onpointerdown=event=>{
   if(pdfPointerRange&&event.button===0)event.preventDefault();
 };
 $('inline-mode').after(pdfRangeButton);
-function pdfPointerCommand(id,label,title){
+function pdfMenuCommand(id,label,description,shortcut){
   const button=document.createElement('button');
-  button.id=id;button.type='button';button.textContent=label;button.title=title;
+  button.id=id;button.type='button';button.textContent=label;
+  button.title=description+' ('+shortcut+')';
+  button.setAttribute('aria-label',label);
+  button.setAttribute('aria-keyshortcuts',shortcut.replace('Ctrl+','Control+'));
+  const keys=document.createElement('kbd');
+  keys.textContent=shortcut;
+  button.append(keys);
+  button.setAttribute('role','menuitem');
   button.setAttribute('aria-controls','preview-scroll');
   // The keyboard shortcuts act in the editor. These equivalent pointer
   // commands must not take focus away from its caret or selection.
@@ -145,10 +153,10 @@ function pdfPointerCommand(id,label,title){
   button.onpointerdown=event=>{if(event.button===0)event.preventDefault()};
   return button;
 }
-const pdfCopySelectionButton=pdfPointerCommand('pdf-copy-selection','Copy selection','Copy the current PDF selection (Ctrl+C)');
-const pdfCutSelectionButton=pdfPointerCommand('pdf-cut-selection','Cut selection','Cut the current PDF selection (Ctrl+X)');
-const pdfDeleteSelectionButton=pdfPointerCommand('pdf-delete-selection','Delete selection','Delete selected PDF text without changing the clipboard (Delete)');
-const pdfPasteButton=pdfPointerCommand('pdf-paste','Paste','Paste plain text into the current PDF passage (Ctrl+V)');
+const pdfCopySelectionButton=pdfMenuCommand('pdf-copy-selection','Copy selection','Copy the current PDF selection','Ctrl+C');
+const pdfCutSelectionButton=pdfMenuCommand('pdf-cut-selection','Cut selection','Cut the current PDF selection','Ctrl+X');
+const pdfDeleteSelectionButton=pdfMenuCommand('pdf-delete-selection','Delete selection','Delete selected PDF text without changing the clipboard','Delete');
+const pdfPasteButton=pdfMenuCommand('pdf-paste','Paste','Paste plain text into the current PDF passage','Ctrl+V');
 pdfCopySelectionButton.onclick=async event=>{
   if(!event.isTrusted)return;
   const context=activePdfClipboardContext();
@@ -171,16 +179,16 @@ pdfDeleteSelectionButton.onclick=event=>{
 pdfPasteButton.onclick=pastePdfFromClipboard;
 const pdfFormatButtons=Array.from(inlineStyleShortcuts,([key,style])=>{
   const label=style[0].toUpperCase()+style.slice(1);
-  const button=pdfPointerCommand('pdf-format-'+style,label,label+' the current PDF selection (Ctrl+'+key.toUpperCase()+')');
+  const button=pdfMenuCommand('pdf-format-'+style,label,label+' the current PDF selection','Ctrl+'+key.toUpperCase());
   button.onclick=event=>{
     const context=activePdfClipboardContext();
     if(event.isTrusted&&context&&!button.disabled)formatPdfSelection(context,style);
   };
   return button;
 });
-const pdfParagraphBreakButton=pdfPointerCommand('pdf-paragraph-break','New paragraph/item','Split or continue the current PDF paragraph or list item (Enter)');
-const pdfLineBreakButton=pdfPointerCommand('pdf-line-break','Line break','Insert a line break within the current PDF passage (Shift+Enter)');
-const pdfInsertTabButton=pdfPointerCommand('pdf-insert-tab','Insert tab','Insert four-space tab spacing at the PDF caret (Tab)');
+const pdfParagraphBreakButton=pdfMenuCommand('pdf-paragraph-break','New paragraph/item','Split or continue the current PDF paragraph or list item','Enter');
+const pdfLineBreakButton=pdfMenuCommand('pdf-line-break','Line break','Insert a line break within the current PDF passage','Shift+Enter');
+const pdfInsertTabButton=pdfMenuCommand('pdf-insert-tab','Insert tab','Insert four-space tab spacing at the PDF caret','Tab');
 pdfInsertTabButton.onclick=event=>{
   if(event.isTrusted&&!pdfInsertTabButton.disabled)insertPdfTab(activePdfClipboardContext());
 };
@@ -191,7 +199,7 @@ for(const [button,soft] of [[pdfParagraphBreakButton,false],[pdfLineBreakButton,
 const pdfJoinKeys=['Backspace','Delete'];
 const pdfJoinButtons=pdfJoinKeys.map(key=>{
   const label=key==='Delete'?'Join next':'Join previous';
-  const button=pdfPointerCommand('pdf-join-'+key.toLowerCase(),label,label+' at the current PDF passage boundary ('+key+')');
+  const button=pdfMenuCommand('pdf-join-'+key.toLowerCase(),label,label+' at the current PDF passage boundary',key);
   button.onclick=event=>{
     const context=activePdfClipboardContext();
     if(!event.isTrusted||button.disabled||!canChangeCleanPdfPassage(context))return;
@@ -203,8 +211,25 @@ const pdfJoinButtons=pdfJoinKeys.map(key=>{
   };
   return button;
 });
-$('add-text').after(pdfCopySelectionButton,pdfCutSelectionButton,pdfDeleteSelectionButton,pdfPasteButton,...pdfFormatButtons,
+const pdfMenu=$('pdf-edit-menu');
+const pdfAppendItem=pdfMenuCommand('pdf-append','Append paragraph','Append paragraph','Ctrl+Shift+Enter');
+pdfAppendItem.onclick=()=>commands.run('add');
+pdfMenu.append(pdfAppendItem,pdfCopySelectionButton,pdfCutSelectionButton,pdfDeleteSelectionButton,pdfPasteButton,...pdfFormatButtons,
   pdfParagraphBreakButton,pdfLineBreakButton,pdfInsertTabButton,...pdfJoinButtons);
+const pdfEditMenu = new PDFEditMenu({
+  document, eventWindow: window, scroller: surfaceElements.scroller, menu: pdfMenu, trigger: $('pdf-edit-actions'),
+  input: () => activePdfClipboardContext()?.surface.element,
+  enabled: () => state.mode === 'inline' && !homeLauncher.onHome && !state.opening &&
+    !state.composing && !inlineEditContext?.composing && !document.querySelector('dialog[open]'),
+  refresh: () => {
+    updatePdfInputCommands();
+    pdfAppendItem.disabled = !commands.can('add');
+  },
+  append: () => {
+    if (commands.can('add')) commands.run('add');
+    else toast('Finish editing and compile the document before adding a paragraph.');
+  }
+});
 
 const preliminarySurface = ENABLE_PRELIMINARY_PREVIEW ? new PreliminaryPDFSurface({
   container: surfaceElements.scroller, pages: surfaceElements.pages, document,
@@ -311,6 +336,8 @@ const homeLauncher = new HomeLauncher({
   home: $('home-page'), editor: $('workspace-editor'), toolbar: $('workspace-toolbar'),
   homeButton: $('home-tab'), editorButton: $('editor-tab'), recentList: $('home-recents'),
   onChanged: () => {
+    $('new-project-tab').classList.toggle('hidden', !homeLauncher.newTab);
+    pdfEditMenu.hide(false);
     if (homeLauncher.onHome) endWorkspaceInput();
     if (waitingSave) status();
     projectTabs.render(); syncCompilerOutput(); updateControls();
@@ -318,9 +345,15 @@ const homeLauncher = new HomeLauncher({
   hasProject: () => !!state.project, readRecents: () => invoke('recent_projects', {}),
   renderRecents: (list, entries, openRecent) => renderProjectRecents(document, list, entries, openRecent),
   openRecent: entry => projectControls.run(() => projectControls.openRecent(entry)),
-  focusEditor: () => editor.focus(), focusHome: () => $('home-title').focus(), notify: toast
+  focusEditor: () => editor.focus(), focusHome: () => $(homeLauncher.newTab ? 'home-new' : 'home-title').focus(), notify: toast
 });
+$('close-new-tab').onclick = () => homeLauncher.closeTab();
 const projectTabs = projectSessions.createTabControls({
+  openTab: () => {
+    if (!state.opening && !closingTabs && !closingProjectTab && !state.composing && !inlineEditContext?.composing)
+      return homeLauncher.openTab();
+  },
+  closeNewTab: () => homeLauncher.closeTab(),
   document, eventWindow: window, strip: $('project-tabs'), homeButton: $('home-tab'),
   onHome: () => homeLauncher.onHome,
   isUnsaved: session => {
@@ -476,7 +509,7 @@ function updateControls() {
   if (inlinePending !== showingDraftStatus) status(undefined, inlinePending);
   projectTabs.updateActive(state.project?.id, inlinePending || dirty());
   for (const name of ['compile', 'save', 'undo', 'redo']) $(name).disabled = !commands.can(name);
-  $('add-text').disabled = !commands.can('add');
+  pdfAppendItem.disabled = !commands.can('add');
   $('show-pdf').disabled = !commands.can('showPdf');
   $('layout-controls').disabled = !commands.can('layout');
   for (const id of ['zoom-in', 'zoom-out', 'fit']) $(id).disabled = !canZoom();
@@ -2780,6 +2813,7 @@ document.addEventListener('selectionchange', () => {
 
 function closeInlineEdit(context) {
   if (!inlineSessions.delete(context)) return;
+  if (pdfEditMenu.owner === context.surface.element) pdfEditMenu.hide(false);
   clearTimeout(context.compositionEnd);
   if (pdfTextRange?.owner === context) clearPdfTextRange();
   clearTimeout(context.timer);
@@ -2837,7 +2871,9 @@ function openInlineEdit(line, page, x, { extend = false, drag = false, word = fa
     node.tabIndex = -1;
     node.setAttribute('aria-readonly', String(!!selectionOnly));
     node.setAttribute('aria-describedby','pdf-typing-keys');
-    node.setAttribute('aria-keyshortcuts',selectionOnly?'Shift+Tab F6':'Tab Shift+Tab F6');
+    node.setAttribute('aria-keyshortcuts',(selectionOnly?'':'Tab ')+'Shift+Tab F6 Shift+F10 Control+Shift+Enter');
+    node.setAttribute('aria-controls','pdf-edit-menu');
+    node.setAttribute('aria-haspopup','menu');
     const surface = new InlineSurface(node);
     context = { entry, surface, error: '', composing: false };
     inlineSessions.add(context);
@@ -4605,7 +4641,10 @@ function setMode(value) {
   if (changed) { pdfSourceJump?.abort(); pdfKeyboardEntry?.abort(); keyboardPdfReturn = null; clearPdfTextRange(); canvas.clear() }
   $('pages').classList.toggle('read-mode', value === 'read');
   $('pages').classList.toggle('inline-mode', value === 'inline');
-  surfaceElements.scroller.setAttribute('aria-keyshortcuts', value === 'read' ? 'Control+G F6' : 'Control+G F6 Enter');
+  if (changed) pdfEditMenu.hide(false);
+  $('pdf-edit-actions').classList.toggle('hidden', value !== 'inline');
+  surfaceElements.scroller.setAttribute('aria-keyshortcuts', value === 'inline' ?
+    'Control+G F6 Enter Shift+F10 Control+Shift+Enter' : value === 'read' ? 'Control+G F6' : 'Control+G F6 Enter');
   if (value === 'select') sourceHighlight.update(canvas.selection); else sourceHighlight.clear();
   for (const mode of ['select', 'inline', 'read']) {
     $(mode + '-mode').classList.toggle('active', value === mode);
@@ -4864,12 +4903,11 @@ $('auto').onchange = () => {
 };
 function openParagraphEditor() {
   if (state.dialog || document.querySelector('dialog[open]')) return;
-  state.dialog = { kind: 'paragraph', identity: sessionIdentity(state), ...editDialogOwner($('add-text')) };
+  state.dialog = { kind: 'paragraph', identity: sessionIdentity(state), ...editDialogOwner($('preview-scroll')) };
   showEditor('Add paragraph at end of document', '', true, true);
   $('plain-label').classList.add('hidden');
   $('edit-help').textContent = 'Enter one paragraph of plain text.';
 }
-$('add-text').onclick = () => commands.run('add');
 for (const name of ['before', 'after', 'edit', 'source', 'detach', 'reset']) {
   $('object-' + name).onclick = () => canvas.command(name);
 }
