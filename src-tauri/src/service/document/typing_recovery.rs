@@ -177,6 +177,10 @@ impl Backend {
         let id = Uuid::new_v4().simple().to_string();
         let main = recovered.session.profile().main.clone();
         let sources = recovered.session.sources().clone();
+        if !source_only {
+            texloom_build::assets::resolve(&root, &sources)
+                .map_err(|error| format!("Cannot restore the draft images. The draft is retained. {error}"))?;
+        }
         let mut slot = DocumentSlot {
             session: recovered.session,
             pending: HashMap::new(),

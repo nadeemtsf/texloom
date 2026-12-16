@@ -89,7 +89,7 @@ fn plain_metadata(path: &Path) -> Result<fs::Metadata> {
     Ok(metadata)
 }
 pub fn check_plain(path:&Path)->Result<()> {plain_metadata(path).map(|_| ())}
-fn files(root: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn files(root: &Path) -> Result<Vec<PathBuf>> {
     fn visit(root: &Path, dir: &Path, depth: usize, out: &mut Vec<PathBuf>) -> Result<()> {
         if depth > 20 {
             return Err("Project folder nesting exceeds 20 levels".into());
@@ -268,7 +268,14 @@ impl Receipt {
             }
             r.write_input(name, text.as_bytes())?;
         }
-        for file in files(&root)? {
+        let imports = crate::assets::resolve(&root, sources)?;
+        let mut project_files = files(&root)?;
+        for (name, path) in &imports {
+            if *path != root.join(name) {
+                project_files.push(relative(name)?);
+            }
+        }
+        for file in project_files {
             // The canonical source map defines text membership. Deleted files on disk
             // cannot silently reappear; external source conflict handling is separate.
             if !is_asset(&file) {
@@ -278,7 +285,7 @@ impl Receipt {
             if !names.insert(name.to_ascii_lowercase()) {
                 return Err("Case-colliding asset filename".into());
             }
-            let original = root.join(&file);
+            let original = imports.get(&name).cloned().unwrap_or_else(|| root.join(&file));
             let metadata = plain_metadata(&original)?;
             let path = original.canonicalize().map_err(fail)?;
             let remaining = MAX_SNAPSHOT_BYTES - bytes;
@@ -294,6 +301,7 @@ impl Receipt {
             // Start with the bytes supplied to TeX. The final receipt check
             // verifies the frozen copy and the original before TeX can run.
             let fingerprint = Fingerprint::file(&target)?;
+            crate::assets::verify_identity(&name, &fingerprint)?;
             if fingerprint.bytes != copied {
                 return Err("Asset changed while taking snapshot".into());
             }
@@ -354,15 +362,24 @@ impl Receipt {
         Ok(())
     }
     fn verify_remaining_dependencies(&self) -> Result<()> {
-        let actual: BTreeSet<_> = files(&self.project_root)?
+        let mut actual: BTreeSet<_> = files(&self.project_root)?
             .into_iter()
             .filter(|p| is_asset(p))
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .collect();
+        for (name, asset) in &self.assets {
+            if crate::assets::is_staged(&self.project_root, name, &asset.path) {
+                crate::assets::verify_staged(&self.project_root, name, asset)?;
+                actual.insert(name.clone());
+            }
+        }
         if actual != self.assets.keys().cloned().collect() {
             return Err("Project assets were added, removed or renamed during this build".into());
         }
         for (name, asset) in &self.assets {
+            if crate::assets::is_staged(&self.project_root, name, &asset.path) {
+                continue;
+            }
             let original = self.project_root.join(relative(name)?);
             plain_metadata(&original)?;
             if original.canonicalize().map_err(fail)? != asset.path {

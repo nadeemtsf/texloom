@@ -108,11 +108,25 @@ impl DiskSnapshot {
             let after=sources.get(&name).map(|s|Fingerprint::bytes(s.as_bytes()));
             if before!=after{entries.push(Entry{file:name,before,after});}
         }
+        // Install new, content-addressed images before publishing any source.
+        // A cancelled or rolled-back Save may leave an unused image. It is
+        // never safe to infer that another document or a macro cannot use it.
+        let mut assets = crate::assets::inventory(&self.root)?;
+        for (name, bytes) in crate::assets::staged_files(&self.root, sources)? {
+            assets.insert(name, Fingerprint::bytes(&bytes));
+        }
+        let size = assets.values().map(|asset| asset.bytes).sum::<u64>()
+            + sources.values().map(|text| text.len() as u64).sum::<u64>();
+        let profile = usize::from(sources.contains_key(crate::project_io::PROFILE));
+        require(size <= 60 * 1024 * 1024 && assets.len() + sources.len() <= 600 + profile,
+            "Project exceeds the Save file or byte limit")?;
+        crate::assets::publish(&self.root, sources, &identity())?;
+        require(crate::assets::inventory(&self.root)? == assets, "Project assets changed before Save")?;
         if entries.is_empty(){return Ok(SaveOutcome::Saved);}
         require(self.files.keys().chain(sources.keys()).collect::<BTreeSet<_>>().len()<=1200,"Reload the project before tracking more source files")?;
         require(pending(&self.root)?.len()<32,"Save recovery retention is full; review earlier recovered saves")?;
         let id=identity();let directory=base.join(&id);fs::create_dir(&directory).map_err(fail)?;
-        let mut journal=Journal{directory,manifest:Manifest{schema:1,id,project:self.root.clone(),state:SaveState::Preparing,entries}};
+        let mut journal=Journal{directory,manifest:Manifest{schema:1,id,project:self.root.clone(),state:SaveState::Preparing,entries,assets:Some(assets)}};
         journal.persist()?;
         // Backups and all intended bytes exist and are flushed before originals
         // are replaced. A failed preparation never touches the originals.
@@ -132,6 +146,7 @@ impl DiskSnapshot {
             journal.manifest.state=SaveState::Committing;journal.persist()?;
             journal.apply(true,&mut hook)?;
             hook(Stage::Complete)?;
+            journal.check_assets()?;
             journal.manifest.state=SaveState::Complete;journal.persist()?;Ok(())
         })();
         if let Err(error)=result {
@@ -172,7 +187,11 @@ pub struct PendingSave { pub id:String, pub state:SaveState, pub files:Vec<Strin
 struct Entry { file:String,before:Option<Fingerprint>,after:Option<Fingerprint> }
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Manifest { schema:u32,id:String,project:PathBuf,state:SaveState,entries:Vec<Entry> }
+struct Manifest {
+    schema:u32,id:String,project:PathBuf,state:SaveState,entries:Vec<Entry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    assets: Option<BTreeMap<String, Fingerprint>>,
+}
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Envelope { sha256:String,data:Manifest }
@@ -204,8 +223,16 @@ impl Journal {
         Ok(Self{directory,manifest:m})
     }
     fn check_current(&self)->Result<()> {
+        self.check_assets()?;
         for e in &self.manifest.entries {let actual=state(&self.manifest.project,&e.file)?;
             require(actual==e.before||actual==e.after,"An external edit conflicts with save recovery; no recovery files were replaced")?;}
+        Ok(())
+    }
+    fn check_assets(&self) -> Result<()> {
+        if let Some(expected) = &self.manifest.assets {
+            require(&crate::assets::inventory(&self.manifest.project)? == expected,
+                "Project assets changed during Save. Restore the expected files before recovery.")?;
+        }
         Ok(())
     }
     fn apply(&self,forward:bool,hook:&mut impl FnMut(Stage)->Result<()>)->Result<()> {
@@ -223,6 +250,7 @@ impl Journal {
             let e=&self.manifest.entries[index];let expected=if forward{&e.after}else{&e.before};
             if &state(&self.manifest.project,&e.file)?==expected{continue;}
             hook(Stage::BeforeReplace(index))?;
+            if index == 0 && forward { self.check_assets()?; }
             let other=if forward{&e.before}else{&e.after};
             require(&state(&self.manifest.project,&e.file)?==other,"Source changed during save replacement")?;
             let target=destination(&self.manifest.project,&e.file,true)?;
@@ -242,7 +270,8 @@ impl Journal {
             } else {fs::remove_file(&target).map_err(fail)?;}
             require(&state(&self.manifest.project,&e.file)?==expected,"Save output changed during replacement")?;
             hook(Stage::AfterReplace(index))?;
-        }Ok(())
+        }
+        self.check_assets()
     }
     fn rollback(&mut self)->Result<()> {
         self.apply(false,&mut |_|Ok(()))?;self.manifest.state=SaveState::RolledBack;self.persist()
@@ -328,6 +357,19 @@ pub fn copy_project(project:&Path,sources:&Sources,parent:&Path)->Result<PathBuf
         }Ok(())
     }
     visit(&project,&project,0,&mut assets,&mut total,sources.len())?;
+    let imports = crate::assets::resolve(&project, sources)?;
+    for (name, original) in &imports {
+        if original == &project.join(name) {
+            continue;
+        }
+        let bytes = read(original, 20 * 1024 * 1024)?;
+        let fingerprint = Fingerprint::bytes(&bytes);
+        crate::assets::verify_identity(name, &fingerprint)?;
+        total += bytes.len();
+        require(total <= 60 * 1024 * 1024 && assets.len() + sources.len() < 600,
+            "Project copy exceeds file/byte limits")?;
+        assets.push((name.clone(), bytes, fingerprint));
+    }
     let directory=parent.join(format!("Texloom-copy-{}",&identity()[..12]));
     fs::create_dir(&directory).map_err(fail)?;let directory=directory.canonicalize().map_err(fail)?;
     require(directory.parent()==Some(parent.as_path()),"Copy destination escaped its selected folder")?;
@@ -340,9 +382,12 @@ pub fn copy_project(project:&Path,sources:&Sources,parent:&Path)->Result<PathBuf
             let relative=relative(name)?;require(crate::snapshot::is_asset(&relative),"Invalid copied asset")?;
             let target=checked_destination(&directory,relative.clone(),true)?;
             write_new(&target,bytes)?;
-            let original=project.join(&relative);no_reparse(&original)?;
+            let original = imports.get(name).cloned().unwrap_or_else(|| project.join(&relative));
+            no_reparse(&original)?;
+            crate::assets::verify_identity(name, expected)?;
             require(Fingerprint::file(&original)?==*expected,"An asset changed during project copy")?;
         }
+        require(crate::assets::resolve(&project, sources)? == imports, "Image paths changed during copy")?;
         fs::remove_file(&marker).map_err(fail)?;Ok(())
     })();
     result.map_err(|e|format!("Project copy was not completed at {}: {e}",directory.display()))?;

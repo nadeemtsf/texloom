@@ -648,6 +648,83 @@ fn a_paragraph_moves_once_with_its_bytes_and_shared_undo() {
 }
 
 #[test]
+fn adjacent_command_moves_the_selected_occurrence_and_preserves_comment_slots() {
+    let mut s = state("Same.\r\n\r\nLong wrapped\r\nparagraph.\r\n% notes: café\r\n\r\nSame.");
+    let original = s.sources().clone();
+    let start = original["main.tex"].rfind("Same.").unwrap();
+    let other = original["main.tex"].find("Long wrapped").unwrap();
+    s.set_selection(Selection {
+        file: "main.tex".into(),
+        anchor: start + 3,
+        head: start + 1,
+        secondary: vec![],
+    }).unwrap();
+    let (plan, list) = s.plan_adjacent_document_order(
+        "main.tex", start + 1..start + 3, ParagraphPosition::Before,
+    ).unwrap();
+    assert!(!list);
+    let expected = document("Same.\r\n\r\nSame.\r\n% notes: café\r\n\r\nLong wrapped\r\nparagraph.");
+    assert_eq!(plan.intent.candidate_sources(&s).unwrap()["main.tex"], expected);
+    s.apply_source_intent_draft(plan.intent).unwrap();
+    let moved = s.selection().unwrap().clone();
+    assert_eq!((moved.anchor, moved.head), (other + 3, other + 1));
+    assert_eq!(s.history_len(), 1);
+    assert!(s.undo().unwrap());
+    assert_eq!(s.sources(), &original);
+    assert_eq!(s.selection().unwrap().anchor, start + 3);
+    assert!(s.redo().unwrap());
+    assert_eq!(s.selection(), Some(&moved));
+    assert_eq!(s.sources()["main.tex"], expected);
+}
+
+#[test]
+fn list_commands_swap_sibling_bodies_only_and_keep_their_surrounding_source() {
+    for kind in ["itemize", "enumerate"] {
+        let body = format!(
+            "\\begin{{itemize}}\r\n\\item Outer\r\n  \\begin{{{kind}}}\r\n    \\item First\r\n      line two\r\n    % slot\r\n    \\item Second.\r\n  \\end{{{kind}}}\r\n\\item Last.\r\n\\end{{itemize}}"
+        );
+        let s = state(&body);
+        let source = &s.sources()["main.tex"];
+        let first = source.find("line two").unwrap();
+        let second = source.find("Second.").unwrap();
+        let (plan, list) = s.plan_adjacent_document_order(
+            "main.tex", first..first, ParagraphPosition::After,
+        ).unwrap();
+        assert!(list);
+        let expected = source.replace(
+            "First\r\n      line two\r\n    % slot\r\n    \\item Second.",
+            "Second.\r\n    % slot\r\n    \\item First\r\n      line two",
+        );
+        assert_eq!(plan.intent.candidate_sources(&s).unwrap()["main.tex"], expected);
+        for (range, position) in [
+            (first..first, ParagraphPosition::Before),
+            (second..second, ParagraphPosition::After),
+            (first..second + 2, ParagraphPosition::After),
+        ] {
+            assert!(s.plan_adjacent_document_order("main.tex", range, position).is_err());
+        }
+        assert_eq!(s.history_len(), 0);
+    }
+}
+
+#[test]
+fn adjacent_commands_refuse_ambiguous_list_and_paragraph_boundaries() {
+    for body in [
+        "First.\r\n\r\n\\section{Heading}\r\nSecond.",
+        "First.\r\n% not a blank line\r\nSecond.",
+        "\\begin{itemize}\r\n\\item First.\r\n\\item[Label] Second.\r\n\\end{itemize}",
+        "\\begin{enumerate}\r\n\\item First.\r\n\\item \\custom{Second.}\r\n\\end{enumerate}",
+    ] {
+        let s = state(body);
+        let start = s.sources()["main.tex"].find("First.").unwrap();
+        assert!(s.plan_adjacent_document_order(
+            "main.tex", start..start, ParagraphPosition::After,
+        ).is_err(), "{body}");
+        assert_eq!(s.history_len(), 0);
+    }
+}
+
+#[test]
 fn moving_after_its_neighbor_is_repeatable_without_an_extra_history_entry() {
     let mut s = state("Earlier.\r\n\r\nLater.");
     for (moved, neighbor, changed) in [(0, 1, true), (1, 0, false)] {

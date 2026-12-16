@@ -305,6 +305,7 @@ struct Envelope {
     blocked: Vec<Range<usize>>,
     boundaries: Vec<Boundary>,
     inputs: Vec<StaticInput>,
+    lists: Vec<Range<usize>>,
 }
 
 struct StaticInput {
@@ -579,6 +580,7 @@ fn envelope(source: &str, sources: Option<&Sources>) -> Result<Envelope, OpaqueR
     let mut begin = None;
     let mut finish = None;
     let mut inputs = Vec::new();
+    let mut lists = Vec::new();
     while i < source.len() {
         steps += 1;
         if steps > MAX_STEPS {
@@ -694,6 +696,12 @@ fn envelope(source: &str, sources: Option<&Sources>) -> Result<Envelope, OpaqueR
                         if name == "document" {
                             finish = Some(i);
                         } else {
+                            if matches!(name, "itemize" | "enumerate")
+                                && matches!(envs.first(), Some(("document", _)))
+                                && envs.iter().skip(1).all(|(outer, _)| matches!(*outer, "itemize" | "enumerate"))
+                            {
+                                lists.push(start..after);
+                            }
                             blocked.push(start..after);
                         }
                     }
@@ -714,6 +722,12 @@ fn envelope(source: &str, sources: Option<&Sources>) -> Result<Envelope, OpaqueR
                         RegionKind::Opaque(OpaqueReason::UnsupportedSyntax)
                     };
                     boundaries.push(Boundary { range: boundary, kind });
+                    continue;
+                }
+                if command == "\\item" && groups.is_empty()
+                    && matches!(envs.last(), Some(("itemize" | "enumerate", _)))
+                {
+                    i = end;
                     continue;
                 }
                 // First slice recognizes literal prose, not markup expansion.
@@ -788,7 +802,98 @@ fn envelope(source: &str, sources: Option<&Sources>) -> Result<Envelope, OpaqueR
         blocked: merged,
         boundaries,
         inputs,
+        lists,
     })
+}
+
+impl Session {
+    // Keep full-line comments in their separator slots. Only treat them as
+    // whitespace next to a true blank line, never split a flowing paragraph
+    // at a comment or infer boundaries through a macro.
+    pub(super) fn order_regions(&self, file: &str) -> Option<Vec<SourceRegion>> {
+        if file != self.profile.main {
+            return None;
+        }
+        let source = self.sources.get(file)?;
+        let original = envelope(source, Some(&self.sources)).ok()?;
+        let mut masked = source.clone();
+        let mut start = original.body.start;
+        let mut comments = Vec::new();
+        let mut blank = false;
+        for line in source[original.body].split_inclusive('\n') {
+            let trimmed = line.trim_matches(ascii_space);
+            if trimmed.starts_with('%') {
+                let end = start + line.trim_end_matches(['\r', '\n']).len();
+                comments.push(start..end);
+            } else {
+                if blank || trimmed.is_empty() {
+                    for range in comments.drain(..) {
+                        let spaces = " ".repeat(range.len());
+                        masked.replace_range(range, &spaces);
+                    }
+                }
+                comments.clear();
+                blank = trimmed.is_empty();
+            }
+            start += line.len();
+        }
+        let view = envelope(&masked, Some(&self.sources)).ok()?;
+        Some(project_envelope(&masked, view))
+    }
+
+    /// Return bodies in a single verified list scope. A parent containing
+    /// another environment is not a plain item. Its nested list can still
+    /// supply a separate sibling run, never a destination in its parent.
+    pub(super) fn list_bodies(&self, file: &str, selection: &Range<usize>) -> Option<Vec<Range<usize>>> {
+        if file != self.profile.main {
+            return None;
+        }
+        let source = self.sources.get(file)?;
+        let view = envelope(source, Some(&self.sources)).ok()?;
+        let list = view.lists.into_iter().find(|range| {
+            range.start <= selection.start && selection.end <= range.end
+        })?;
+        let text = &source[list.clone()];
+        let mut lines = text.split_inclusive('\n');
+        let opening = lines.next()?;
+        let ending = match opening.trim_end() {
+            "\\begin{itemize}" => "\\end{itemize}",
+            "\\begin{enumerate}" => "\\end{enumerate}",
+            _ => return None,
+        };
+        let mut offset = list.start + opening.len();
+        let mut bodies: Vec<Range<usize>> = Vec::new();
+        let mut interrupted = false;
+        for raw in lines {
+            let line = raw.trim_matches(ascii_space);
+            let end = offset + raw.trim_end_matches(ascii_space).len();
+            offset += raw.len();
+            if line == ending && offset == list.end {
+                return Some(bodies);
+            }
+            if line.is_empty() || line.starts_with('%') {
+                interrupted = true;
+                continue;
+            }
+            let item = line.strip_prefix("\\item").filter(|rest| rest.starts_with(ascii_space));
+            let body = item.unwrap_or(line).trim_start_matches(ascii_space);
+            if body.is_empty() || body.starts_with('[') || body.chars().any(|c| {
+                matches!(c, '\\' | '{' | '}' | '%' | '$' | '&' | '#' | '_' | '^' | '~')
+                    || (c.is_control() && c != '\t')
+            }) {
+                return None;
+            }
+            if item.is_some() {
+                bodies.push(end - body.len()..end);
+            } else if !interrupted {
+                bodies.last_mut()?.end = end;
+            } else {
+                return None;
+            }
+            interrupted = false;
+        }
+        None
+    }
 }
 
 fn ascii_space(c: char) -> bool {

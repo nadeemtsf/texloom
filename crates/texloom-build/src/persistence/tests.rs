@@ -213,3 +213,94 @@ fn cleanup_refuses_unexpected_bytes_even_under_a_recognized_backup_filename() {
     assert_eq!(fs::read(directory.join("0000.old")).unwrap(),b"UNKNOWN FILE CONTENT");
     f.assert_sources(&f.after());
 }
+
+#[test]
+fn staged_bytes_survive_undo_copy_and_archive_without_publishing_the_original() {
+    let f = Fixture::new();
+    let copy_parent = Fixture::new();
+    let bytes = b"\x89PNG\r\n\x1a\nsynthetic";
+    let name = crate::assets::stage(&f.root, "png", bytes, &identity()).unwrap();
+    let mut archived = f.before.clone();
+    archived.insert("part.tex".into(), format!("\\includegraphics{{{name}}}\n"));
+    let published = f.root.join(&name);
+    let staged = crate::assets::staged_files(&f.root, &archived).unwrap();
+    assert_eq!(staged[&name], bytes);
+    assert!(crate::assets::staged_files(&f.root, &f.before)
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        crate::assets::staged_files(&f.root, &archived).unwrap(),
+        staged
+    );
+    let copy = copy_project(&f.root, &archived, &copy_parent.root).unwrap();
+    assert_eq!(fs::read(copy.join(&name)).unwrap(), bytes);
+    assert!(!copy.join(".texloom-assets").exists());
+    assert!(!published.exists());
+    let mut members = staged;
+    members.insert("main.tex".into(), archived["part.tex"].as_bytes().to_vec());
+    let zip = crate::project_io::archive_bytes(&members).unwrap();
+    assert_eq!(
+        crate::project_io::read_archive_bytes(&zip).unwrap(),
+        members
+    );
+    members.insert(name.clone(), b"changed".to_vec());
+    assert!(crate::project_io::archive_bytes(&members).is_err());
+    f.assert_sources(&f.before);
+}
+
+#[test]
+fn recovery_refuses_changed_shared_assets_and_retains_imports_after_rollback() {
+    let f = Fixture::new();
+    let mut disk = f.disk();
+    let shared = f.root.join("shared.png");
+    fs::write(&shared, b"shared bytes").unwrap();
+    let bytes = b"\x89PNG\r\n\x1a\nretained";
+    let name = crate::assets::stage(&f.root, "png", bytes, &identity()).unwrap();
+    let mut after = f.after();
+    after.insert("part.tex".into(), format!("\\includegraphics{{{name}}}\n"));
+    let result = disk.save_with(&after, |event| {
+        if matches!(event, Stage::AfterReplace(0)) {
+            Err("injected after first source replacement".into())
+        } else {
+            Ok(())
+        }
+    });
+    assert!(result.is_err());
+    let transaction = id(&f.root);
+    f.assert_sources(&f.before);
+    assert_eq!(fs::read(f.root.join(&name)).unwrap(), bytes);
+    fs::write(&shared, b"external").unwrap();
+    assert!(recover(&f.root, &transaction, true).is_err());
+    assert_eq!(fs::read(&shared).unwrap(), b"external");
+    f.assert_sources(&f.before);
+    fs::write(&shared, b"shared bytes").unwrap();
+    recover(&f.root, &transaction, true).unwrap();
+    f.assert_sources(&after);
+    assert_eq!(fs::read(f.root.join(&name)).unwrap(), bytes);
+    assert!(pending(&f.root).unwrap().is_empty());
+}
+
+#[test]
+fn duplicate_import_of_an_already_published_asset_never_recreates_an_external_deletion() {
+    let f = Fixture::new();
+    let mut disk = f.disk();
+    let bytes = b"\x89PNG\r\n\x1a\nalready in the project";
+    let name = format!("images/texloom-{}.png", Fingerprint::bytes(bytes).sha256);
+    fs::create_dir(f.root.join("images")).unwrap();
+    let image = f.root.join(&name);
+    fs::write(&image, bytes).unwrap();
+    assert_eq!(
+        crate::assets::stage(&f.root, "png", bytes, &identity()).unwrap(),
+        name
+    );
+    let mut after = f.after();
+    after.insert("part.tex".into(), format!("\\includegraphics{{{name}}}\n"));
+    assert!(matches!(disk.save(&after).unwrap(), SaveOutcome::Saved));
+    fs::remove_file(&image).unwrap();
+    let mut later = after.clone();
+    later.insert("main.tex".into(), "Edited again".into());
+    assert!(disk.save(&later).is_err());
+    assert!(!image.exists());
+    assert!(crate::assets::resolve(&f.root, &later).is_err());
+    f.assert_sources(&after);
+}

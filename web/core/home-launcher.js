@@ -5,6 +5,7 @@ export class HomeLauncher {
     Object.assign(this, { home, editor, toolbar, homeButton, editorButton, recentList,
       hasProject, readRecents, renderRecents, openRecent, focusEditor, focusHome, notify, onChanged });
     this.generation = 0;
+    this.newTab = false;
     this.onHome = true;
     homeButton.onclick = () => {
       const opening = this.show();
@@ -22,14 +23,28 @@ export class HomeLauncher {
     this.editor.classList.toggle('home-parked', this.onHome);
     this.editor.inert = this.onHome;
     this.toolbar.classList.toggle('hidden', this.onHome);
-    this.homeButton.setAttribute('aria-pressed', String(this.onHome));
+    this.homeButton.setAttribute('aria-pressed', String(this.onHome && !this.newTab));
     this.editorButton.setAttribute('aria-pressed', String(!this.onHome));
     this.editorButton.disabled = !hasProject;
-    this.editorButton.classList.toggle('hidden', !this.onHome || !hasProject);
+    this.editorButton.classList.toggle('hidden', !this.onHome || !hasProject || this.newTab);
     this.onChanged();
   }
 
-  async show() {
+  openTab() {
+    const opening = this.show({newTab: true});
+    this.focusHome?.();
+    return opening;
+  }
+
+  closeTab() {
+    if (!this.newTab) return false;
+    if (this.hasProject()) this.editorButton.onclick();
+    else this.homeButton.onclick();
+    return true;
+  }
+
+  async show({newTab = false} = {}) {
+    this.newTab = newTab;
     this.onHome = true;
     const generation = ++this.generation;
     this.update();
@@ -48,6 +63,7 @@ export class HomeLauncher {
   showEditor() {
     if (!this.hasProject()) return false;
     this.onHome = false;
+    this.newTab = false;
     ++this.generation;
     this.update();
     return true;

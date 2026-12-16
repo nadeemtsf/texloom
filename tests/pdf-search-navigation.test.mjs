@@ -5,10 +5,11 @@ import {PDFSearch,pdfSearchRange} from '../web/core/pdf-search.js';
 function setup(){
   const elements=new Map(),events=[],errors=[],pending=new Map();
   const element=id=>elements.get(id)||elements.set(id,{value:'',textContent:'',addEventListener(){}}).get(id);
-  const view={result:{build_id:'cached-pdf'},pageCount:2,pages:[1,2].map(n=>({shell:{classList:{add:()=>events.push(n)},scrollIntoView(){}}})),
+  const view={result:{build_id:'cached-pdf'},pageCount:2,pages:[1,2].map(n=>({shell:{isConnected:true,classList:{add:()=>events.push(n)},scrollIntoView(){}}})),
     ensurePage:n=>new Promise((resolve,reject)=>pending.set(n,{resolve,reject}))};
-  const search=new PDFSearch({document:{getElementById:element,querySelectorAll:()=>[]},getView:()=>view,notify:e=>errors.push(e)});
+  const search=new PDFSearch({document:{getElementById:element,querySelectorAll:()=>[],addEventListener(){}},getView:()=>view,notify:e=>errors.push(e)});
   search.highlight=(_page,occurrence)=>events.push('highlight '+occurrence);
+  search.document.activeElement=search.input;
   search.input.value='target';search.searchedQuery='target';search.searchedView=view;search.matches=[{page:1,occurrence:0},{page:2,occurrence:1}];
   return {search,view,events,errors,pending};
 }
@@ -27,6 +28,19 @@ test('failure of superseded navigation does not report a new error',async()=>{
   const {search,errors,pending}=setup();const first=search.step(1),second=search.step(1);
   pending.get(2).resolve();await second;pending.get(1).reject(Error('old page unavailable'));await first;
   assert.deepEqual(errors,[]);assert.equal(search.count.textContent,'2 / 2');
+});
+
+test('leaving the workspace cancels pending navigation and keeps the last displayed match',async()=>{
+  const {search,events,pending}=setup();
+  const first=search.step(1);
+  pending.get(1).resolve();await first;
+  const second=search.step(1);
+  search.setWorkspaceAvailable(false);
+  search.setWorkspaceAvailable(true);
+  pending.get(2).resolve();await second;
+  assert.deepEqual(events,[1,'highlight 0']);
+  assert.equal(search.count.textContent,'1 / 2');
+  assert.equal(search.suspend().index,0);
 });
 
 

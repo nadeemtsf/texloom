@@ -86,3 +86,18 @@ test('the Home control moves focus before the recent projects finish loading', a
   await pending;
   assert.deepEqual(app.recentList.entries, []);
 });
+
+test('a new tab parks the editor and closes back to its unchanged project or Home', async () => {
+  for (const hasProject of [true, false]) {
+    const app = setup({readRecents: async () => [], hasProject: () => hasProject});
+    if (hasProject) app.launcher.showEditor();
+    await app.launcher.openTab();
+    assert.equal(app.launcher.newTab, true);
+    assert.equal(app.editor.inert, true);
+    assert.equal(app.homeButton['aria-pressed'], 'false');
+    assert.equal(app.launcher.closeTab(), true);
+    assert.equal(app.launcher.newTab, false);
+    assert.equal(app.editor.inert, !hasProject);
+    assert.equal(app.launcher.closeTab(), false);
+  }
+});

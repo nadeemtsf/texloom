@@ -38,6 +38,10 @@ export class DocumentClient {
         this.changed = options.changed ?? (() => { });
         this.failed = options.failed ?? (() => { });
     }
+    disconnect() {
+        this.changed = () => { };
+        this.failed = () => { };
+    }
     enqueue(name, args, fatal = true, mutating = true) {
         if (name !== 'document_selection')
             this.queuedSelection = null;

@@ -2,22 +2,38 @@ const {test}=require('node:test');
 const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const vm=require('node:vm');
+const path = require('node:path');
 const inlineGroup=(primary,file='main.tex',paragraphs=[])=>({file,primary,paragraphs});
+
+// Reuse only the script text and bytecode. Each case gets its own shell,
+// canvas controller, DOM events, project activation and native double.
+const appSource = fs.readFileSync(path.join(__dirname, '../web/app.js'), 'utf8');
+const canvasSource = fs.readFileSync(path.join(__dirname, '../web/core/canvas-controller.js'), 'utf8');
+const imports = /^import .*;\r?$/gm;
+const canvasScript = new vm.Script(
+  canvasSource.replace(imports, '').replace('export class CanvasController', 'class CanvasController'),
+  {filename: 'web/core/canvas-controller.js'},
+);
+const appScript = new vm.Script(
+  appSource.replace(imports, '').replace(/\nvoid launchApp\(\);\s*$/, '\n'),
+  {filename: 'web/app.js'},
+);
+const rangeNames = appSource.match(/^import \{([^}]+)\} from '\.\/core\/inline-range\.js';$/m)[1].split(',');
 
 async function setup({tracing=false,presentation=false,includedSources={}}={}){
  const transactions=await import('../web/core/transactions.js');
  const {bindPDFScrolling}=await import('../web/core/pdf-scroll.js');
+ const {PDFEditMenu}=await import('../web/core/pdf-edit-menu.js');
  const selectionProof=await import('../web/core/selection-proof.js');
  const inlineText=await import('../web/core/inline-text.js');
  const inlineRange=await import('../web/core/inline-range.js');
- const source=fs.readFileSync(require('node:path').join(__dirname,'../web/app.js'),'utf8');
- const rangeNames=source.match(/^import \{([^}]+)\} from '\.\/core\/inline-range\.js';$/m)[1].split(',');
+ const {intersects, normalizedRectangle} = await import('../web/core/geometry.js');
  const rangeBindings=Object.fromEntries(rangeNames.map(name=>[name.trim(),inlineRange[name.trim()]]));
  const {inlineSelectionMark}=await import('../web/core/inline-surface.js');
  const bidiGeometry=await import('../web/core/bidi-geometry.js');
  const {DocumentClient,editorText,sameSources,VisualCommitRefused}=await import('../web/core/document-client.js');
  const {TypingRecoveryController}=await import('../web/core/typing-recovery.js');
- const {CloseController}=await import('../web/core/close-controller.js');
+ const {captureCloseEdits,CloseController}=await import('../web/core/close-controller.js');
  const {createWorkspaceInvoke}=await import('../web/core/workspace-protocol.js');
  const {createCompileInvoke}=await import('../web/core/compile-progress.js');
  const {startPDFWorker}=await import('../web/core/pdf-document.js');
@@ -26,7 +42,7 @@ async function setup({tracing=false,presentation=false,includedSources={}}={}){
  const {acceptUnverifiedPreview}=await import('../web/core/build-protocol.js');
  const {ProjectControls,renderProjectRecents}=await import('../web/core/project-controls.js');
  const {HomeLauncher}=await import('../web/core/home-launcher.js');
- const {canParkProject,ProjectSessions}=await import('../web/core/project-sessions.js');
+ const {canParkProject,ProjectSessions,workspaceShortcut}=await import('../web/core/project-sessions.js');
  const {PDFSearch}=await import('../web/core/pdf-search.js');
  const {PDFPageActions}=await import('../web/core/pdf-page-actions.js');
  const {SetupHelp}=await import('../web/core/setup-help.js');
@@ -35,10 +51,10 @@ async function setup({tracing=false,presentation=false,includedSources={}}={}){
  const {applyTextInputAppearance,renderProtectedCommands}=await import('../web/core/text-input-appearance.js');
  const {positionDialogNear,clearDialogPosition}=await import('../web/core/dialog-anchor.js');
  const elements=new Map();
- function element(id){if(!elements.has(id))elements.set(id,{id,get ownerDocument(){return context.document},value:'',checked:false,disabled:false,open:false,textContent:'',style:{},dataset:{},classList:{add(){},remove(){},toggle(){},contains(){return false}},setAttribute(){},getAttribute(){return null},replaceChildren(){},append(){},listeners:new Map(),addEventListener(name,fn){this.listeners.set(name,fn)},removeEventListener(name,fn){if(this.listeners.get(name)===fn)this.listeners.delete(name)},contains(){return false},focus(){},showModal(){this.open=true},close(){this.open=false}});return elements.get(id)}
+ function element(id){if(!elements.has(id))elements.set(id,{id,get ownerDocument(){return context.document},value:'',checked:false,disabled:false,open:false,textContent:'',style:{},dataset:{},children:[],childNodes:[],classList:{add(){},remove(){},toggle(){},contains(){return false}},attributes:new Map(),setAttribute(name,value){this.attributes.set(name,String(value))},getAttribute(name){return this.attributes.get(name)??null},removeAttribute(name){this.attributes.delete(name)},replaceChildren(...children){this.children=children},append(...children){this.children.push(...children)},before(){},after(){},remove(){},matches(){return false},closest(){return null},scrollIntoView(){},listeners:new Map(),addEventListener(name,fn){this.listeners.set(name,fn)},removeEventListener(name,fn){if(this.listeners.get(name)===fn)this.listeners.delete(name)},contains(){return false},focus(){context.document.activeElement=this},showModal(){this.open=true},close(){this.open=false}});return elements.get(id)}
  const model={setValue(){},setEOL(){},getValue:()=>'',getOffsetAt:p=>p.column-1};
  const composition={};
- const editor={onDidChangeModelContent(fn){control.onEdit=fn},onDidChangeCursorPosition(){},onDidChangeCursorSelection(fn){control.onSelection=fn},addCommand(){},
+ const editor={onDidChangeModelContent(fn){control.onEdit=fn},onDidChangeCursorPosition(){},onDidChangeCursorSelection(fn){control.onSelection=fn;return {dispose(){}}},getSelections(){const selection=this.getSelection?.();return selection?[selection]:[]},addCommand(){},
   createContextKey(name,value){const key={value,set(next){this.value=next}};(control.contextKeys??=new Map()).set(name,key);return key},
   addAction(action){(control.actions??=[]).push(action)},hasTextFocus:()=>false,updateOptions(){},onDidCompositionStart(fn){composition.compositionstart=fn},onDidCompositionEnd(fn){composition.compositionend=fn}};
  const control={frames:new Map(),frameId:0,compile:async()=>({ok:true,log:'',seconds:0,engine:'pdflatex',build_id:'new-pdf',objects:[]}),prepare:async result=>({result,pdf:{destroy:async()=>{}},pageCount:1,objects:new Map(),unclosed:new Set(),pageSizes:new Map()})};
@@ -52,11 +68,11 @@ async function setup({tracing=false,presentation=false,includedSources={}}={}){
    rowAt(offset){return this.entry?.rows.find(row=>row.start<=offset&&offset<=row.end)}
    affinityAt(){return null}
    position(){}adoptPage(){}drawSelection(){}clearSelection(){}refresh(){}dispose(){}offsetAt(row,x){return row.offsets[inlineText.caretOffset(row.stops,x)]}select(i){this.element.range=[i,i]}insert(s){const el=this.element,pos=el.range[0];el.value=el.value.slice(0,pos)+s+el.value.slice(el.range[1]);this.select(pos+s.length);el.oninput({})}},
-  ...transactions,...selectionProof,...inlineText,...rangeBindings,...bidiGeometry,inlineSelectionMark,bindPDFScrolling,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,validateSelectionProbe:(...args)=>control.prove?control.prove(...args):selectionProof.validateSelectionProbe(...args),DocumentClient,editorText,sameSources,VisualCommitRefused,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,renderProjectRecents,HomeLauncher,canParkProject,ProjectSessions,PDFSearch,PDFPageActions,SetupHelp,installPerformanceDiagnostics,performanceOutcome,initialSnapshot:native.snapshot(),inside:()=>true,PDFPageView:class{},EventBus:class{},SimpleLinkService:class{},self:{},EditorWorker:class{},pdfWorkerURL:'test-worker',
-  CanvasController:class{clear(){}bind(){}selectObject(){}},
+  ...transactions,...selectionProof,...inlineText,...rangeBindings,...bidiGeometry,inlineSelectionMark,bindPDFScrolling,PDFEditMenu,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,validateSelectionProbe:(...args)=>control.prove?control.prove(...args):selectionProof.validateSelectionProbe(...args),DocumentClient,editorText,sameSources,VisualCommitRefused,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,renderProjectRecents,HomeLauncher,canParkProject,ProjectSessions,PDFSearch,PDFPageActions,SetupHelp,installPerformanceDiagnostics,performanceOutcome,initialSnapshot:native.snapshot(),inside:()=>true,PDFPageView:class{},EventBus:class{},SimpleLinkService:class{},self:{},EditorWorker:class{},pdfWorkerURL:'test-worker',
+  captureCloseEdits,workspaceShortcut,intersects,normalizedRectangle,
   monaco:{languages:{register(){},setMonarchTokensProvider(){},setLanguageConfiguration(){}},editor:{defineTheme(){},createModel:()=>model,create:()=>editor,EndOfLineSequence:{LF:0}},KeyMod:{CtrlCmd:1,Shift:2},KeyCode:{KeyS:1,Enter:2,KeyZ:3,KeyY:4}},
-  pdfjs:{GlobalWorkerOptions:{}},structuredClone,AbortController,crypto:require('node:crypto').webcrypto,
-  document:{getElementById:element,createElement:()=>element('generated-'+Math.random()),getSelection:()=>null,querySelector:()=>null,querySelectorAll:()=>[],addEventListener(){}},window:{addEventListener(){}},
+  pdfjs:{GlobalWorkerOptions:{}},navigator:{clipboard:{}},structuredClone,AbortController,crypto:require('node:crypto').webcrypto,
+  document:{get activeElement(){return this.focused},set activeElement(node){if(node){node.matches??=()=>false;node.closest??=()=>null}this.focused=node},getElementById:element,createElement:()=>element('generated-'+Math.random()),getSelection:()=>null,querySelector:()=>null,querySelectorAll:()=>[],addEventListener(){},removeEventListener(){}},window:{addEventListener(){},removeEventListener(){}},
   draftRecoveryEnabled:false,getCurrentWindow:()=>({onCloseRequested(fn){control.onClose=fn}}),open:async()=>null,save:async()=>control.save?.()??null,confirm:async()=>false,
   installPerformanceDiagnostics:()=>installPerformanceDiagnostics({enabled:tracing,document:{visibilityState:'visible'},
     ...(presentation?{requestFrame:fn=>{control.frames.set(++control.frameId,fn);return control.frameId},cancelFrame:id=>control.frames.delete(id)}:{})}),
@@ -64,15 +80,45 @@ async function setup({tracing=false,presentation=false,includedSources={}}={}){
   setTimeout:(fn,ms)=>{const t=setTimeout(fn,ms);t.unref();return t},clearTimeout,console,
   preparePDFView:async(_pdfjs,result)=>control.prepare(result)
  });
- let script=source.replace(/^import .*;\r?$/gm,'');
- script=script.replace(/\nvoid launchApp\(\);\s*$/,'\n');vm.runInContext(script,context);
+ context.document.body=element("body");
+ canvasScript.runInContext(context);
+ appScript.runInContext(context);
  const run=s=>vm.runInContext(s,context);
  context.performance=performance;context.document.defaultView=context.window;
  run('self.realPublishPrepared=publishPrepared');
- run("state.project={id:'test',main:'main.tex'};state.compileApproved=true;state.sources=structuredClone(initialSnapshot.sources);state.saved=structuredClone(state.sources);state.file='main.tex';state.revision=0;state.compiled=0;state.result={build_id:'last-good'};state.view={pageCount:1,pages:[],scale:1,prepareSelectionProof:async()=>{}};syncEditor=()=>{};publishPrepared=(prepared,result)=>{state.pdf=prepared.pdf;state.result=result;state.compiled=state.revision};");
+ run("state.project={id:'test',main:'main.tex'};homeLauncher.onHome=false;state.compileApproved=true;state.sources=structuredClone(initialSnapshot.sources);state.saved=structuredClone(state.sources);state.file='main.tex';state.revision=0;state.compiled=0;state.result={build_id:'last-good'};state.view={pageCount:1,pages:[],scale:1,prepareSelectionProof:async()=>{}};syncEditor=()=>{};publishPrepared=(prepared,result)=>{state.pdf=prepared.pdf;state.result=result;state.compiled=state.revision};");
  run("state.client=new DocumentClient(invoke,'test',initialSnapshot,{changed:acceptDocument,failed:syncFailed});projectSessions.remember(state.project,state.client);");
+ run(`
+   state.view.objects = new Map();
+   state.view.result = state.result;
+   homeLauncher.showEditor();
+   canvas.bind(state.view);
+   globalThis.selectTarget = selection => {
+     state.mode = 'select';
+     canvas.selection = selection;
+     return selection;
+   };
+ `);
  run("globalThis.commitCurrentBuild = (sources, options) => commitSources(sources, { baselineBuildId: state.result?.build_id, operation: { kind: 'append_paragraph', content: sources[state.file] }, ...options });");
  return {run,control,native,model,composition,elements};
+}
+
+function focusEditablePassage(test, context) {
+ test.run(`context=>{
+  const {entry,surface}=context;
+  entry.file='main.tex';
+  entry.start=0;
+  entry.text??=surface.value;
+  entry.content??=entry.text;
+  entry.end??=entry.content.length;
+  entry.rows??=[{line:{page:1},start:0,end:entry.text.length}];
+  entry.expected_source=state.sources[entry.file];
+  surface.element=$('inline-text');
+  state.view.inlineIndex={entries:[entry],bySource:new Map([[entry.file,new Map([[entry.start,entry]])]])};
+  inlineSessions.add(context);
+  inlineEditContext=context;
+  document.activeElement=surface.element;
+ }`)(context);
 }
 
 for (const command of ["image", "layout", "append", "text"]) {
@@ -104,17 +150,18 @@ for (const command of ["image", "layout", "append", "text"]) {
         image:
           "projectControls.insertImage({ file: 'main.tex', source: state.sources['main.tex'], selection: [0, 0] }, 'images/test.png')",
         layout: `(() => {
-        layoutContext = { identity: sessionIdentity(state), sources: state.sources, main: state.project.main,
+        layoutContext = { client: state.client, generation: homeLauncher.generation, origin: $('layout-controls'),
+          identity: sessionIdentity(state), sources: state.sources, main: state.project.main,
           file: 'main.tex', source: state.sources['main.tex'], applying: false };
         $('controls-dialog').showModal();
         return applyLayoutControl(layoutContext, { control: 'gap', key: 'value', value: '4', selection: null });
       })()`,
         append:
-          "appendParagraph({ identity: sessionIdentity(state) }, 'New paragraph.')",
-        text: `textOperation({
+          "appendParagraph({ identity: sessionIdentity(state), view: state.view }, 'New paragraph.')",
+        text: `textOperation(selectTarget({
         kind: 'source', file: 'main.tex', expected_source: state.sources['main.tex'],
         start: 0, end: state.sources['main.tex'].length, content: state.sources['main.tex'],
-      }, { content: 'Replacement' })`,
+      }), { content: 'Replacement' })`,
       }[command];
       const revision = t.run("state.revision");
       const editing = t.run(entry);
@@ -164,7 +211,7 @@ test('a successful background close restores the previous tab instead of the new
    resumeProjectCompile=()=>{};
  }`);
  t.run('seen=>{restoreProjectTab=id=>seen.push(id)}')(restored);
- assert.equal(await t.run("closeSelectedProjectTab('test',false,'discard','previous')"),true);
+ assert.equal(await t.run("closeSelectedProjectTab('test',false,captureCurrentEdits(),'previous')"),true);
  assert.deepEqual(restored,['previous']);
  assert.equal(t.run('projectSessions.items.has("test")'),false);
  assert.deepEqual(t.control.closedRequests.map(request=>request.projectId),['test']);
@@ -216,6 +263,126 @@ test('Save cannot follow a different project after PDF draft verification',async
  assert.deepEqual(saveCalls,[]);
  assert.equal(t.run('state.saving'),false);
 });
+
+test('Save revisits a focused passage edited during sibling verification', async () => {
+  const t = await setup();
+  const events = [];
+  t.run(`events => {
+    const focused = { entry: { text: 'Original' }, surface: { value: 'First draft' } };
+    inlineSessions.add(focused);
+    inlineEditContext = focused;
+    let pass = 0;
+    finishInlineEdit = async ({ verify, keepFocus }) => {
+      events.push({ verify, keepFocus, draft: focused.surface.value });
+      focused.entry.text = focused.surface.value;
+      state.sources['main.tex'] = focused.entry.text;
+      if (pass++ === 0) {
+        focused.surface.value = 'Newer draft';
+      }
+      return true;
+    };
+    state.client.flush = async () => events.push('flush');
+    state.client.save = async () => {
+      events.push('save');
+      return { sources: { ...state.sources }, main: 'main.tex', engine: state.engine };
+    };
+  }`)(events);
+
+  await t.run('saveProject()');
+  assert.deepEqual(structuredClone(events), [
+    { verify: true, keepFocus: true, draft: 'First draft' },
+    { verify: true, keepFocus: true, draft: 'Newer draft' },
+    'flush',
+    'save',
+  ]);
+  assert.equal(t.run('state.saved["main.tex"]'), 'Newer draft');
+  assert.equal(t.run('inlineEditContext.saving'), false);
+});
+
+for (const outcome of ['accepted', 'refused', 'superseded']) test(
+  'Save waits for a committing PDF edit when the transaction is ' + outcome,
+  async () => {
+    const t = await setup();
+    const transaction = Promise.withResolvers();
+    const events = [];
+    t.run(`(pending, events) => {
+      const original = state.sources['main.tex'];
+      state.busy = true;
+      state.mutating = true;
+      inlineEditContext = { entry: { text: 'Original' }, surface: { value: 'Edited' } };
+      inlineSessions.add(inlineEditContext);
+      inlineTransaction = pending.then(accepted => {
+        inlineSessions.clear();
+        inlineEditContext = null;
+        inlineTransaction = null;
+        state.busy = false;
+        state.mutating = false;
+        if (accepted) state.sources['main.tex'] = original + '\\n% Committed PDF edit';
+        return accepted;
+      });
+      state.client.flush = async () => events.push('flush');
+      state.client.save = async () => {
+        events.push('save');
+        return { sources: { ...state.sources }, main: 'main.tex', engine: 'auto' };
+      };
+    }`)(transaction.promise, events);
+
+    const saving = t.run('saveProject()');
+    const repeated = t.run('saveProject()');
+    await Promise.resolve();
+    assert.deepEqual(events, []);
+    if (outcome === 'superseded') t.run('state.buildEpoch++');
+    transaction.resolve(outcome !== 'refused');
+    await Promise.all([saving, repeated]);
+
+    if (outcome === 'accepted') {
+      assert.deepEqual(events, ['flush', 'save']);
+      assert.match(t.run('state.saved["main.tex"]'), /% Committed PDF edit$/u);
+    } else {
+      assert.deepEqual(events, []);
+      assert.doesNotMatch(t.run('state.saved["main.tex"]'), /% Committed PDF edit$/u);
+    }
+  });
+
+for (const transition of ['active tab', 'Home and back']) {
+  test('Save queued behind an edit follows the original workspace after ' + transition, async () => {
+    const t = await setup();
+    const release = Promise.withResolvers();
+    const writes = [];
+    t.run(`(release, writes) => {
+      state.mutating = state.busy = true;
+      homeLauncher.readRecents = async () => [];
+      inlineTransaction = release.then(() => {
+        inlineTransaction = null;
+        state.busy = state.mutating = false;
+        state.sources['main.tex'] = 'Accepted edit';
+        updateControls();
+        return true;
+      });
+      state.client.save = async () => {
+        writes.push(state.sources['main.tex']);
+        return {sources: {...state.sources}, main: state.project.main, engine: state.engine};
+      };
+      updateControls();
+    }`)(release.promise, writes);
+    const button = t.elements.get('save');
+    assert.equal(button.disabled, false);
+    const pending = button.onclick();
+    assert.equal(t.elements.get('status').textContent, 'Save queued for PDF edits');
+    await t.run("commands.run('save')");
+    if (transition === 'Home and back') await t.run('homeLauncher.show()');
+    await t.run("switchProjectTab('test')");
+    assert.deepEqual(writes, []);
+    release.resolve();
+    const acknowledged = await pending;
+    const sameWorkspace = transition === 'active tab';
+    assert.equal(acknowledged === true, sameWorkspace);
+    assert.deepEqual(writes, sameWorkspace ? ['Accepted edit'] : []);
+    assert.equal(t.run('dirty()'), !sameWorkspace);
+    assert.equal(t.run('waitingSave'), null);
+    assert.equal(t.run('!!state.saving'), false);
+  });
+}
 
 test('Save a copy refuses when the source revision changes in the folder picker',async()=>{
  const t=await setup();
@@ -280,7 +447,7 @@ for(const failure of ['prepare','compile'])test(`paragraph insertion keeps the a
  };
  if(failure==='prepare')t.control.prepareFailure='Native preparation refused';
  else t.control.compile=async()=>({ok:false,log:'Compilation failed'});
- await t.run("appendParagraph({identity:sessionIdentity(state)},'New text')");
+ await t.run("appendParagraph({identity:sessionIdentity(state),view:state.view},'New text')");
  assert.deepEqual(submitted,[{kind:'append_paragraph',content:'New text'}]);
  assert.equal(t.run("state.sources['main.tex']"),'Original source');assert.equal(t.run('state.result.build_id'),'last-good');
  assert.equal(t.native.history.length,0);assert.equal(t.native.pending.size,0);
@@ -303,13 +470,15 @@ test('editing ordinary PDF text commits only the source file and keeps shared un
   return {sources:{...request.sources,'main.tex':'Edited & saved'},file:'main.tex'};
  };
  const selection="{kind:'source',file:'main.tex',start:0,end:15,content:'Original source',expected_source:'Original source'}";
- assert.equal(await t.run("textOperation("+selection+",{content:'Edited & saved',plain:true})"),true);
+ const accepted = await t.run("textOperation(selectTarget("+selection+"),{content:'Edited & saved',plain:true})");
+ assert.equal(accepted, true, t.elements.get('toast')?.textContent);
+ assert.equal(t.run('state.compiled'), t.run('state.revision'));
  assert.deepEqual(submitted,[{kind:'edit_text',file:'main.tex',expected:'Original source',
   target:{kind:'source',selection:[0,15]},change:{kind:'replacement',content:'Edited & saved',plain:true}}]);
  assert.equal(plans,1);assert.equal(t.native.history.length,1);
  assert.deepEqual(t.native.sources,{'main.tex':'Edited & saved','custom.sty':'Style source'});
- await t.run('undo()');assert.equal(t.native.sources['main.tex'],'Original source');
- await t.run('undo(true)');assert.equal(t.native.sources['main.tex'],'Edited & saved');
+ await t.run("commands.run('undo')");assert.equal(t.native.sources['main.tex'],'Original source');
+ await t.run("commands.run('redo')");assert.equal(t.native.sources['main.tex'],'Edited & saved');
 });
 
 test('a native commit followed by publication failure remains a commit and preserves an adopted PDF',async()=>{
@@ -440,7 +609,7 @@ test('an exact native receipt recovers a lost visual commit acknowledgement with
  assert.equal(t.native.history.length,1);
  assert.equal(t.run("state.sources['main.tex']"),'Changed source');
  assert.equal(t.run('state.client.error'),null);
- await t.run('undo()');
+ await t.run("commands.run('undo')");
  assert.equal(t.native.sources['main.tex'],'Original source');
  assert.deepEqual(t.native.snapshot().selection,{file:'main.tex',anchor:8,head:0,secondary:[]});
 });
@@ -671,9 +840,27 @@ test('a stale native close refusal keeps the editor available and does not mark 
 });
 
 test('an unsynchronized editor cannot close while claiming the latest text is protected',async()=>{
- const t=await setup();t.run("state.client.error=new Error('Acknowledgement failed');state.sources['main.tex']='Unsynchronized local edit';closeController.approvedClose=true");let prevented=false;
+ const t=await setup();
+ t.run(`
+   state.client.error = new Error('Acknowledgement failed');
+   state.sources['main.tex'] = 'Unsynchronized local edit';
+   closeController.closeWindow = async () => { self.requestedClose = true };
+ `);
+ let prevented = false;
+ const first = t.control.onClose({preventDefault(){prevented=true}});
+ const prompt = t.elements.get('unsaved-close-dialog');
+ assert.equal(prompt.open, true);
+ prompt.returnValue = 'discard';
+ prompt.close();
+ prompt.listeners.get('close')();
+ await first;
+ assert.equal(prevented, true);
+ assert.equal(t.run('self.requestedClose'), true);
+ prevented = false;
  await t.control.onClose({preventDefault(){prevented=true}});
  assert.equal(prevented,true);assert.equal(t.control.cleanExits,undefined);assert.equal(t.control.closedRequests,undefined);
+ assert.equal(t.run('state.saving'), false);
+ assert.match(t.elements.get('toast').textContent, /Acknowledgement failed/);
  assert.equal(t.run("state.sources['main.tex']"),'Unsynchronized local edit');
 });
 
@@ -747,8 +934,8 @@ test('layout validation rejection destroys prepared PDF and does not add undo hi
 });
 test('shared undo and redo restore source, main file and engine',async()=>{
  const t=await setup();await t.run("commitCurrentBuild({...state.sources,'main.tex':'Moved source'})");
- await t.run('undo()');assert.equal(t.run("state.sources['main.tex']"),'Original source');
- await t.run('undo(true)');assert.equal(t.run("state.sources['main.tex']"),'Moved source');
+ await t.run("commands.run('undo')");assert.equal(t.run("state.sources['main.tex']"),'Original source');
+ await t.run("commands.run('redo')");assert.equal(t.run("state.sources['main.tex']"),'Moved source');
 });
 
 test('Monaco source events and model undo/redo reach the same native history',async()=>{
@@ -953,9 +1140,10 @@ test('Shift+Enter inserts a line break inside a PDF list item', async()=>{
  const t=await setup(),inserted=[],ranges=[];
  const context={entry:{listItem:true},surface:{
    value:'Quiet here.',selection:{anchor:5,head:5},
-   rowAt(){return 0;},select(end,row,start){ranges.push([end,row,start]);},
+   rowAt(){return 0;},affinityAt(){return null;},select(end,row,start){ranges.push([end,row,start]);},
    insert(value){inserted.push(value);}
  }};
+ focusEditablePassage(t,context);
  const keydown=t.run('inlineKeydown');
  let prevented=0;
  for(const modifiers of [{shiftKey:true},{shiftKey:false}]){
@@ -973,6 +1161,7 @@ test('Enter previews a bullet split before any compile and checks grapheme bound
    value:literal,selection:{anchor:7,head:7},caretBoundaries:null,
    insert(text){this.value=this.value.slice(0,7)+text+this.value.slice(7);}
  }};
+ focusEditablePassage(t,context);
  t.run(`context=>{
    inlineSessions.add(context);$('auto').checked=true;
    self.timers=[];setTimeout=(fn,delay)=>{self.timers.push({fn,delay});return self.timers.length};
@@ -1006,7 +1195,13 @@ test('Backspace queues a bullet join without compiling and Ctrl+Z cancels the pe
  const context={entry:{listItem:true,ordinaryBullet:true,text:'Second.'},surface:{
    value:'Second.',selection:{anchor:0,head:0}
  }};
- t.run('(candidate,context)=>{adjacentBulletJoin=()=>candidate;inlineSessions.add(context);}')(
+ focusEditablePassage(t,context);
+ t.run(`(candidate,context)=>{
+  candidate.second=context.entry;
+  Object.assign(candidate.first,{file:context.entry.file,start:20});
+  state.view.inlineIndex.bySource.get(context.entry.file).set(candidate.first.start,candidate.first);
+  adjacentBulletJoin=()=>candidate;
+ }`)(
    join,context);
  t.run("$('auto').checked=false;flushInlineEdit=()=>{throw Error('unexpected compile')}");
  const keydown=t.run('inlineKeydown');
@@ -1024,9 +1219,10 @@ test('Shift+Enter leaves an explicit line break pending with Auto compile off', 
  t.run('flushInlineEdit=()=>{throw Error("unexpected compile");}');
  const context={entry:{listItem:false},surface:{
    value:'Quiet prose.',selection:{anchor:5,head:5},
-   rowAt(){return 0;},select(end,row,start){ranges.push([end,row,start]);},
+   rowAt(){return 0;},affinityAt(){return null;},select(end,row,start){ranges.push([end,row,start]);},
    insert(value){inserted.push(value);}
  }};
+ focusEditablePassage(t,context);
  const keydown=t.run('inlineKeydown');
  keydown({key:'Enter',shiftKey:true,preventDefault(){}},context);
  assert.deepEqual(ranges,[[6,0,5]]);
@@ -1039,6 +1235,7 @@ test('inline style shortcuts send complete selected ranges through the shared dr
  const context={entry:{text:'Original source'},surface:{
    value:'Original source',selection:{anchor:8,head:0},caretBoundaries:new Set([0,8,15])
  }};
+ focusEditablePassage(t,context);
  const intercept=t.run('(spy) => { flushInlineEdit = spy; }');
  intercept((target,format)=>{assert.equal(target,context);requests.push({...format})});
  const keydown=t.run('inlineKeydown');
@@ -1071,7 +1268,7 @@ test('inline style shortcuts send complete selected ranges through the shared dr
  context.surface.selection={anchor:8,head:0};
  t.run('inlineTransaction=Promise.resolve()');
  assert.equal(press('u'),true);
- assert.equal(notice.textContent,'Let the current PDF edit finish before formatting.');
+ assert.equal(notice.textContent,'Formatting needs a current selection in one editable PDF passage.');
  assert.equal(requests.length,4);
 });
 
@@ -1264,7 +1461,7 @@ test('bounded minipage alternatives require separate proofs and discard each rej
 
 async function literalSetup(){
  const t=await setup();t.control.describeText=async()=>({runs:[{id:0,text:'An',styles:[]},{id:1,text:'office',styles:['Bold']}],protected:['\\textbf']});
- await t.run("editText({kind:'source',file:'main.tex',content:'An \\\\textbf{office}',plain_text:null,start:0,end:18})");return t;
+ await t.run("canvas.command('edit',selectTarget({kind:'source',file:'main.tex',content:'An \\\\textbf{office}',plain_text:null,start:0,end:18}))");return t;
 }
 test('the protected editor submits only changed run IDs and plain text',async()=>{
  const t=await literalSetup();assert.equal(t.run('state.dialog.literalMode'),true);
@@ -1279,7 +1476,7 @@ test('switching to LaTeX retains protected field edits through the native previe
 });
 test('a stale text model cannot open a dialog against a newer revision',async()=>{
  const t=await setup();let finish;t.control.describeText=()=>new Promise(r=>finish=r);
- const pending=t.run("editText({kind:'source',file:'main.tex',content:'Original source',plain_text:null})");await new Promise(setImmediate);t.run('state.revision++');finish({runs:[]});await pending;
+ const pending=t.run("canvas.command('edit',selectTarget({kind:'source',file:'main.tex',content:'Original source',plain_text:null}))");await new Promise(setImmediate);t.run('state.revision++');finish({runs:[]});await pending;
  assert.equal(t.run('state.dialog'),null);
 });
 test('mode switching blocks submission until edits are transferred',async()=>{
@@ -1291,7 +1488,7 @@ test('mode switching blocks submission until edits are transferred',async()=>{
 
 async function spacingSetup(){
  const t=await setup();t.control.describeText=async()=>({runs:[{id:0,text:'Name',styles:['Bold']}],protected:[],spacing:[{id:0,value:2,unit:'pt',source:'2pt',reason:null},{id:1,value:null,unit:'em',source:'1em',reason:'Use source editing'}]});
- await t.run("editText({kind:'source',file:'main.tex',content:'Name',plain_text:'Name',start:0,end:4})");return t;
+ await t.run("canvas.command('edit',selectTarget({kind:'source',file:'main.tex',content:'Name',plain_text:'Name',start:0,end:4}))");return t;
 }
 test('explicit spacing has numeric controls even for a simple text template',async()=>{
  const t=await spacingSetup();assert.equal(t.run('state.dialog.literalMode'),true);assert.equal(t.run('state.dialog.spacingInputs.length'),1);
@@ -1402,7 +1599,7 @@ test('free dragging a PDF text group routes through the verified direct source c
   };
   t.run('state.view.pageSizes=new Map([[1,{width:600,height:800}]])');
   const selection="{kind:'source',unitKind:'group',baselineLines:[{},{}],page:1,x:40,y:50,width:80,height:20,file:'main.tex',start:0,end:15,content:'Original source',expected_source:'Original source'}";
-  assert.equal(await t.run("moveText("+selection+",88,70)"),true);
+  assert.equal(await t.run("canvas.command('move',selectTarget("+selection+"),88,70)"),true);
   assert.equal(t.native.history.length,1);
   assert.deepEqual(t.native.sources,{'main.tex':'Positioned ordinary LaTeX source','custom.sty':'Style source'});
 });
@@ -1420,8 +1617,8 @@ test('positioned-object movement submits a typed file, object and absolute offse
   operation=>operations.push(structuredClone(operation))
  );
  const selection="{kind:'object',id:'sig',file:'main.tex',page:1,x:40,y:50,width:80,height:20,dx:2,dy:-4}";
- await t.run('moveText('+selection+',1,0)');
- await t.run('moveText('+selection+',15,8)');
+ await t.run("canvas.command('move',selectTarget("+selection+"),1,0)");
+ await t.run("canvas.command('move',canvas.selection,15,8)");
  assert.deepEqual(operations,[
   {kind:'move_positioned_object',file:'main.tex',id:'sig',dx:3,dy:-4},
   {kind:'move_positioned_object',file:'main.tex',id:'sig',dx:17,dy:4}
@@ -1449,7 +1646,7 @@ test('reorder resolves the second paragraph independently and publishes the veri
   assert.equal(request.before_neighbor,false);
   return {sources:{...request.sources,'main.tex':'source Original'},file:'main.tex'};
  };
- await t.run("reorderText("+selection+",{line:reorderLine,before:false})");
+ await t.run("canvas.command('reorder',selectTarget("+selection+"),{line:reorderLine,before:false})");
  assert.deepEqual(submitted,[{kind:'reorder_paragraph',file:'main.tex',selection:[0,8],expected:'Original',
   neighbor:[9,15],expected_neighbor:'source',before_neighbor:false}]);
  assert.equal(plans,1);
@@ -1464,7 +1661,7 @@ test('dropping inside an unrelated wrapped paragraph cannot commit or fall back 
  t.run("resolveSourceSelection=async()=>({kind:'paragraph',file:'main.tex',start:9,end:15,proof:{lines:[reorderLine,{}]}});");
  let plans=0;
  t.control.plan=async()=>{plans++;throw Error('Unexpected plan')};
- await t.run("reorderText("+selection+",{line:reorderLine,before:false})");
+ await t.run("canvas.command('reorder',selectTarget("+selection+"),{line:reorderLine,before:false})");
  assert.equal(plans,0);
  assert.equal(t.native.history.length,0);
  assert.equal(t.native.sources['main.tex'],'Original source');
@@ -1553,7 +1750,7 @@ for(const interrupted of [false,true]){
     document.activeElement=element;
     const context={entry:{text:'word'},surface:{value:'word',element}};
     inlineSessions.add(context);inlineEditContext=context;
-    closeInlineEdit=closed=>{inlineSessions.delete(closed);inlineEditContext=null};
+    closeInlineEdit=closed=>{inlineSessions.delete(closed);inlineEditContext=null;surfaceElements.scroller.focus()};
     capturePdfSelection=()=>selection;
     restorePdfSelection=saved=>{globalThis.restoredSelection=saved};
     document.addEventListener=(name,listener)=>{if(name==='pointerdown')globalThis.pointerAfterCompile=listener};
@@ -1721,8 +1918,8 @@ test('compiler profile and history stay with the project while another project i
  engine.onchange();
  main.value='other.tex';
  main.onchange();
- await t.run('undo()');
- await t.run('undo(true)');
+ await t.run("commands.run('undo')");
+ await t.run("commands.run('redo')");
  await t.run('state.client.flush()');
  assert.equal(t.run('state.engine'),'auto');
  assert.equal(t.run('state.project.main'),'main.tex');
@@ -2276,6 +2473,189 @@ async function clipboardPDFDraft(){
  return {...f,surface,clipboard,select,event};
 }
 
+function pdfMenuFixture(t) {
+ const menu=t.run('pdfEditMenu'), doc=t.run('document');
+ const {scroller,trigger}=menu;
+ const box=()=>({left:900,top:610,bottom:630});
+ Object.assign(menu.eventWindow,{innerWidth:960,innerHeight:640});
+ Object.assign(menu.menu,{offsetWidth:240,offsetHeight:400});
+ scroller.getBoundingClientRect=trigger.getBoundingClientRect=box;
+ const key=(key,modifiers={})=>{
+   const event={target:doc.activeElement,key,isTrusted:true,...modifiers,
+     preventDefault(){this.defaultPrevented=true},stopPropagation(){this.stopped=true}};
+   menu.keydown(event);
+   return event;
+ };
+ return {menu,doc,scroller,trigger,key,box};
+}
+
+test('the PDF menu keeps keyboard focus and selection while navigating and copying',async()=>{
+ const f=await clipboardPDFDraft();
+ const {menu,doc,key,box,trigger}=pdfMenuFixture(f.t);
+ f.input.getBoundingClientRect=box;
+ f.select(8,0);
+ let copied;
+ f.clipboard.writeText=async text=>{copied=text};
+ assert.equal(key('F10',{shiftKey:true}).defaultPrevented,true);
+ assert.equal(trigger.getAttribute('aria-expanded'),'true');
+ assert.equal(menu.menu.style.left,'720px');
+ assert.equal(menu.menu.style.top,'240px');
+ assert.equal(menu.menu.children.length,13);
+ for(const item of menu.menu.children){
+   assert.equal(item.getAttribute('role'),'menuitem');
+   assert.ok(item.getAttribute('aria-keyshortcuts'));
+ }
+ assert.equal(doc.activeElement,f.input);
+ assert.equal(menu.active.id,'pdf-append');
+ assert.equal(key('ArrowDown').stopped,true);
+ assert.equal(f.input.getAttribute('aria-activedescendant'),'pdf-copy-selection');
+ key('End');
+ assert.equal(menu.active,menu.items().at(-1));
+ key('ArrowDown');
+ assert.equal(menu.active,menu.items()[0]);
+ key('ArrowUp');
+ assert.equal(menu.active,menu.items().at(-1));
+ key('Home');
+ key('ArrowDown');
+ assert.equal(key('Enter').defaultPrevented,true);
+ assert.equal(copied,'Original');
+ assert.equal(f.input.getAttribute('aria-activedescendant'),null);
+ assert.equal(trigger.getAttribute('aria-expanded'),'false');
+ assert.equal(doc.activeElement,f.input);
+ assert.deepEqual(f.input.range,[8,0]);
+ assert.equal(f.builds(),0);
+});
+
+test('right click and the primary Edit button preserve a PDF range and refuse an unavailable action',async()=>{
+ const f=await clipboardPDFDraft();
+ const {menu,doc,scroller,trigger,key}=pdfMenuFixture(f.t);
+ f.select(0,8);
+ let copies=0;
+ f.clipboard.writeText=async()=>{copies++};
+ const press=f.event({button:2});
+ scroller.listeners.get('pointerdown')(press);
+ assert.equal(press.prevented,true);
+ const context=f.event({clientX:20,clientY:40});
+ scroller.listeners.get('contextmenu')(context);
+ assert.equal(context.prevented,true);
+ const copy=menu.items().find(item=>item.id==='pdf-copy-selection');
+ const click=f.event({button:0});
+ copy.onpointerdown(click);
+ assert.equal(click.prevented,true);
+ await copy.onclick(click);
+ menu.menu.listeners.get('click')();
+ assert.equal(copies,1);
+ const primary=f.event({button:0});
+ trigger.onpointerdown(primary);
+ assert.equal(primary.prevented,true);
+ trigger.onclick();
+ key('ArrowDown');
+ assert.equal(menu.active,copy);
+ f.select(0,0);
+ f.t.run('updatePdfInputCommands()');
+ assert.equal(copy.disabled,true);
+ key(' ');
+ assert.equal(copies,1);
+ key('Escape');
+ assert.equal(menu.owner,null);
+ assert.equal(doc.activeElement,f.input);
+ assert.equal(f.builds(),0);
+});
+
+test('the footer menu leaves its Edit button clickable for a second press',async()=>{
+ const f=await clipboardPDFDraft();
+ const {menu,doc,trigger}=pdfMenuFixture(f.t);
+ f.select(0,8);
+ trigger.onclick();
+ assert.equal(trigger.getAttribute('aria-expanded'),'true');
+ assert.equal(menu.menu.style.left,'720px');
+ const top=parseFloat(menu.menu.style.top);
+ assert.ok(top>=0 && top+menu.menu.offsetHeight<=trigger.getBoundingClientRect().top);
+ assert.equal(doc.activeElement,f.input);
+ trigger.onclick();
+ assert.equal(trigger.getAttribute('aria-expanded'),'false');
+ assert.equal(menu.owner,null);
+ assert.equal(doc.activeElement,f.input);
+ assert.deepEqual(f.input.range,[0,8]);
+ assert.equal(f.builds(),0);
+});
+
+test('short windows scroll the Edit menu on the roomier side and reset its height on right click',async()=>{
+ const t=await setup();
+ const {menu,trigger,scroller}=pdfMenuFixture(t);
+ menu.eventWindow.innerHeight=300;
+ let box;
+ trigger.getBoundingClientRect=()=>box;
+ Object.defineProperty(menu.menu,'offsetHeight',{get:()=>Math.min(400,parseFloat(menu.menu.style.maxHeight)||400)});
+ for(const [start,end,side] of [[178.5,202.5,'above'],[36.5,60.5,'below']]){
+   box={left:12,top:start,bottom:end};
+   trigger.onclick();
+   const top=parseFloat(menu.menu.style.top), height=menu.menu.offsetHeight;
+   assert.ok(height>0 && height<400 && top>=0 && top+height<=300);
+   if(side==='above')assert.ok(top+height<=start);
+   else assert.ok(top>=end);
+   trigger.onclick();
+ }
+ scroller.listeners.get('contextmenu')({clientX:12,clientY:32,preventDefault(){}});
+ assert.equal(menu.menu.style.maxHeight,'');
+ menu.hide();
+});
+
+test('append and the menu are scoped to Type in PDF and never hijack search or composition',async()=>{
+ const t=await setup();
+ const {menu,doc,scroller,key}=pdfMenuFixture(t);
+ const chord={ctrlKey:true,shiftKey:true};
+ const find=t.run("$('pdf-query')");
+ find.focus();
+ assert.ok(!key('Enter',chord).defaultPrevented);
+ assert.ok(!key('ContextMenu').defaultPrevented);
+ scroller.focus();
+ for(const mode of ['read','select']){
+   t.run('setMode')(mode);
+   assert.ok(!key('Enter',chord).defaultPrevented);
+   assert.ok(!key('F10',{shiftKey:true}).defaultPrevented);
+   assert.doesNotMatch(scroller.getAttribute('aria-keyshortcuts'),/Control\+Shift\+Enter/);
+ }
+ t.run("setMode('inline')");
+ assert.match(scroller.getAttribute('aria-keyshortcuts'),/Shift\+F10 Control\+Shift\+Enter/);
+ scroller.focus();
+ for(const flag of ['altKey','metaKey','isComposing','repeat','defaultPrevented']){
+   key('Enter',{...chord,[flag]:true});
+   assert.ok(!t.run('state.dialog'));
+ }
+ assert.equal(key('ContextMenu').defaultPrevented,true);
+ assert.equal(doc.activeElement,menu.menu);
+ key('Escape');
+ assert.equal(doc.activeElement,scroller);
+ assert.equal(key('Enter',chord).stopped,true);
+ assert.equal(t.run('state.dialog.kind'),'paragraph');
+ assert.equal(doc.activeElement,t.elements.get('edit-text'));
+ assert.equal(t.elements.get('edit-dialog').open,true);
+});
+
+test('Ctrl+T then Ctrl+W restores the same unsaved project and its history without closing it',async()=>{
+ const t=await setup();
+ t.run("state.project.name='Notes'; $('auto').checked=false; projectTabs.render(); editor.focus=()=>$('source').focus()");
+ t.control.onEdit({changes:[{rangeOffset:0,rangeLength:0,text:'Changed '}]});
+ await t.run('state.client.flush()');
+ const session=t.run('projectSessions.active'),client=t.run('state.client'),view=t.run('state.view');
+ const history=t.native.history.length;
+ const press=key=>t.run('projectTabs').navigate({key,ctrlKey:true,preventDefault(){},stopPropagation(){}});
+ press('t');
+ assert.equal(t.run('homeLauncher.newTab'),true);
+ assert.equal(t.run('document.activeElement'),t.elements.get('home-new'));
+ assert.equal(t.run('projectTabs.activeButton.dataset.unsaved'),'true');
+ press('w');
+ assert.equal(t.run('homeLauncher.onHome'),false);
+ assert.equal(t.run('projectSessions.active'),session);
+ assert.equal(t.run('state.client'),client);
+ assert.equal(t.run('state.view'),view);
+ assert.equal(t.run('state.sources["main.tex"]'),'Changed Original source');
+ assert.equal(t.run('dirty()'),true);
+ assert.equal(t.native.history.length,history);
+ assert.equal(t.run('document.activeElement'),t.elements.get('source'));
+});
+
 for (const operation of ['insert', 'replace', 'delete']) {
  test(`exact ${operation} refreshes after a committed PDF presentation failure`, async () => {
    const f = await clipboardPDFDraft();
@@ -2425,7 +2805,7 @@ test('PDF clipboard Cut uses one verified source commit and Undo after a success
  assert.equal(await f.t.run('flushInlineEdit(inlineEditContext)'),true);
  assert.equal(f.t.native.sources['main.tex'],'Original');
  assert.equal(f.t.native.history.length,1);
- await f.t.run('undo()');
+ await f.t.run("commands.run('undo')");
  assert.equal(f.t.native.sources['main.tex'],f.original);
 });
 
@@ -2481,7 +2861,7 @@ test('PDF clipboard Cut waits for an existing clipboard write before another cut
  await f.input.oncut(f.event());
  assert.equal(writes,1);
  assert.equal(f.input.value,f.original);
- assert.match(f.t.elements.get('toast').textContent,/clipboard write is still running/);
+ assert.match(f.t.elements.get('toast').textContent,/clipboard action is still running/);
  finish();
  await cutting;
  assert.equal(f.input.value,'Original');
@@ -2643,7 +3023,18 @@ test('exact Backspace drafts locally with Auto compile off and sends exact selec
      this.selection={anchor,head:anchor};
    }};
  const context={entry,surface};
- t.run('(context, sent)=>{state.pdf={};state.sources[context.entry.file]=context.entry.expected_source;$("auto").checked=false;inlineSessions.add(context);textOperation=async(selection,options)=>{sent.push({selection,options});return false}}')(context,sent);
+ t.run(`(context, sent) => {
+   const { entry } = context;
+   state.pdf = {};
+   state.sources[entry.file] = entry.expected_source;
+   state.view.inlineIndex = { entries: [entry], bySource: new Map([[entry.file, new Map([[entry.start, entry]])]]) };
+   $('auto').checked = false;
+   inlineSessions.add(context);
+   textOperation = async (selection, options) => {
+     sent.push({ selection, options });
+     return false;
+   };
+ }`)(context,sent);
  let prevented=0;
  t.run('inlineKeydown')({key:'Backspace',preventDefault(){prevented++}},context);
  assert.equal(prevented,1);
@@ -2950,6 +3341,7 @@ test('a completely erased PDF paragraph commits the exact deletion and reopens a
    const context={entry,surface};
    inlineSessions.add(context);inlineEditContext=context;document.activeElement=surface.element;
    state.sources['main.tex']=raw;$('auto').checked=false;
+   state.view.inlineIndex = { entries: [entry], bySource: new Map([[entry.file, new Map([[entry.start, entry]])]]) };
    const target={entry:{file:'main.tex'},offset:7};
    textOperation=async(selection,options)=>{requests.push({selection,options});state.sources['main.tex']=raw.replace('Quiet text.','');return true};
    state.view.caretAfterDeletion=target;
@@ -2967,6 +3359,26 @@ test('a completely erased PDF paragraph commits the exact deletion and reopens a
  assert.equal(requests[0].options.inlinePolicy.emptyPlainParagraph,true);
  assert.equal(requests[0].options.inlinePolicy.caretAfter,7);
  assert.equal(t.run('self.focused'),true);
+});
+
+test('a PDF deletion draft cannot publish after its passage mapping is replaced', async () => {
+  const fixture = await clipboardPDFDraft();
+  const { t } = fixture;
+  const context = t.run('inlineEditContext');
+  t.elements.get('auto').checked = false;
+  fixture.select(8, 3);
+  t.run('inlineKeydown')({ key: 'Delete', preventDefault() {} }, context);
+  const draft = fixture.surface.value;
+  assert.notEqual(draft, fixture.original);
+
+  t.run(`{
+    const { entry } = inlineEditContext;
+    state.view.inlineIndex.bySource.get(entry.file).set(entry.start, { ...entry });
+  }`);
+  assert.equal(await t.run('flushInlineEdit')(context), false);
+  assert.equal(fixture.builds(), 0);
+  assert.equal(fixture.surface.value, draft);
+  assert.equal(t.run('state.sources["main.tex"]'), fixture.original);
 });
 
 async function browserCompositionHandoff(){
@@ -3281,6 +3693,11 @@ test('forward Delete delegates only at the end of a bullet',async()=>{
  const second={listItem:true,ordinaryBullet:true,text:'Second bullet.'};
  const join={first,second,selection:{}};
  const context={entry:first,surface:{value:first.text,selection:{anchor:3,head:3}}};
+ focusEditablePassage(t,context);
+ t.run(`entry=>{
+  Object.assign(entry,{file:'main.tex',start:20});
+  state.view.inlineIndex.bySource.get(entry.file).set(entry.start,entry);
+ }`)(second);
  t.run('(candidate,calls)=>{adjacentBulletJoin=(index,entry,forward)=>{calls.push({entry,forward});return candidate}}')(join,calls);
  t.run('target=>inlineSessions.add(target)')(context);
  t.run("$('auto').checked=false;flushInlineEdit=()=>{throw Error('unexpected compile')}");
@@ -3492,24 +3909,44 @@ test('typing over a selection uses its original range through a burst of newer i
  assert.deepEqual({...calls[0].options.historySelection},{file:'main.tex',anchor:15,head:9});
 });
 
-test('Cut copies across mapped pages before queueing an exact source range',async()=>{
+async function queueCrossPageCut() {
  const t=await setup();
  const raw='Left tail\r\n\r\nhead right.';
  const owner=t.run(`raw=>{
    const make=(text,start,page)=>({kind:'source',file:'main.tex',start,end:start+text.length,
      text,content:text,expected_source:raw,page,rows:[{start:0,line:{page}}]});
    const a=make('Left tail',0,1),b=make('head right.',a.end+2,2);
-   const owner={entry:b,surface:{element:$('inline-text'),value:b.text,selection:{anchor:0,head:0}}};
+   const host = $('inline-text');
+   host.cloneNode = () => ({...host});
+   host.before = () => {};
+   host.removeAttribute = function(name) { if (name === 'id') this.id = '' };
+   host.remove = () => { host.removed = true };
+   const owner={entry:b,surface:{element:host,value:b.text,selection:{anchor:0,head:0},dispose(){}}};
    const anchor={entry:b,offset:5},head={entry:a,offset:5};
-   const index={entries:[a,b],sourceSlices:new Map()};
+   const index={entries:[a,b],sourceSlices:new Map(),
+     bySource:new Map([[a.file, new Map([[a.start,a],[b.start,b]])]]),
+     byLine:new Map([a,b].map(entry=>[entry.rows[0].line,{entry,row:entry.rows[0]}]))};
    state.sources['main.tex']=raw;state.view.inlineIndex=index;
+   state.saved = { ...state.sources };
+   document.createDocumentFragment = () => document.createElement('fragment');
+   surfaceElements.scroller.focus = () => { document.activeElement = surfaceElements.scroller };
+   editor.saveViewState = () => ({});
+   editor.restoreViewState = () => {};
+   editor.getSelections = () => [];
+   globalThis.parkPDFView = () => ({});
+   globalThis.returnPDFView = () => {};
    inlineSessions.add(owner);inlineEditContext=owner;document.activeElement=owner.surface.element;
-   pdfTextRange={owner,anchor,head,view:state.view,range:inlineRangeParts(index,anchor,head),layers:new Map()};
+   pdfTextRange={owner,anchor,head,view:state.view,revision:state.revision,range:inlineRangeParts(index,anchor,head),layers:new Map()};
    $('auto').checked=false;
    navigator={clipboard:{writeText:async text=>{self.clipboard=text}}};
    return owner;
  }`)(raw);
  await t.run('cutInlineText')({isTrusted:true,preventDefault(){}},owner);
+ return {t, raw, owner};
+}
+
+test('Cut copies across mapped pages before queueing an exact source range',async()=>{
+ const {t, raw, owner} = await queueCrossPageCut();
  assert.equal(t.run('self.clipboard'),'tail\n\nhead ');
  assert.equal(owner.pendingAdjacentDelete.deletion.selection.content,'tail\r\n\r\nhead ');
  assert.equal(owner.pendingAdjacentDelete.deletion.endPage,2);
@@ -3517,6 +3954,128 @@ test('Cut copies across mapped pages before queueing an exact source range',asyn
  assert.equal(t.run('state.sources["main.tex"]'),raw);
  assert.equal(await t.run('flushInlineEdit')(owner,null,{automatic:true}),false);
 });
+
+test('a queued Cut survives parking the same source and PDF and saves exactly once', async () => {
+  const {t, owner} = await queueCrossPageCut();
+  const calls = [];
+  const pending = owner.pendingAdjacentDelete;
+  const original = pending.identity;
+  const approved = t.run('captureCurrentEdits()');
+  t.run(`calls => {
+    state.client.save = async () => {
+      calls.push('save');
+      return { sources: { ...state.sources }, main: state.project.main, engine: state.engine };
+    };
+    textOperation = async (selection, options) => {
+      calls.push(selection.content);
+      state.sources['main.tex'] = options.content;
+      return true;
+    };
+    parkCurrentProject();
+    restoreProjectTab('test');
+  }`)(calls);
+  assert.equal(approved(), true);
+  assert.equal(owner.pendingAdjacentDelete, pending);
+  assert.notEqual(pending.identity, original);
+  assert.equal(t.run('document.activeElement === surfaceElements.scroller'), true);
+  assert.equal(t.run('hasInlineDrafts()'), true);
+  assert.deepEqual(calls, []);
+  const saved = await t.elements.get('save').onclick();
+  assert.deepEqual(calls, ['tail\r\n\r\nhead ', 'save']);
+  assert.equal(saved, true);
+  assert.equal(t.run('state.saved["main.tex"]'), 'Left right.');
+  assert.equal(t.run('hasInlineDrafts() || dirty()'), false);
+});
+
+for (const change of ['revision', 'build', 'view', 'canceled epoch']) {
+  test('reactivating a queued Cut still rejects a stale ' + change, async () => {
+    const {t, raw} = await queueCrossPageCut();
+    const calls = [];
+    t.run(`(change, calls) => {
+      textOperation = async () => calls.push('edit');
+      state.client.save = async () => calls.push('save');
+      if (change === 'canceled epoch') state.buildEpoch++;
+      parkCurrentProject();
+      const parked = projectSessions.items.get('test').snapshot;
+      if (change === 'revision') parked.compiled = ++parked.revision;
+      if (change === 'build') parked.result = { build_id: 'different-pdf' };
+      if (change === 'view') parked.view = { ...parked.view };
+      restoreProjectTab('test');
+      chooseUnsavedAction = async () => 'save';
+    }`)(change, calls);
+    assert.equal(await t.run("closeProjectTab('test')"), false);
+    assert.deepEqual(calls, []);
+    assert.equal(t.control.closedRequests, undefined);
+    assert.equal(t.run("projectSessions.items.has('test')"), true);
+    assert.equal(t.run('state.sources["main.tex"]'), raw);
+    assert.equal(t.run('state.saving || closingProjectTab'), false);
+  });
+}
+
+for (const accepted of [false, true]) {
+  test('Close All with a queued Cut and a second tab when proof is ' + (accepted ? 'accepted' : 'refused'), async () => {
+    const {t, raw} = await queueCrossPageCut();
+    const calls = [];
+    t.run(`(accepted, calls) => {
+      state.client.save = async () => {
+        calls.push('save');
+        return {sources: {...state.sources}, main: state.project.main, engine: state.engine};
+      };
+      textOperation = async (selection, options) => {
+        calls.push(selection.content);
+        if (accepted) state.sources['main.tex'] = options.content;
+        return accepted;
+      };
+      parkCurrentProject();
+      const project = {id: 'other', main: 'main.tex', name: 'Other'};
+      const client = {projectId: 'other', snapshot: {revision: 0}, flush: async () => {}};
+      projectSessions.remember(project, client);
+      const sources = {'main.tex': 'Second project'};
+      Object.assign(state, {project, client, sources, saved: {...sources}, view: null, result: null, pdf: null});
+      parkCurrentProject();
+      restoreProjectTab('test');
+      chooseUnsavedAction = async () => { calls.push('prompt ' + state.project.id); return 'save' };
+      homeLauncher.readRecents = async () => [];
+      getCurrentWindow = () => ({ close: async () => calls.push('window') });
+    }`)(accepted, calls);
+    t.control.close = async ({projectId}) => { calls.push('release ' + projectId) };
+    await t.run("closeAllProjectTabs('test')");
+    const expected = ['prompt test', 'tail\r\n\r\nhead '];
+    if (accepted) expected.push('save', 'release test', 'release other', 'window');
+    assert.deepEqual(calls, expected);
+    assert.equal(t.run('projectSessions.items.size'), accepted ? 0 : 2);
+    assert.equal(t.run('closingTabs || closingProjectTab || !!state.saving'), false);
+    if (!accepted) {
+      assert.equal(t.run('projectSessions.active.project.id'), 'test');
+      assert.equal(t.run('state.sources["main.tex"]'), raw);
+      assert.equal(t.run('dirty() || hasInlineDrafts()'), false);
+    }
+  });
+}
+
+for (const action of ['shortcut', 'toolbar']) {
+  test('Undo cancels a queued Cut without requiring native history via ' + action, async () => {
+    const {t, raw, owner} = await queueCrossPageCut();
+    assert.equal(t.run('state.canUndo'), false);
+    const undo = t.elements.get('undo');
+    assert.equal(undo.disabled, false);
+    if (action === 'shortcut') {
+      const event = {key: 'z', ctrlKey: true, preventDefault() {this.defaultPrevented = true}};
+      t.run('inlineKeydown')(event, owner);
+      assert.equal(event.defaultPrevented, true);
+    } else {
+      t.run("document.activeElement = $('undo')");
+      await undo.onclick();
+      assert.equal(t.run('inlineEditContext'), null);
+    }
+    assert.equal(owner.pendingAdjacentDelete, null);
+    assert.equal(t.run('hasInlineDrafts()'), false);
+    assert.equal(undo.disabled, true);
+    assert.equal(t.run('self.clipboard'), 'tail\n\nhead ');
+    assert.equal(t.run('state.sources["main.tex"]'), raw);
+    assert.equal(t.native.history.length, 0);
+  });
+}
 
 test('collapsing Project Files keeps a pending PDF draft and repositions its editing surface',async()=>{
  const f=await clipboardPDFDraft();
@@ -3630,7 +4189,7 @@ test('Ctrl-click uses a macro use site only if the displayed build confirms its 
 test('a refused layout change stays open and an accepted retry closes it',async()=>{
  const t=await setup(), dialog=t.elements.get('controls-dialog');
  const requests=[];
- const context=t.run(`layoutContext={identity:sessionIdentity(state),file:state.file,
+ const context=t.run(`layoutContext={client:state.client,generation:homeLauncher.generation,origin:$("layout-controls"),identity:sessionIdentity(state),file:state.file,
    main:state.project.main,source:state.sources[state.file],sources:state.sources}`);
  dialog.open=true;
  const invoke=t.native.invoke.bind(t.native);
@@ -3653,7 +4212,7 @@ test('a refused layout change stays open and an accepted retry closes it',async(
 test('closing Layout controls during planning prevents a pending submission',async()=>{
  const t=await setup(),dialog=t.elements.get('controls-dialog');
  t.run('self.commitCount=0;commitSources=async()=>{self.commitCount++;return true}');
- const context=t.run('layoutContext={identity:sessionIdentity(state),file:state.file,main:state.project.main,source:state.sources[state.file],sources:state.sources}');
+ const context=t.run('layoutContext={client:state.client,generation:homeLauncher.generation,origin:$("layout-controls"),identity:sessionIdentity(state),file:state.file,main:state.project.main,source:state.sources[state.file],sources:state.sources}');
  dialog.open=true;
  let resolvePlan,plans=0;
  t.native.invoke=async(name)=>{
@@ -3700,7 +4259,7 @@ for(const {file,control,key,value,selection} of adapterCases)test(`a ${key} edit
   intent={kind:'insert_image',cursor:1,asset:value};
   await t.run('(...args)=>projectControls.insertImage(...args)')({file,source:before[file],selection},value);
  }else{
-  const context=t.run('file=>layoutContext={identity:sessionIdentity(state),file,main:state.project.main,source:state.sources[file],sources:state.sources}')(file);
+  const context=t.run('file=>{state.file=file;return layoutContext={client:state.client,generation:homeLauncher.generation,origin:$("layout-controls"),identity:sessionIdentity(state),file,main:state.project.main,source:state.sources[file],sources:state.sources}}')(file);
   t.elements.get('controls-dialog').open=true;
   await t.run('applyLayoutControl')(context,{control,key,value,selection});
   assert.equal(t.elements.get('controls-dialog').open,false);
@@ -3718,7 +4277,7 @@ test('Layout controls favor one source parameter at the caret but ask for a choi
  const source='Ordinary prose.\nNext line carrying a parameter.';
  const control={id:2,kind:'paragraph-spacing',label:'Extra space (pt)',line:2,
    parameters:[{key:'break_length',label:'Length',value:'2',reason:null}],reason:null};
- t.run("raw=>{state.sources['main.tex']=raw;editor.getPosition=()=>({lineNumber:2})}")(source);
+ t.run("raw=>{state.sources['main.tex']=raw;editor.getPosition=()=>({lineNumber:2});editor.getSelection=()=>({isEmpty:()=>true})}")(source);
  const calls=[];
  t.native.invoke=async(name,args)=>{calls.push({name,args});return [control]};
  await t.run('openLayoutControls()');
@@ -3731,6 +4290,42 @@ test('Layout controls favor one source parameter at the caret but ask for a choi
  await t.run('openLayoutControls()');
  assert.equal(t.elements.get('controls-choice').value,'');
  assert.equal(t.elements.get('controls-dialog').open,true);
+});
+
+test('Layout controls label each parameter and Apply button without losing disabled reasons',async()=>{
+ const t=await setup();
+ t.run("editor.getPosition=()=>({lineNumber:1});editor.getSelection=()=>({isEmpty:()=>true})");
+ const invoke=t.native.invoke.bind(t.native);
+ t.native.invoke=async (name,args)=>{
+   if(name!=='describe_adapters')return invoke(name,args);
+   return [{
+     id:1, kind:'image', label:'Image', line:1, reason:null,
+     parameters:[
+       {key:'width',label:'Width',value:'35mm',reason:null},
+       {key:'keepaspectratio',label:'Keep proportions',value:'true',reason:'Width only is available.'}
+     ]
+   }];
+ };
+ await t.run('openLayoutControls()');
+ assert.equal(t.elements.get('controls-dialog').open,true,t.elements.get('toast')?.textContent);
+ const [fieldset]=t.elements.get('controls-list').children;
+ const [, hint, width, keepAspectRatio]=fieldset.children;
+ assert.match(hint.textContent,/LaTeX chooses the final page position/);
+ const ids=[];
+ for(const [row,name] of [[width,'Width'],[keepAspectRatio,'Keep proportions']]){
+   const [label,input,apply]=row.children;
+   assert.equal(label.htmlFor,input.id);
+   assert.equal(label.textContent,name);
+   assert.equal(input.getAttribute('aria-label'),`Image ${name}`);
+   assert.equal(apply.getAttribute('aria-label'),`Apply Image ${name}`);
+   ids.push(input.id);
+ }
+ assert.notEqual(ids[0],ids[1]);
+ assert.equal(width.children[1].value,'35mm');
+ assert.deepEqual(keepAspectRatio.children[1].children.map(option=>option.value),['true','false']);
+ assert.equal(keepAspectRatio.children[1].disabled,true);
+ assert.equal(keepAspectRatio.children[1].title,'Width only is available.');
+ assert.equal(keepAspectRatio.children[2].disabled,true);
 });
 
 test('PDF typing commits one history entry with the old caret and verified new caret',async()=>{
@@ -4356,13 +4951,14 @@ for(const interaction of ['none','wheel','focus away and back','failed flush']){
    document.addEventListener=observe;
    window.addEventListener=observe;
    const caret={id:'pdf-caret',blur(){document.activeElement=self.focusAfterClose}};
-   self.focusAfterClose={id:'preview'};
+   self.focusAfterClose=surfaceElements.scroller;
+   surfaceElements.scroller.addEventListener=(type,callback,options)=>observe('preview:'+type,callback,options);
    document.activeElement=caret;
    const context={entry:{text:'Original source'},surface:{value:'Original source',element:caret}};
    inlineSessions.add(context);
    inlineEditContext=context;
    capturePdfSelection=()=>({view:state.view});
-   closeInlineEdit=closed=>{inlineSessions.delete(closed);inlineEditContext=null};
+   closeInlineEdit=closed=>{inlineSessions.delete(closed);inlineEditContext=null;surfaceElements.scroller.focus()};
    self.restorations=0;
    restorePdfSelection=()=>{self.restorations++};
    const publish=publishPrepared;
@@ -4380,9 +4976,8 @@ for(const interaction of ['none','wheel','focus away and back','failed flush']){
   if(interaction==='wheel')listeners.get('wheel')?.({type:'wheel'});
   if(interaction==='focus away and back'){
    t.run('document.activeElement={id:"other"}');
-   listeners.get('focusin')?.({target:t.run('document.activeElement')});
+   listeners.get('preview:blur')?.({relatedTarget:t.run('document.activeElement')});
    t.run('document.activeElement=self.focusAfterClose');
-   listeners.get('focusin')?.({target:t.run('document.activeElement')});
   }
   t.run(interaction==='failed flush'?'self.failFlush()':'self.finishFlush()');
   await compiling;

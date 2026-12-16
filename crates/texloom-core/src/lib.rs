@@ -13,11 +13,25 @@ pub use selection_hints::resolve_selection_hint;
 
 pub type Result<T> = std::result::Result<T, String>;
 
+fn command_letter(byte: u8) -> bool {
+    byte.is_ascii_alphabetic() || byte == b'@'
+}
+
+fn may_extend_control_word(text: &str) -> bool {
+    // Unicode engines can treat letters beyond the ASCII scanner's set as
+    // part of a command. The editing adapter cannot infer their category codes.
+    text.bytes()
+        .next()
+        .is_some_and(|byte| !byte.is_ascii() || command_letter(byte))
+}
+
 fn command(s: &str, start: usize) -> (&str, usize) {
     let b = s.as_bytes();
     let mut end = start + 1;
-    if end < b.len() && (b[end].is_ascii_alphabetic() || b[end] == b'@') {
-        while end < b.len() && (b[end].is_ascii_alphabetic() || b[end] == b'@') { end += 1; }
+    if end < b.len() && command_letter(b[end]) {
+        while end < b.len() && command_letter(b[end]) {
+            end += 1;
+        }
     } else if end < b.len() {
         end += s[end..].chars().next().map(char::len_utf8).unwrap_or(0);
     }
@@ -25,7 +39,7 @@ fn command(s: &str, start: usize) -> (&str, usize) {
 }
 
 fn comment_end(s: &str, i: usize) -> usize {
-    s[i..].find('\n').map_or(s.len(), |n| i + n + 1)
+    i + document::projection::source_line_end(&s[i..])
 }
 
 fn skip_space(s: &str, mut i: usize) -> usize {
@@ -238,6 +252,24 @@ pub(crate) fn explicit_text_symbol(command: &str) -> Option<&'static str> {
         "\\nobreakspace" => NONBREAKING_SPACE,
         _ => return None,
     })
+}
+
+fn is_text_accent(command: &str) -> bool {
+    matches!(
+        command,
+        "\\'"
+            | "\\\""
+            | "\\`"
+            | "\\^"
+            | "\\~"
+            | "\\c"
+            | "\\v"
+            | "\\H"
+            | "\\u"
+            | "\\b"
+            | "\\d"
+            | "\\r"
+    )
 }
 
 pub fn escape_text(s: &str) -> String {

@@ -2,6 +2,8 @@
 use super::{argument, command, comment_end, skip_literal, skip_space, Result};
 use crate::{document::Sources, inline_flow, spacing};
 use std::{collections::BTreeSet, ops::Range};
+mod figures;
+mod tables;
 
 #[derive(Clone, Debug)]
 pub struct Parameter {
@@ -289,6 +291,7 @@ fn scan(source: &str, flows: impl IntoIterator<Item = inline_flow::InlineFlow>) 
             _ => (),
         }
     }
+    figures::describe(source, &mut found);
     // Append projected breaks so existing command control IDs remain stable.
     for flow in flows {
         for (start, range) in inline_flow::explicit_line_breaks(source, &flow) {
@@ -322,6 +325,7 @@ fn scan(source: &str, flows: impl IntoIterator<Item = inline_flow::InlineFlow>) 
             });
         }
     }
+    tables::describe(source, &mut found);
     found
 }
 fn placement(value: &str) -> bool {
@@ -388,11 +392,18 @@ pub fn apply_project(
         .map(|(source, effect)| (source, effect == ParameterEffect::ParagraphSpacing))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParameterEffect {
     Layout,
     ParagraphSpacing,
     LocalRasterResize,
+    FigureCaption,
+    FigureOrder,
+    TableContent {
+        before: Vec<String>,
+        after: Vec<String>,
+        caption: Option<String>,
+    },
 }
 
 pub fn apply_project_with_effect(
@@ -414,6 +425,12 @@ pub fn apply_project_with_effect(
 fn apply_control(source: &str, mut controls: Vec<Parsed>, id: usize, key: &str, value: &str) -> Result<(String, ParameterEffect)> {
     if id >= controls.len() {
         return Err("That source control no longer exists".into());
+    }
+    if controls[id].control.kind == "table-grid" {
+        return tables::apply(source, &controls[id], key, value);
+    }
+    if matches!(key, "figure_caption" | "figure_earlier" | "figure_later") {
+        return figures::apply(source, &controls, id, key, value);
     }
     let parsed = controls.swap_remove(id);
     let paragraph_spacing = parsed.control.kind == "paragraph-spacing";
