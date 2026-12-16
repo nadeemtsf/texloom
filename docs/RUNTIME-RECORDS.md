@@ -1,7 +1,7 @@
 # Portable runtime records
 
-Texloom can keep a local record of the files and environment used for a
-successful PDF build. Recording is off by default. Use it only in a dedicated
+Texloom can keep local records of native compile and commit attempts and
+the environment used for PDF builds. Recording is off by default. Use a dedicated
 portable session with disposable projects. Hashing the executable, verifier
 files, dependencies and fonts adds work to each build. Measure ordinary
 interaction timings with recording disabled.
@@ -21,7 +21,45 @@ The app never replaces an existing record. Each launch has a 16 MiB budget
 with a minimum charge of 4 KiB per file. Old sessions stay in place when
 the build cache is pruned.
 
-## Check a record
+## Trace a request
+
+Each native document compile or visual commit can write a schema 1
+`native_attempt` file named `attempt-0000000000000001.json` and so on.
+Numbers give start order within a launch. Requests may finish out of order.
+Pair records within that session using `build_id` and check the startup
+receipt and executable fingerprints. Missing startup fingerprints mean the
+package could not be identified. All files share the same storage budget.
+
+* For a compile, check the request sequence, base revision and validated
+  purpose (`preview`, `export` or `visual`). The stage tracks the last point
+  reached, from `request` through `queue`, `resolve_source`, `compiler`,
+  optional `layout_review`, `recheck_session` and `returned`. A returned
+  result can have `compiler_ok` set to false. Null compiler fields mean no
+  result was observed. Counts summarize the returned diagnostics, without
+  copying their text. A truncated log can hide more diagnostics.
+* `review_requested` marks an attempted layout check. `approval_stored`
+  means the service saved an approval for a pending edit. A separate commit
+  starts at `commit_request`, records a build ID at `commit_bound` only after
+  checking the native approval, and records the new revision at `committed`.
+  Check the source and rendered result separately to assess correctness.
+* `cancellation_observed` samples an acquired job's cancellation flag on
+  exit. A false value cannot rule out cancellation before acquisition.
+  A stage alone cannot distinguish all causes of an early return.
+
+To reproduce `source_set_sha256`, start SHA-256 with the ASCII bytes of
+`texloom/source-set/1` and one zero byte. Append the main filename, then
+each filename and its content in ascending UTF-8 filename order from the
+resolved request. Encode every field as an unsigned 64-bit little-endian
+byte length followed by the UTF-8 bytes. This digest covers the requested
+source map. Check the manifest separately for assets and implicit inputs.
+
+## Check a build
+
+A schema 1 `portable_runtime_failure` identifies a failed engine outcome
+with `eligible` false and `pdf` null, even if a pass left a partial PDF on
+disk. The failed workspace is discarded. A failure record can survive
+cleanup, but its manifest fingerprint cannot reconstruct the files.
+Failures before the engine returns an outcome may leave only an attempt.
 
 Use a complete schema 1 `portable_runtime_record` only with the matching
 build and package. Verify the following details before comparing runs.
@@ -53,8 +91,9 @@ build and package. Verify the following details before comparing runs.
   font bytes and 131,072 name records per build. The inventory cannot
   establish which glyphs used a font or recover unreported system lookups.
 
-Missing records, partial JSON and `runtime_record_unavailable` give no
-usable observation. Cancellation, unavailable resources, changed inputs
-and storage limits can leave a gap. Recording failures do not invalidate
-a normal compile. Archive any required private manifests before cache
-cleanup. A record grants no layout approval, source edit or release status.
+Missing records, partial JSON and `runtime_record_unavailable` cannot
+establish a build outcome. Cancellation, process interruption, unavailable
+resources, changed inputs and storage limits can leave a gap.
+Recording failures do not invalidate a normal compile. Archive any required
+private manifests before cache cleanup. A record grants no layout approval,
+source edit or release status.

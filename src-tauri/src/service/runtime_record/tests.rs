@@ -1,3 +1,5 @@
+mod attempts;
+
 use super::*;
 use serde_json::{json, Value};
 use std::{collections::BTreeMap, ffi::OsStr};
@@ -19,6 +21,7 @@ impl Sandbox {
     fn recorder(&self, budget: usize) -> Recorder {
         Recorder {
             directory: session_directory(Some(OsStr::new("1")), &self.0).unwrap(),
+            next: AtomicU64::new(1),
             remaining: Mutex::new(budget),
             resources: self.0.clone(),
             startup: Err(Problem::VerifierUnavailable),
