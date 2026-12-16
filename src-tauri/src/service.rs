@@ -12,6 +12,7 @@ use std::{
 use texloom_core::document::projection::EditorProjection;
 use uuid::Uuid;
 mod build_cache;
+mod runtime_record;
 mod document;
 mod synctex;
 mod layout_gate;
@@ -45,6 +46,7 @@ pub(crate) use visual::InlineRangeView;
 pub use visual::InlineOrigin;
 
 const EXAMPLE: &str = include_str!("../../resources/main.tex");
+const OBJECT_STYLE_FILE: &str = "texloom-objects.sty";
 const OBJECT_STYLE: &str = include_str!("../../resources/texloom-objects.sty");
 const LEGACY_OBJECT_STYLE: &str = include_str!("../../resources/legacy/texloom-objects-v03.sty");
 const MAX_FILES: usize = 600;
@@ -222,6 +224,7 @@ pub struct Backend {
     displayed: Mutex<HashMap<String, String>>,
     cache: std::sync::OnceLock<Result<build_cache::SessionCache>>,
     verifier: Option<Result<texloom_build::inspection_worker::Worker>>,
+    runtime_record: Option<runtime_record::Recorder>,
     recent_lock:Mutex<()>,
 }
 
@@ -239,6 +242,7 @@ impl Backend {
             displayed: Mutex::new(HashMap::new()),
             cache: Default::default(),
             verifier: None,
+            runtime_record: None,
             recent_lock:Mutex::new(()),
         }
     }
@@ -395,7 +399,7 @@ impl Backend {
         let directory = build_root.join(&id);
         let mut workspace = build_cache::Workspace::new(&build_root, &directory)?;
         let support = BTreeMap::from([
-            ("texloom-objects.sty".into(), OBJECT_STYLE.into()),
+            (OBJECT_STYLE_FILE.into(), OBJECT_STYLE.into()),
         ]);
         let build_request = texloom_build::engine::Request {
                 project_root: &root,
@@ -443,6 +447,16 @@ impl Backend {
                 }
             }
             lease.cancel.check()?;
+            if let Some(recorder) = &self.runtime_record {
+                recorder.record(
+                    &id,
+                    &output,
+                    &engine,
+                    request.sources.contains_key(OBJECT_STYLE_FILE),
+                    &lease.cancel,
+                );
+                lease.cancel.check()?;
+            }
             self.builds.lock().map_err(fail)?.insert(
                 id.clone(),
                 Arc::new(Build {

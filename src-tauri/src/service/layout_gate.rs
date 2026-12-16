@@ -1418,6 +1418,11 @@ impl Backend {
                     .join(Uuid::new_v4().simple().to_string()),
             )
         })());
+        self.runtime_record = super::runtime_record::Recorder::opt_in(
+            &self.root,
+            &resources,
+            matches!(&self.verifier, Some(Ok(_))),
+        );
         self
     }
     pub(super) fn layout_build(&self, id: &str) -> Result<Arc<Build>> {
