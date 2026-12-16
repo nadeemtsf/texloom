@@ -1,18 +1,20 @@
 //! Optional native-only identity record for a private portable run. This
 //! records observations, never an evaluation freeze or approval. Keep the
 //! bounded records apart from prunable build workspaces. No IPC access.
+mod attempt;
 mod fonts;
 mod package;
 #[cfg(test)]
 mod tests;
 
+pub(super) use attempt::{Attempt, Stage};
 use package::Package;
 use serde::Serialize;
 use std::{
     env, fs,
     io::Write,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{atomic::AtomicU64, Mutex},
 };
 use texloom_build::{
     engine::Outcome,
@@ -37,6 +39,7 @@ type Result<T> = std::result::Result<T, Problem>;
 
 pub(super) struct Recorder {
     directory: PathBuf,
+    next: AtomicU64,
     remaining: Mutex<usize>,
     resources: PathBuf,
     startup: Result<Package>,
@@ -64,7 +67,7 @@ struct BuildRecord<'a> {
     compiler_environment: Fingerprint,
     engine_banner: Fingerprint,
     support: Support<'a>,
-    pdf: &'a Fingerprint,
+    pdf: Option<&'a Fingerprint>,
     build_manifest: Fingerprint,
     compiler: &'a Fingerprint,
     engine: &'static str,
@@ -120,6 +123,7 @@ impl Recorder {
             .filter(|value| dotted_number(value));
         Some(Self {
             directory,
+            next: AtomicU64::new(1),
             remaining: Mutex::new(16 * 1024 * 1024),
             resources: resources.into(),
             startup,
@@ -193,7 +197,11 @@ impl Recorder {
         }
         Ok(Record {
             schema: 1,
-            kind: "portable_runtime_record",
+            kind: if output.ok {
+                "portable_runtime_record"
+            } else {
+                "portable_runtime_failure"
+            },
             freeze: "not_frozen",
             desktop_version: env!("CARGO_PKG_VERSION"),
             os: env::consts::OS,
@@ -240,13 +248,23 @@ impl<'a> BuildRecord<'a> {
         if Fingerprint::file(&manifest).map_err(|_| Problem::BuildChanged)? != build_manifest {
             return Err(Problem::BuildChanged);
         }
-        let pdf = receipt
-            .outputs
-            .get(".out/preview.pdf")
-            .ok_or(Problem::BuildChanged)?;
-        if !output.ok || output.pdf.is_empty() || Fingerprint::bytes(&output.pdf) != *pdf {
-            return Err(Problem::BuildChanged);
-        }
+        let pdf = if output.ok {
+            let fingerprint = receipt
+                .outputs
+                .get(".out/preview.pdf")
+                .ok_or(Problem::BuildChanged)?;
+            if output.pdf.is_empty() || Fingerprint::bytes(&output.pdf) != *fingerprint {
+                return Err(Problem::BuildChanged);
+            }
+            Some(fingerprint)
+        } else {
+            // An interrupted pass may leave a PDF on disk. Only a PDF
+            // returned to the editor is a delivered output.
+            if !output.pdf.is_empty() || output.eligible {
+                return Err(Problem::BuildChanged);
+            }
+            None
+        };
         let support = super::OBJECT_STYLE_FILE;
         let fingerprint = receipt.inputs.get(support).ok_or(Problem::BuildChanged)?;
         let fonts = fonts::collect(receipt, cancel)?;

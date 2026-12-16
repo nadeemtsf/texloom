@@ -47,8 +47,8 @@ struct Verifier {
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub(super) struct Package {
-    desktop: Fingerprint,
-    receipt: Fingerprint,
+    pub(super) desktop: Fingerprint,
+    pub(super) receipt: Fingerprint,
     resources: Resources,
     // Staged builds have no source head. Only an external check can bind
     // them to the staged tree and matching archive.

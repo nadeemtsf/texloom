@@ -447,16 +447,20 @@ impl Backend {
                 }
             }
             lease.cancel.check()?;
-            if let Some(recorder) = &self.runtime_record {
-                recorder.record(
-                    &id,
-                    &output,
-                    &engine,
-                    request.sources.contains_key(OBJECT_STYLE_FILE),
-                    &lease.cancel,
-                );
-                lease.cancel.check()?;
-            }
+        }
+        // Failed workspaces are removed on return. Bind their native
+        // observations now, without publishing a build or retaining files.
+        if let Some(recorder) = &self.runtime_record {
+            recorder.record(
+                &id,
+                &output,
+                &engine,
+                request.sources.contains_key(OBJECT_STYLE_FILE),
+                &lease.cancel,
+            );
+            lease.cancel.check()?;
+        }
+        if output.ok {
             self.builds.lock().map_err(fail)?.insert(
                 id.clone(),
                 Arc::new(Build {
