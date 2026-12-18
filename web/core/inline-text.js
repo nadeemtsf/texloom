@@ -178,8 +178,8 @@ function clipLineStart(line,offset,measure){
   return null;
 }
 
-const rtlScript=/[\p{Script=Hebrew}\p{Script=Arabic}]/u;
-const mixedLine=line=>!isRTLLine(line)&&rtlScript.test(line.text||'');
+export const hasRtlScript=text=>/[\p{Script=Hebrew}\p{Script=Arabic}]/u.test(text);
+const mixedLine=line=>!isRTLLine(line)&&hasRtlScript(line.text||'');
 const glyphBag=text=>Array.from(normalizedDisplay(text).normalize('NFD').replace(/\s+/gu,'')).sort().join('');
 
 export function findBidiCandidates(view,groups){
@@ -187,7 +187,7 @@ export function findBidiCandidates(view,groups){
   for(const page of view.pages||[]){
     if(page.inlineReason||page.selectionReason&&!view.lazy)continue;
     for(const line of page.lines){
-      if(line.ambiguousMarks||line.text.length+(line.bidiMarks?.length??0)>320||!rtlScript.test(line.text))continue;
+      if(line.ambiguousMarks||line.text.length+(line.bidiMarks?.length??0)>320||!hasRtlScript(line.text))continue;
       const key=glyphBag(line.text+(line.bidiMarks??''));
       if(seenLines.has(key))lineByBag.delete(key);
       else if(mixedLine(line))lineByBag.set(key,line);
@@ -197,7 +197,7 @@ export function findBidiCandidates(view,groups){
   const sourcesByBag=new Map(),seenSources=new Set();
   for(const [order,{file,primary,paragraphs}] of groups.entries()){
     for(const flow of paragraphs.length?paragraphs:[primary]){
-      if(flow.text.length>320||!rtlScript.test(flow.text)||/[\r\n\t]/u.test(flow.text))continue;
+      if(flow.text.length>320||!hasRtlScript(flow.text)||/[\r\n\t]/u.test(flow.text))continue;
       const key=glyphBag(flow.text);
       if(!lineByBag.has(key))continue;
       if(seenSources.has(key)){sourcesByBag.delete(key);continue}
@@ -277,7 +277,7 @@ function editableBidiLayout(document,flow,line,layout){
   // that proven order and use the first strong letter for local draft alignment.
   const {clusters}=layout;
   const initial=flow.text.match(/\p{Letter}/u)?.[0];
-  const base=layout.base??(initial&&rtlScript.test(initial)?'rtl':'ltr');
+  const base=layout.base??(initial&&hasRtlScript(initial)?'rtl':'ltr');
   const font=first.size+'px '+JSON.stringify(first.font)+', Arial, serif';
   let spans=null;
   if(underlines.length||line.runs.some(run=>run.font!==first.font)){

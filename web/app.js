@@ -12,6 +12,7 @@ import { invoke as nativeInvoke, Channel } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open, save, confirm } from '@tauri-apps/plugin-dialog';
 import { preparePDFView, prepareLoadedPDF, publishPDFView, capturePDFScrollAnchor, parkPDFView, returnPDFView } from './core/pdf-surface.js';
+import { reflowReadingAnchor } from './core/reading-anchor.js';
 import { createCompileInvoke } from './core/compile-progress.js';
 import { startPDFWorker } from './core/pdf-document.js';
 import { PreliminaryPreview } from './core/preliminary-preview.js';
@@ -1561,7 +1562,7 @@ async function prepareResult(result, workerStartup, sources = state.sources, pol
           .filter(entry => entry?.rows.some(row => row.clusters));
         const history = configuration.historySelection;
         const historyOffsets = history ? [history.anchor, history.head] : [];
-        const priority = new Set([1]);
+        const priority = new Set([view.initialPaintPage ?? 1]);
         for (const [page, candidates] of pages) {
           if (candidates.some(({ file, flow }) =>
             policy?.file === file && (
@@ -1639,7 +1640,7 @@ function previewFeedbackOwner(client){
   return ()=>state.client===client&&state.buildEpoch===epoch&&!state.opening&&
     !homeLauncher.onHome&&homeLauncher.generation===generation;
 }
-function publishPrepared(prepared, result, { preserveAnchor = false } = {}) {
+function publishPrepared(prepared, result, { preserveAnchor = false, readingAnchor = null } = {}) {
   clearPdfTextRange();
   preliminary?.clear();
   const previous = state.pdf, previousView = state.view;
@@ -1651,7 +1652,7 @@ function publishPrepared(prepared, result, { preserveAnchor = false } = {}) {
     // Page controls belong to the outgoing build. Do not infer a matching
     // line or frame from text, geometry or object IDs in a different view.
     if(surfaceElements.pages.contains(document.activeElement))scroller.focus({preventScroll:true});
-    publishPDFView(prepared, surfaceElements, { preserveAnchor });
+    publishPDFView(prepared, surfaceElements, { preserveAnchor, readingAnchor });
     binding = true;
     canvas.bind(prepared);
   } catch (error) {
@@ -1685,7 +1686,7 @@ function publishPrepared(prepared, result, { preserveAnchor = false } = {}) {
   if (result.verification_eligible === false) { $('banner').textContent = 'PDF compiled with unresolved diagnostics. Resolve them before visual editing or export.'; $('banner').classList.remove('hidden') }
   status((dirty() ? 'Unsaved' : 'Saved') + ' · ' + result.engine);
 }
-function publishParkedPreview(session, target, prepared, result) {
+function publishParkedPreview(session, target, prepared, result, readingAnchor) {
   const previous = target.pdf;
   try { target.view?.dispose() } catch { }
   const display = session.presentation;
@@ -1696,6 +1697,7 @@ function publishParkedPreview(session, target, prepared, result) {
   prepared.result = target.result;
   target.view = prepared;
   display.pdf ??= { anchor: null, top: 0, left: 0 };
+  if (readingAnchor) display.pdf.anchor = readingAnchor;
   display.log = result.log;
   display.error = result.verification_eligible === false ? new CompilationFailure(result.log, result.diagnostics) : null;
   display.banner = display.error ? 'PDF compiled with unresolved diagnostics. Resolve them before visual editing or export.' : '';
@@ -1822,6 +1824,40 @@ async function compilePreview(reason, selectionAbort) {
       destination.revision === revision && snapshot.revision === revision &&
       snapshot.main === main && snapshot.engine === engine ? identity : null;
   };
+  // Recovery and history have their own source-backed destinations.
+  const readingRefresh = !recovering && !historySelection;
+  const ownsReadingSelection = destination => selection && !selectionAbort.signal.aborted &&
+    destination === state && state.buildEpoch === epoch && state.view === selection.view;
+  let lastPosition = null;
+  const readingAnchor = (destination, preparedView) => {
+    const anchor = destination === state
+      ? capturePDFScrollAnchor(surfaceElements)
+      : session.presentation?.pdf?.anchor;
+    if (!anchor || !preparedView || !destination.view || ownsReadingSelection(destination) || !readingRefresh) return anchor;
+    const build = destination.result?.build_id;
+    if (lastPosition && lastPosition.build === build &&
+        lastPosition.page === anchor.page && lastPosition.fraction === anchor.fraction) {
+      return lastPosition.resolved;
+    }
+    const resolved = reflowReadingAnchor(destination.view, preparedView, anchor);
+    lastPosition = { build, page: anchor.page, fraction: anchor.fraction, resolved };
+    return resolved;
+  };
+  const readingPage = (count, preparedView = null) => {
+    if (getIdentity() !== identity) throw new StaleCandidate();
+    const destination = target();
+    if (!destination.view) return 1;
+    if (ownsReadingSelection(destination)) {
+      const caret = preparedView
+        ? reprojectRangePoint(preparedView.inlineIndex, selection.caret)
+        : selection.caret;
+      const page = caret?.row?.line?.page ?? caret?.entry.page;
+      if (Number.isSafeInteger(page) && page > 0) return Math.min(page, count);
+    }
+    const page = Number(readingAnchor(destination, preparedView)?.page);
+    return Number.isSafeInteger(page) && page > 0 ? Math.min(page, count) : 1;
+  };
+  if (readingRefresh) configuration.initialPage = readingPage;
   state.busy = true; state.cancelRequested = false; state.compileFeedback = null; updateControls();
   let prepared = null, workerStartup = null, published = null;
   try {
@@ -1838,9 +1874,29 @@ async function compilePreview(reason, selectionAbort) {
     });
     prepared = candidate.prepared;
     if (getIdentity() !== identity) throw new StaleCandidate();
+    if (prepared.lazy && readingRefresh) {
+      // A user can scroll or park the project during draw and verification.
+      // Catch up once. Later scrolls belong to normal viewport observation.
+      const latest = readingPage(prepared.pageCount, prepared);
+      if (latest !== prepared.initialPaintPage) {
+        if (prepared.loadDirectionalPage) {
+          await prepared.loadDirectionalPage(latest);
+          if (getIdentity() !== identity) throw new StaleCandidate();
+        }
+        await prepared.ensurePage(latest);
+        if (getIdentity() !== identity) throw new StaleCandidate();
+        await client.verify(candidate.result.build_id);
+        if (getIdentity() !== identity) throw new StaleCandidate();
+      }
+    }
     const destination = target();
+    const keepReadingPosition = readingRefresh && (destination.view?.lazy || prepared.lazy);
+    const anchor = keepReadingPosition && !ownsReadingSelection(destination) ? readingAnchor(destination, prepared) : null;
     if (destination === state) {
-      publishPrepared(prepared, candidate.result, { preserveAnchor: recovering || !!selection });
+      publishPrepared(prepared, candidate.result, {
+        preserveAnchor: recovering || !!selection || keepReadingPosition,
+        readingAnchor: anchor
+      });
       const view = state.view;
       published = view;
       state.compileFeedback = compiledFeedback(candidate.result, view.pageCount);
@@ -1861,7 +1917,7 @@ async function compilePreview(reason, selectionAbort) {
         });
       }
     } else {
-      publishParkedPreview(session, destination, prepared, candidate.result);
+      publishParkedPreview(session, destination, prepared, candidate.result, anchor);
       trace?.finish('compiled-in-inactive-tab');
     }
   } catch (error) {

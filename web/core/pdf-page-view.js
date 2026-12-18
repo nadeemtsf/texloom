@@ -48,7 +48,9 @@ export function restorePDFZoomAnchor(scroller,anchor){
 
 /** Both view types share a two-job queue. Short views finish painting before
  * publication. Long reading views paint on demand with a six-page cache. */
-export async function preparePagedPDF(pdfjs,pdf,result,{width,zoom=0,mode='select',signal,readingOnly=false,geometry=null}={}){
+export async function preparePagedPDF(pdfjs,pdf,result,{
+  width, zoom=0, mode='select', signal, readingOnly=false, geometry=null, initialPage
+}={}){
   if(pdf.numPages>5000)throw Error('This PDF exceeds the 5,000-page reading limit. Source editing is available.');
   const first=await pdf.getPage(1),scale=zoom||Math.max(0.2,Math.min(1.5,(width-48)/first.getViewport({scale:1}).width));
   const fragment=document.createDocumentFragment(),pages=[],pageSizes=new Map(),objects=new Map(),unclosed=new Set();
@@ -103,8 +105,16 @@ export async function preparePagedPDF(pdfjs,pdf,result,{width,zoom=0,mode='selec
       if(geometry)await geometry(page,base,item,view);
     }
     // A rejected candidate never replaces the visible accepted view.
-    if(readingOnly)await ensurePage(1);
-    else await Promise.all(pages.map(item=>ensurePage(item.number)));
+    if(readingOnly){
+      // Fetching page one for scale does not require rasterizing it. The
+      // viewport may have moved while the new geometry was being built.
+      const page=initialPage?.(pdf.numPages);
+      const firstDraw=Number.isSafeInteger(page)&&page>0?Math.min(page,pdf.numPages):1;
+      await ensurePage(firstDraw);
+      view.initialPaintPage=firstDraw;
+    }else{
+      await Promise.all(pages.map(item=>ensurePage(item.number)));
+    }
     check();preparing=false;return view;
   }catch(error){dispose();throw error}
 

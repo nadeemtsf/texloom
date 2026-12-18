@@ -4,6 +4,7 @@ import {prepareLongPDF} from '../web/core/long-pdf.js';
 import {PDFSearch,pdfSearchKey,pdfSearchRange} from '../web/core/pdf-search.js';
 import {capturePDFScrollAnchor,restorePDFScrollAnchor} from '../web/core/pdf-surface.js';
 import {preparePagedPDF} from '../web/core/pdf-page-view.js';
+import {reflowReadingAnchor} from '../web/core/reading-anchor.js';
 function element(){return {isConnected:true,children:[],dataset:{},style:{setProperty(){}},classList:{add(){},remove(){}},addEventListener(){},setAttribute(){},append(...items){this.children.push(...items)},replaceChildren(...items){this.children=items},contains:()=>false,getContext:()=>({}),scrollIntoView(){this.scrolled=true},querySelectorAll:()=>[]};}
 test('zoom preserves the page and fraction at the reading viewport center',()=>{
  const scroller={scrollTop:74000,getBoundingClientRect:()=>({top:200,bottom:800})};
@@ -15,6 +16,48 @@ test('zoom preserves the page and fraction at the reading viewport center',()=>{
  assert.equal(7170-(scroller.scrollTop-74000)+1150*anchor.fraction,500,'same position on page75 remains centered');
  const before=scroller.scrollTop;restorePDFScrollAnchor(elements,{page:'missing',fraction:0.5});assert.equal(scroller.scrollTop,before);
  elements.pages.children=[];assert.equal(capturePDFScrollAnchor(elements),null);
+});
+
+test('a shortened PDF restores the reading fraction on its final page', ()=>{
+ const scroller = { scrollTop: 0, getBoundingClientRect: () => ({ top: 0, bottom: 200 }) };
+ const last = { dataset: { page: '2' }, getBoundingClientRect: () => ({ top: 400, height: 400 }) };
+ restorePDFScrollAnchor({ scroller, pages: { children: [{ dataset: { page: '1' } }, last] } },
+  { page: '100', fraction: 0.25 });
+ assert.equal(scroller.scrollTop, 400);
+});
+
+function readingFixture({ page, y, text, lead = '', file = 'chapter.tex', verified = true }) {
+ const line = { page, y, height: 20 };
+ const row = { line, start: 0, end: text.length };
+ const entry = {
+  file, kind: 'source', start: lead.length, end: lead.length + text.length,
+  text, content: text, expected_source: lead + text, rows: [row],
+ };
+ const pages = Array.from({ length: page }, () => ({ lines: [] }));
+ pages[page - 1].lines.push(line);
+ return {
+  lazy: true, pages, result: { verification_eligible: verified },
+  pageSizes: new Map([[page, { height: 1000 }]]),
+  inlineIndex: { byLine: new Map([[line, { entry, row }]]), entries: [entry] },
+ };
+}
+
+test('reading follows a unique verified passage through an include offset and page change', ()=>{
+ const text = 'The passage stays the same.';
+ const anchor = { page: '25', fraction: 0.5 };
+ const before = readingFixture({ page: 25, y: 490, text });
+ const after = readingFixture({ page: 31, y: 590, text, lead: 'Inserted before the passage.\n' });
+ assert.deepEqual(reflowReadingAnchor(before, after, anchor), { page: '31', fraction: 0.6 });
+ const fromOtherFile = readingFixture({ page: 31, y: 590, text, file: 'other.tex' });
+ const duplicate = readingFixture({ page: 31, y: 590, text, lead: text + '\n' });
+ const unverified = readingFixture({ page: 31, y: 590, text, verified: false });
+ for (const unsafe of [fromOtherFile, duplicate, unverified]) {
+  assert.equal(reflowReadingAnchor(before, unsafe, anchor), anchor);
+ }
+ const mixed = 'Start \u05e9\u05dc\u05d5\u05dd 42.';
+ assert.equal(reflowReadingAnchor(
+  readingFixture({ page: 25, y: 490, text: mixed }),
+  readingFixture({ page: 31, y: 590, text: mixed }), anchor), anchor);
 });
 const fakeViewer={AnnotationMode:{ENABLE:1},SimpleLinkService:class{},
  EventBus:class{
@@ -102,6 +145,19 @@ test('a 100-page view fetches bounded metadata batches, paints on demand and dis
   await view.ensurePage(15);assert.equal(painted,15);await view.ensurePage(1);assert.equal(painted,16,'an evicted page repaints');
   view.dispose();view.dispose();assert.equal(destroyed,0);await assert.rejects(view.ensurePage(90),/closed/);
  }finally{globalThis.document=previous;delete globalThis.devicePixelRatio;}
+});
+
+test('long preview prepares the requested reading page before drawing page one', async t=>{
+ withFakeDOM(t);
+ const { pdf, started, paint } = deferredPDF();
+ pdf.numPages = 100;
+ const pending = prepareLongPDF(fakeViewer, pdf, {}, { width: 400, initialPage: () => 82 });
+ await nextTurn();
+ assert.deepEqual(started, [82]);
+ paint.get(82).resolve();
+ const view = await pending;
+ assert.equal(view.initialPaintPage, 82);
+ view.dispose();
 });
 
 test('a failed reading batch settles pending lookups and reports the first failing page',async t=>{
