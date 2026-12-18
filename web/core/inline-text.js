@@ -1,5 +1,5 @@
 import {buildPlainProjection} from './inline-plain-source.js';
-import {bindBidiGlyphLayout,measureBidiOrders} from './bidi-geometry.js';
+import {bindBidiGlyphLayout,measureBidiOrders,normalizedDisplay,rtlAdvances} from './bidi-geometry.js';
 
 // Map the text that TeX actually painted to UTF-16 positions in the native
 // source projection. Each offset is a caret boundary, including soft wraps.
@@ -40,15 +40,6 @@ export function wordDeletionBoundary(text,offset,backward){
 }
 
 const canonicalSpelling=text=>text.normalize('NFC');
-function normalizedDisplay(text){
-  // XeLaTeX can expose contextual Arabic letters as presentation forms.
-  // Only map one displayed letter to one logical letter. Expanded ligatures
-  // need independent cluster geometry before their interior can be edited.
-  return canonicalSpelling(text.replace(/[ﭐ-﷿ﹰ-ﻼ]/gu,character=>{
-    const logical=character.normalize('NFKC');
-    return /^(?=\p{Letter}$)\p{Script=Arabic}$/u.test(logical)?logical:character;
-  }));
-}
 
 // Compare canonical spelling at grapheme boundaries and carry the authored
 // UTF-16 positions through normalization in both directions.
@@ -189,15 +180,15 @@ function clipLineStart(line,offset,measure){
 
 const rtlScript=/[\p{Script=Hebrew}\p{Script=Arabic}]/u;
 const mixedLine=line=>!isRTLLine(line)&&rtlScript.test(line.text||'');
-const glyphBag=text=>Array.from(normalizedDisplay(text).replace(/\s+/gu,'')).sort().join('');
+const glyphBag=text=>Array.from(normalizedDisplay(text).normalize('NFD').replace(/\s+/gu,'')).sort().join('');
 
 export function findBidiCandidates(view,groups){
   const lineByBag=new Map(),seenLines=new Set();
   for(const page of view.pages||[]){
     if(page.inlineReason||page.selectionReason&&!view.lazy)continue;
     for(const line of page.lines){
-      if(line.text.length>320||!rtlScript.test(line.text))continue;
-      const key=glyphBag(line.text);
+      if(line.ambiguousMarks||line.text.length+(line.bidiMarks?.length??0)>320||!rtlScript.test(line.text))continue;
+      const key=glyphBag(line.text+(line.bidiMarks??''));
       if(seenLines.has(key))lineByBag.delete(key);
       else if(mixedLine(line))lineByBag.set(key,line);
       seenLines.add(key);
@@ -224,27 +215,84 @@ export function findBidiCandidates(view,groups){
   return byPage;
 }
 
+// Only unwrap commands already projected by the native flow parser. A
+// wrapper edge must coincide with a complete displayed grapheme. Retain
+// the original source for all edits and for the native formatting proof.
+function bidiFormatting(flow){
+  if(flow.generated_anchors?.length)return null;
+  const project=content=>buildPlainProjection({text:flow.text,content,start:0})?.[0];
+  if(project(flow.expected))return [];
+  const stack=[],ranges=[];
+  let plain='';
+  for(const token of flow.expected.match(/\\[a-zA-Z]+\{\}|\\(?:textbf|textit|underline|textarabic|texthebrew)\{|\\[{}]|[{}]|[^\\{}]+|\\/gu)??[]){
+    if(token.endsWith('{')&&token.length>2){
+      stack.push({start:plain.length,underline:token==='\\underline{'});
+    }else if(token==='}'){
+      const open=stack.pop();
+      if(!open||open.start===plain.length)return null;
+      ranges.push({...open,end:plain.length});
+    }else if(token==='{')return null;
+    else plain+=token;
+  }
+  if(stack.length||!ranges.length)return null;
+  const projection=project(plain);
+  if(!projection)return null;
+  const boundaries=graphemeBoundaries(flow.text),underlines=[];
+  for(const range of ranges){
+    const start=projection.offsets.indexOf(range.start),end=projection.offsets.indexOf(range.end);
+    if(start<0||end<=start||boundaries&&(!boundaries.has(start)||!boundaries.has(end)))return null;
+    if(range.underline)underlines.push({start,end});
+  }
+  return underlines;
+}
+
+function bidiFontSpans(text,runs,clusters,underlines){
+  const spans=[];
+  let font=null;
+  const logical=new Map(clusters.map(cluster=>[cluster.start,cluster]));
+  for(const {segment,index} of graphemeSegmenter.segment(text)){
+    const glyph=logical.get(index);
+    if(glyph){
+      const x=(glyph.left+glyph.right)/2;
+      const fonts=new Set(runs.filter(run=>run.x<=x&&x<=run.x+run.width).map(run=>run.font));
+      if(fonts.size!==1)return null;
+      font=fonts.values().next().value;
+    }else if(!/^\s+$/u.test(segment))return null;
+    const family=JSON.stringify(font??runs[0].font)+', Arial, serif';
+    const underline=underlines.some(({start,end})=>start<=index&&index<end);
+    const last=spans.at(-1),end=index+segment.length;
+    if(last?.family===family&&last.underline===underline)last.end=end;
+    else spans.push({family,underline,end});
+  }
+  return spans;
+}
+
 function editableBidiLayout(document,flow,line,layout){
   const first=line.runs?.[0];
-  const plain=buildPlainProjection({text:flow.text,content:flow.expected,start:0});
-  if(plain?.length!==1||!first?.font||!Number.isFinite(line.baseline)||
-      line.runs.some(run=>run.font!==first.font||Math.abs(run.size-first.size)>0.05||
-        Math.abs(run.baseline-line.baseline)>0.5))return null;
+  const underlines=bidiFormatting(flow);
+  if(!underlines||!first?.font||!Number.isFinite(line.baseline)||
+      line.runs.some(run=>!run.font||!Number.isFinite(run.size)||!Number.isFinite(run.baseline)||
+        Math.abs(run.size-first.size)>0.05||Math.abs(run.baseline-line.baseline)>0.5))return null;
   // Some rows have the same glyph order in either base direction. Preserve
   // that proven order and use the first strong letter for local draft alignment.
   const {clusters}=layout;
   const initial=flow.text.match(/\p{Letter}/u)?.[0];
   const base=layout.base??(initial&&rtlScript.test(initial)?'rtl':'ltr');
   const font=first.size+'px '+JSON.stringify(first.font)+', Arial, serif';
-  const [original]=measureBidiOrders(document,flow.text,{font,bases:[base]});
+  let spans=null;
+  if(underlines.length||line.runs.some(run=>run.font!==first.font)){
+    spans=bidiFontSpans(flow.text,line.runs,clusters,underlines);
+    if(!spans?.length)return null;
+  }
+  const [original]=measureBidiOrders(document,flow.text,{font,bases:[base],spans});
   if(original?.length!==clusters.length)return null;
   const advance=original.at(-1).right;
   const ratio=line.width/advance;
   if(!Number.isFinite(ratio)||ratio<0.8||ratio>1.25)return null;
   const left=line.x,right=left+line.width;
-  if(original.some((glyph,i)=>glyph.start!==clusters[i].start||
+  if(original.some((glyph,i)=>glyph.start!==clusters[i].start||glyph.direction!==clusters[i].direction||
       Math.abs((glyph.left+glyph.right)*ratio/2+left-(clusters[i].left+clusters[i].right)/2)>1.5))return null;
-  return {base,font,ratio,left,right};
+  return {base,font,ratio,left,right,spans};
 }
 
 export function bindBidiPage(index,sources,document,candidates,glyphs){
@@ -257,7 +305,7 @@ export function bindBidiPage(index,sources,document,candidates,glyphs){
     const layout=bindBidiGlyphLayout(measureBidiOrders(document,flow.text),glyphsOnLine);
     if(!layout)continue;
     const bidiLayout=editableBidiLayout(document,flow,line,layout);
-    const row={line,start:0,end:flow.text.length,clusters:layout.clusters};
+    const row={line,start:0,end:flow.text.length,clusters:layout.clusters,base:bidiLayout?.base??layout.base};
     const entry={file,kind:'source',start,end,content:flow.expected,expected_source:sources[file],
       text:flow.text,rows:[row],page:line.page,readOnly:!bidiLayout,bidiLayout,order};
     const item={entry,row};
@@ -479,6 +527,14 @@ export function measuredCaretStops(line,measure) {
     const text=run.text??line.text,x=run.x??line.x,width=run.width??line.width;
     stops.push(rtl?x+width:x);
     if(measure) measure.font=run.size+'px '+(run.font?JSON.stringify(run.font)+', serif':'serif');
+    if(rtl&&measure?.canvas?.ownerDocument){
+      const display=displayProjection(text);
+      const shaped=rtlAdvances(measure.canvas.ownerDocument,display.text,measure.font);
+      if(shaped){
+        for(let i=1;i<=text.length;i++)stops.push(x+width*(1-shaped[display.fromRaw?.[i]??i]));
+        continue;
+      }
+    }
     const advance=s=>measure?.measureText(s).width??s.length,total=advance(text)||1;
     for(let i=1;i<=text.length;i++){
       const fraction=advance(text.slice(0,i))/total;
@@ -518,12 +574,12 @@ export function caretInterval(stops,offsets,x,allowed=null){
 
 export function isRTLLine(line) {
   const runs=line?.runs;
-  if(!runs?.length)return false;
+  if(!runs?.length||line.bidiMarks||line.ambiguousMarks)return false;
   // A row with only right-to-left runs has one logical direction even when
   // a font change splits it. Overlap leaves the run order ambiguous.
   const script=/[\p{Script=Hebrew}\p{Script=Arabic}]/u;
   const characters=/^[\p{Script_Extensions=Hebrew}\p{Script_Extensions=Arabic}\p{Mark}\p{Punctuation}\p{White_Space}]+$/u;
-  return runs.every(({text,direction,x,width},i)=>direction==='rtl'&&typeof text==='string'&&
+  return runs.every(({text,direction,x,width},i)=>direction==='rtl'&&typeof text==='string'&&!/^\p{Mark}/u.test(text)&&
     !/\p{N}/u.test(text)&&characters.test(text)&&(!i||x+width<=runs[i-1].x))&&
     runs.some(({text})=>script.test(text));
 }

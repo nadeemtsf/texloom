@@ -35,6 +35,22 @@ test('unexplained, duplicated or ambiguous positions cannot produce a caret map'
   assert.equal(bindBidiGlyphs([visual],changed),null);
 });
 
+test('separate Hebrew marks bind to one authored grapheme and ambiguous ink is refused', ()=>{
+  const order = [
+    { text: '\u05d1', start: 2, end: 3, direction: 'rtl' },
+    { text: '\u05d0\u05b7', start: 0, end: 2, direction: 'rtl' },
+  ];
+  const bases = [
+    { text: '\u05d1', x: 10, width: 10 },
+    { text: '\u05d0', x: 20, width: 10 },
+  ];
+  const mark = { text: '\u05b7', x: 25, width: 0 };
+  const bound = bindBidiGlyphs([order], [...bases, mark]);
+  assert.deepEqual(bound.map(({ start, end }) => [start, end]), [[2, 3], [0, 2]]);
+  assert.equal(bindBidiGlyphs([order], bases), null);
+  assert.equal(bindBidiGlyphs([order], [...bases, { ...mark, x: 20 }]), null);
+});
+
 test('the workspace rejects glyph evidence from the wrong build or page',()=>{
   const args={buildId:'build',page:2},reply={build_id:'build',page:2,glyphs};
   assert.equal(acceptWorkspaceReply('inline_glyphs',args,reply),reply);

@@ -3555,7 +3555,7 @@ function handlePdfRangeKey(event, context) {
     const row = surface.rowAt?.(selection.head) || entry.rows[0];
     const rtl = isRTLLine(row?.line);
     const step = event.key === (vertical ? 'ArrowUp' : !row?.clusters && rtl ? 'ArrowRight' : 'ArrowLeft') ? -1 : 1;
-    const visualHorizontal = horizontal && !word && !!row?.clusters;
+    const visualHorizontal = horizontal && !!row?.clusters;
     if (selection.anchor !== selection.head) {
       if (!visualHorizontal) return false;
       const edge = visualRangeEdge(entry, row, selection.anchor, selection.head, step);
@@ -3587,7 +3587,7 @@ function handlePdfRangeKey(event, context) {
   const next = pdfArrowPoint(index, head, step, { vertical, word, column: head.column ?? context.surface.verticalX });
   const range = next && inlineRangeParts(index, anchor, next);
   if (!range) {
-    const visualHorizontal = horizontal && !word && !!head.row?.clusters;
+    const visualHorizontal = horizontal && !!head.row?.clusters;
     if (selected || visualHorizontal) event.preventDefault();
     return !!selected || visualHorizontal;
   }
@@ -3606,8 +3606,8 @@ function handlePdfRangeKey(event, context) {
 
 function pdfArrowPoint(index, point, step, { vertical, word, column }) {
   if (vertical) return moveRangeRow(index, point, step, column);
-  if (point.row?.clusters && !word) {
-    const stop = moveBidiCaret(point.row.clusters, point, step);
+  if (point.row?.clusters) {
+    const stop = moveBidiCaret(point.row.clusters, point, step, word ? point.entry.text : null);
     return stop ? { entry: point.entry, row: point.row, offset: stop.offset, affinity: stop.affinity } : null;
   }
   return word ? moveRangeWord(index, point, step) : moveRangeHead(index, point, step);
@@ -4084,18 +4084,23 @@ function rememberPdfKeyboardReturn(){
   keyboardPdfReturn=selection?{selection,identity:sessionIdentity(state)}:null;
 }
 function inlineKeydown(event, context) {
+  const command = (event.ctrlKey || event.metaKey) && !event.altKey && !event.getModifierState?.('AltGraph');
+  // Windows can report a Hebrew or Arabic letter with Ctrl held. Use the
+  // physical shortcut key only for those command chords.
+  const layoutKey = command && /^[\p{Script_Extensions=Arabic}\p{Script_Extensions=Hebrew}]+$/u.test(event.key)
+    && /^Key[A-Z]$/.test(event.code);
+  const key = (layoutKey ? event.code.slice(3) : event.key).toLowerCase();
+  const workspaceCommand = workspaceShortcut(event, key);
   if (context.surface.unmapped) {
     if (event.isComposing || context.composing) return;
-    const key = event.key.toLowerCase();
-    const shortcut = (event.ctrlKey || event.metaKey) && !event.shiftKey &&
-      !event.altKey && !event.getModifierState?.('AltGraph');
+    const shortcut = command && !event.shiftKey;
     if (event.key === 'Escape') {
       event.preventDefault();
       closeInlineEdit(context);
     } else if (shortcut && key === 'a') {
       event.preventDefault();
       document.getSelection()?.selectAllChildren(context.surface.element);
-    } else if (workspaceShortcut(event) || (shortcut && (key === 'x' || key === 'v'))) {
+    } else if (workspaceCommand || (shortcut && (key === 'x' || key === 'v'))) {
       event.preventDefault();
       toast(context.error);
     }
@@ -4119,9 +4124,6 @@ function inlineKeydown(event, context) {
     return;
   }
   if (handlePdfRangeKey(event, context)) return;
-  const key = event.key.toLowerCase();
-  const command = (event.ctrlKey || event.metaKey) && !event.altKey;
-  const workspaceCommand = workspaceShortcut(event);
   if (context.pendingAdjacentDelete && !context.inFlight && key === 'escape') {
     event.preventDefault();
     cancelPdfCommand(context);

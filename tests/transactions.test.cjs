@@ -3086,6 +3086,20 @@ test('repeated Delete uses its original draft caret after the user moves elsewhe
  assert.equal(f.t.native.sources['main.tex'],f.original);
 });
 
+test('Arabic and Hebrew PDF key chords use the active project command dispatcher', async()=>{
+ const f = await clipboardPDFDraft();
+ const calls = [];
+ f.t.run('calls => { commands.run = command => calls.push(command) }')(calls);
+ const keys = [
+   { key: '\u05d3', code: 'KeyS', ctrlKey: true },
+   { key: '\u0626', code: 'KeyZ', ctrlKey: true, shiftKey: true },
+   { key: '\u05d3', code: 'KeyS' },
+   { key: '\u0626', code: 'KeyZ', ctrlKey: true, getModifierState: name => name === 'AltGraph' },
+ ];
+ for (const key of keys) f.input.onkeydown({ ...key, preventDefault() {} });
+ assert.deepEqual(calls, ['save', 'redo']);
+});
+
 test('horizontal arrows leave an RTL passage through the correct logical neighbor',async()=>{
  const t=await setup();
  const {context,second,firstRow,thirdRow}=t.run(`

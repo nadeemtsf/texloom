@@ -17,13 +17,26 @@ export function normalizedRectangle(a,b) {return {x:Math.min(a.x,b.x),y:Math.min
 
 /** Preserve columns and separate fragments interrupted by a large horizontal gap. */
 export function groupTextRuns(runs,page) {
-  const lines=[];
+  const lines=[],marks=[];
   // Font ascents can differ on the same baseline.
   for(const run of [...runs].sort((a,b)=>a.baseline-b.baseline||a.x-b.x)) {
+    if(run.width===0&&run.height>0&&/^\p{Mark}+$/u.test(run.text))marks.push(run);
     if(!run.text.trim()||run.width<=0||run.height<=0)continue;
     const line=lines.find(l=>Math.abs(l.baseline-run.baseline)<=Math.max(1,Math.min(l.height,run.height)*0.25) && run.x<=l.x+l.width+Math.max(12,run.height*1.5) && run.x+run.width>=l.x-2);
     if(line){const bounds=union([line,run]);Object.assign(line,bounds);line.runs.push(run)}
     else lines.push({...run,page,runs:[run]});
+  }
+  // PDF.js may emit vowel points as zero-advance runs. Retain them only
+  // for candidate lookup. The independent PDF glyph boxes must still prove
+  // which letter owns each mark before the row can be edited.
+  for(const mark of marks){
+    const candidates=lines.filter(line=>mark.x>=line.x-1&&mark.x<=line.x+line.width+1&&
+      Math.abs(line.baseline-mark.baseline)<=Math.max(1,Math.min(line.height,mark.height)*0.25)&&
+      line.runs.some(run=>/[\p{Script=Hebrew}\p{Script=Arabic}]/u.test(run.text)));
+    for(const line of candidates){
+      if(candidates.length!==1)line.ambiguousMarks=true;
+      else if((line.bidiMarks?.length??0)<=320)line.bidiMarks=(line.bidiMarks??'')+mark.text;
+    }
   }
   return lines.map((line,index)=>{
     const leftToRight=line.runs.sort((a,b)=>a.x-b.x);

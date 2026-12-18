@@ -1,10 +1,11 @@
+const multilingualSetup='The English, Arabic and Hebrew template uses XeLaTeX with geometry, fontspec and polyglossia. Install their dependencies and either Arial or DejaVu Sans. The template uses Arial when both fonts are available.';
 const general={
   title:'Set up LaTeX for Texloom',
   steps:[
     'Install one LaTeX distribution: MiKTeX or TeX Live. Texloom uses its pdfLaTeX, XeLaTeX or LuaLaTeX compiler.',
     'Finish the distribution setup and install the packages your document needs. Then reopen Texloom so it can find newly installed programs.',
     'Choose the main .tex document and its engine, then choose Compile. Auto detect respects a supported % !TeX program directive near the start of the main source.',
-    'For English, Arabic and Hebrew together, choose XeLaTeX or LuaLaTeX and install fontspec, polyglossia and the fonts named in your document.',
+    multilingualSetup,
     'Visual source selection also needs SyncTeX from the same LaTeX installation. Source editing and Read text remain available when selection is unsupported.'
   ]
 };
@@ -32,6 +33,7 @@ export function setupAdvice(error){
   ]};
   if(codes.has('missing_glyph')||/fontspec.*(?:requires|cannot)|font[^\r\n]{0,160}(?:cannot be found|not found)/i.test(message))return {kind:'font',title:'Check the engine and fonts',steps:[
     'For fontspec or mixed English, Arabic and Hebrew, choose XeLaTeX or LuaLaTeX.',
+    multilingualSetup,
     'Install the fonts named by your document and its language packages. A missing character can also mean the selected font has no glyph for that character.',
     'Reopen Texloom after installing fonts, then compile and check the displayed text.'
   ]};

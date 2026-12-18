@@ -164,6 +164,14 @@ export class InlineSurface {
       const run=rows[0].line.runs[0];
       block.style.fontFamily=JSON.stringify(run.font)+', Arial, serif';
       block.style.fontSize=relativeLength(run.size);
+      for(const {end,family,underline} of entry.bidiLayout.spans??[]){
+        const span=document.createElement('span');
+        span.style.fontFamily=family;
+        if(underline)span.style.textDecoration='underline';
+        span.textContent=entry.text.slice(cursor,end);
+        block.append(span);
+        cursor=end;
+      }
     }
     for(const [i,row] of (entry.multiPage||entry.readOnly||entry.bidiLayout?[]:rows).entries()){
       literal(row.start);
@@ -280,7 +288,8 @@ export class InlineSurface {
     if(edge){
       const home=key==='Home';
       if(row.clusters){
-        const point=bidiCaretAtX(row.clusters,home?row.clusters[0].left:row.clusters.at(-1).right);
+        const leftEdge=home!==(row.base==='rtl');
+        const point=bidiCaretAtX(row.clusters,leftEdge?row.clusters[0].left:row.clusters.at(-1).right);
         this.select(point.offset,row,extend?selection.anchor:point.offset,null,point.affinity);
         this.drawSelection();
         return true;
