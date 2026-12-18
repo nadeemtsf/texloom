@@ -45,6 +45,7 @@ async function setup({tracing=false,presentation=false,includedSources={}}={}){
  const {canParkProject,ProjectSessions,workspaceShortcut}=await import('../web/core/project-sessions.js');
  const {PDFSearch}=await import('../web/core/pdf-search.js');
  const {PDFPageActions}=await import('../web/core/pdf-page-actions.js');
+ const {reflowReadingAnchor}=await import('../web/core/reading-anchor.js');
  const {SetupHelp}=await import('../web/core/setup-help.js');
  const {installPerformanceDiagnostics,performanceOutcome}=await import('../web/core/performance-diagnostics.js');
  const {SourceHighlight,selectionSourceRange}=await import('../web/core/source-highlight.js');
@@ -62,7 +63,7 @@ async function setup({tracing=false,presentation=false,includedSources={}}={}){
  Object.assign(native.sources,includedSources);
  const context=vm.createContext({
   createCompileInvoke,startPDFWorker,PreliminaryPreview,PreliminaryPDFSurface,renderPreliminaryPDF,acceptUnverifiedPreview,
-  capturePDFScrollAnchor:()=>null,Channel:class{constructor(callback){this.onmessage=callback}},
+  reflowReadingAnchor,capturePDFScrollAnchor:()=>null,Channel:class{constructor(callback){this.onmessage=callback}},
   InlineSurface:class { constructor(element){this.element=element}get value(){return this.element.value}
    initialize(entry){this.entry=entry;this.element.value=entry.text}
    rowAt(offset){return this.entry?.rows.find(row=>row.start<=offset&&offset<=row.end)}
@@ -921,6 +922,45 @@ test('leaving the editor after PDF publication supersedes its pending frame obse
  assert.equal(record.frame_proxy_ms,null);
  assert.equal(t.control.frames.size,0);
 });
+for(const fail of [false, true]) test(fail
+ ? 'a failed long-PDF catch-up draw retains the accepted preview'
+ : 'a long-PDF refresh draws one catch-up page and publishes at the latest reading position', async()=>{
+ const t = await setup();
+ t.run(`fail => {
+   state.view.lazy = true;
+   self.reading = { page: '25', fraction: 0.5 };
+   self.draws = [];
+   globalThis.capturePDFScrollAnchor = () => self.reading;
+   prepareResult = async (result, _worker, _sources, _policy, configuration) => {
+     const first = configuration.initialPage(100);
+     self.draws.push(first);
+     self.reading = { page: '70', fraction: 0.4 };
+     return { pdf: { destroy() { self.failedPdfDisposed = true; } }, pageCount: 100,
+       lazy: true, initialPaintPage: first, objects: new Map(), unclosed: new Set(),
+       async ensurePage(page) {
+         self.draws.push(page);
+         self.reading = { page: '82', fraction: 0.2 };
+         if (fail) throw Error('Synthetic catch-up paint error');
+       } };
+   };
+   const publish = publishPrepared;
+   publishPrepared = (prepared, result, options) => {
+     self.publishedReading = options.readingAnchor;
+     publish(prepared, result, options);
+   };
+ }`)(fail);
+ await t.run('compile()');
+ assert.deepEqual(Array.from(t.run('self.draws')), [25, 70]);
+ assert.equal(t.run('state.result.build_id'), fail ? 'last-good' : 'new-pdf');
+ if (fail) {
+   assert.equal(t.run('self.failedPdfDisposed'), true);
+   assert.equal(t.run('self.publishedReading'), undefined);
+ } else {
+   assert.equal(t.run('self.publishedReading.page'), '82');
+   assert.equal(t.run('self.publishedReading.fraction'), 0.2);
+ }
+});
+
 test('typing during compile prevents the older candidate from committing',async()=>{
  const t=await setup();let finish;t.control.compile=()=>new Promise(r=>finish=r);
  const pending=t.run("commitCurrentBuild({...state.sources,'main.tex':'Older move'})");
