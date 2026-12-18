@@ -1,4 +1,4 @@
-import {measureBidiOrders} from './bidi-geometry.js';
+import {measureBidiOrders,rtlAdvances} from './bidi-geometry.js';
 import {isRTLLine} from './inline-text.js';
 
 function replacement(before,after) {
@@ -8,23 +8,37 @@ function replacement(before,after) {
   return {start,oldEnd,text:after.slice(start,end)};
 }
 
+// Arabic vowel signs and Hebrew points can extend beyond the nominal PDF
+// line. Include both the old and the new ink in the collision check.
+function includeInk(box,metrics,anchor,baseline,ratio){
+  const {actualBoundingBoxLeft:left,actualBoundingBoxRight:right,
+    actualBoundingBoxAscent:ascent,actualBoundingBoxDescent:descent}=metrics;
+  if(![left,right,ascent,descent].every(Number.isFinite))return;
+  box.left=Math.min(box.left,anchor-left*ratio);
+  box.right=Math.max(box.right,anchor+right*ratio);
+  box.top=Math.min(box.top,baseline-ascent);
+  box.bottom=Math.max(box.bottom,baseline+descent);
+}
+
 function prepareDraftCanvas(
   canvas,
   context,
   page,
   line,
-  leftEdge,
-  rightEdge,
+  {left:leftEdge,right:rightEdge,top:topEdge,bottom:bottomEdge},
   scale,
   direction,
 ) {
   const pageWidth = Number(page.shell.dataset.pdfWidth);
+  const pageHeight = Number(page.shell.dataset.pdfHeight);
   const ratio = globalThis.devicePixelRatio || 1;
   const pixelsPerPoint = ratio * scale;
   if (
     !Number.isFinite(pageWidth) ||
     leftEdge < 0 ||
     rightEdge + 0.5 > pageWidth ||
+    topEdge < 0 ||
+    bottomEdge > pageHeight ||
     !Number.isFinite(pixelsPerPoint) ||
     pixelsPerPoint <= 0
   ) {
@@ -34,9 +48,9 @@ function prepareDraftCanvas(
   // Size and place the bitmap on the same page-relative pixel grid. Keeping a
   // fractional CSS width after rounding the bitmap would resample the text.
   const left = Math.floor(Math.max(0, leftEdge - 0.5) * pixelsPerPoint);
-  const top = Math.floor(Math.max(0, line.y - 0.5) * pixelsPerPoint);
+  const top = Math.floor(Math.max(0, topEdge - 0.5) * pixelsPerPoint);
   const right = Math.ceil((rightEdge + 0.5) * pixelsPerPoint);
-  const bottom = Math.ceil((line.y + line.height + 0.5) * pixelsPerPoint);
+  const bottom = Math.ceil((bottomEdge + 0.5) * pixelsPerPoint);
   const width = right - left;
   const height = bottom - top;
   if (
@@ -100,11 +114,15 @@ export function paintInlineDraft(canvas,page,entry,value,scale,preferredRow) {
   // Use the embedded fonts and preserve the PDF's horizontal scale per run.
   // Never position other rows using this draft's browser line boxes.
   const delta=value.length-entry.text.length;
-  let advance=0, sourceDelta=0, leftEdge=line.x,right=line.x+line.width;
+  const box={left:line.x,right:line.x+line.width,top:line.y,bottom:line.y+line.height};
+  context.direction=rtl?'rtl':'ltr';
+  context.textAlign=rtl?'right':'left';
+  context.textBaseline='alphabetic';
+  let advance=0, sourceDelta=0;
   for(const item of runs){
     const {run,font,text}=item;
     context.font=font;
-    const measured=context.measureText(text).width;
+    const original=context.measureText(text),measured=original.width;
     if(!measured||!Number.isFinite(measured))return null;
     item.ratio=run.width/measured;
     item.anchor=rtl?run.x+run.width-advance:run.x+advance;
@@ -112,15 +130,19 @@ export function paintInlineDraft(canvas,page,entry,value,scale,preferredRow) {
     item.draft=text;
     if(item===affected){
       item.draft=text.slice(0,edit.start-item.start)+edit.text+text.slice(edit.oldEnd-item.start);
-      advance+=context.measureText(item.draft).width*item.ratio-run.width;
       sourceDelta=delta;
     }
     if(rtl&&!isRTLLine({runs:[{direction:'rtl',text:item.draft}]}))return null;
-    const width=context.measureText(item.draft).width*item.ratio;
-    if(rtl)leftEdge=Math.min(leftEdge,item.anchor-width);
-    else right=Math.max(right,item.anchor+width);
+    const draft=context.measureText(item.draft),width=draft.width*item.ratio;
+    item.width=width;
+    if(item===affected)advance+=width-run.width;
+    if(rtl){
+      box.left=Math.min(box.left,item.anchor-width);
+      includeInk(box,original,run.x+run.width,run.baseline,item.ratio);
+      includeInk(box,draft,item.anchor,run.baseline,item.ratio);
+    }else box.right=Math.max(box.right,item.anchor+width);
   }
-  if(!prepareDraftCanvas(canvas,context,page,line,leftEdge,right,scale,rtl?'rtl':'ltr'))return null;
+  if(!prepareDraftCanvas(canvas,context,page,line,box,scale,rtl?'rtl':'ltr'))return null;
   if(rtl)context.textAlign='right';
   const offsets=[],stops=[];
   for(const item of runs){
@@ -130,9 +152,10 @@ export function paintInlineDraft(canvas,page,entry,value,scale,preferredRow) {
     context.scale(item.ratio,1);
     context.fillText(item.draft,0,0);
     context.restore();
+    const shaped=rtl?rtlAdvances(canvas.ownerDocument,item.draft,item.font):null;
     for(let index=0;index<=item.draft.length;index++){
       offsets.push(item.offset+index);
-      const width=context.measureText(item.draft.slice(0,index)).width*item.ratio;
+      const width=shaped?shaped[index]*item.width:context.measureText(item.draft.slice(0,index)).width*item.ratio;
       stops.push(item.anchor+(rtl?-width:width));
     }
   }
@@ -146,14 +169,24 @@ export function paintInlineDraft(canvas,page,entry,value,scale,preferredRow) {
 // Draw at the same baseline as the compiled line. Keep the other lines on
 // the original PDF while the candidate is typeset and independently checked.
 function paintMixedDraft(canvas,context,page,entry,row,value,scale){
+  // Keep the browser's styled spans and its live composition together;
+  // painting the entire row with the first PDF font would lose formatting.
+  if(entry.bidiLayout.spans)return null;
   const {font,base,ratio,left,right}=entry.bidiLayout,{line}=row;
   const [order]=measureBidiOrders(canvas.ownerDocument,value,{font,bases:[base]});
   if(!order?.length)return null;
   context.font=font;
-  const width=context.measureText(value).width*ratio;
+  context.direction=base;
+  context.textBaseline='alphabetic';
+  context.textAlign='left';
+  const metrics=context.measureText(value),width=metrics.width*ratio;
   const anchor=base==='rtl'?right-width:left;
-  if(!Number.isFinite(width)||width<=0||!prepareDraftCanvas(
-      canvas,context,page,line,Math.min(line.x,anchor),Math.max(line.x+line.width,anchor+width),scale,base))return null;
+  if(!Number.isFinite(width)||width<=0)return null;
+  const box={left:Math.min(line.x,anchor),right:Math.max(line.x+line.width,anchor+width),
+    top:line.y,bottom:line.y+line.height};
+  includeInk(box,context.measureText(entry.text),left,line.baseline,ratio);
+  includeInk(box,metrics,anchor,line.baseline,ratio);
+  if(!prepareDraftCanvas(canvas,context,page,line,box,scale,base))return null;
   context.font=font;
   context.save();
   context.translate(anchor,line.baseline);

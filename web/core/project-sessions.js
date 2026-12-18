@@ -8,10 +8,10 @@ const projectFields=[
 
 // Source commands use Monaco's exact key chords. Use the same modifier
 // policy on PDF surfaces and after a structural edit retires the host.
-export function workspaceShortcut(event) {
+export function workspaceShortcut(event, layoutKey) {
   if (event.defaultPrevented || event.isComposing || event.altKey ||
       event.getModifierState?.('AltGraph') || !(event.ctrlKey || event.metaKey)) return null;
-  const key = event.key.toLowerCase();
+  const key = layoutKey ?? event.key.toLowerCase();
   if (key === 'z') return event.shiftKey ? 'redo' : 'undo';
   if (event.shiftKey) return null;
   switch (key) {

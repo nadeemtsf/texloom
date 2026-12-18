@@ -1,30 +1,43 @@
 const segmenter=new Intl.Segmenter(undefined,{granularity:'grapheme'});
+const words=new Intl.Segmenter(undefined,{granularity:'word'});
 const strongRTL=/^(?=\p{Letter}$)[\p{Script=Hebrew}\p{Script=Arabic}]$/u;
 const strongLTR=/^(?=\p{Letter}$)\p{Script=Latin}$/u;
 const digits=/^\p{Decimal_Number}$/u;
 const whitespace=/^\s+$/u;
 const close=(a,b)=>Math.abs(a-b)<0.2;
 
-function visualOrder(range,text,base){
-  const node=range.startContainer;
-  const parent=node.parentElement;
+// Compare shaped PDF letters without rewriting the authenticated source.
+// A ligature representing several letters has no proven interior stop.
+export function normalizedDisplay(text){
+  return text.replace(/[\uFB1D-\uFDFF\uFE70-\uFEFC]/gu,character=>{
+    const logical=character.normalize('NFKC');
+    return strongRTL.test(logical[0])&&/^\p{Letter}\p{Mark}*$/u.test(logical)?logical:character;
+  }).normalize('NFC');
+}
+
+function visualOrder(parent,parts,range,text,base,includeSpaces){
   parent.dir=base;
   const origin=parent.getBoundingClientRect().left;
-  const xAt=index=>{
+  let part=0;
+  const xAt=(node,index)=>{
     range.setStart(node,index);range.collapse(true);
     return range.getBoundingClientRect().left-origin;
   };
   const ordered=[];
   for(const {segment,index:start} of segmenter.segment(text)){
-    if(whitespace.test(segment))continue;
+    if(!includeSpaces&&whitespace.test(segment))continue;
     const end=start+segment.length;
-    range.setStart(node,start);range.setEnd(node,end);
+    while(part<parts.length&&start>=parts[part].end)part++;
+    if(!parts[part]||end>parts[part].end)return null;
+    const {node,offset}=parts[part];
+    range.setStart(node,start-offset);range.setEnd(node,end-offset);
     const bounds=range.getBoundingClientRect(),left=bounds.left-origin,right=bounds.right-origin;
     if(right-left<0.2||range.getClientRects().length!==1)return null;
-    const before=xAt(start),after=xAt(end);
+    const before=xAt(node,start-offset),after=xAt(node,end-offset);
     const leftToRight=close(before,left)||close(after,right);
     const rightToLeft=close(before,right)||close(after,left);
-    const strong=strongRTL.test(segment)?'rtl':strongLTR.test(segment)||digits.test(segment)?'ltr':null;
+    const initial=String.fromCodePoint(segment.codePointAt(0));
+    const strong=strongRTL.test(initial)?'rtl':strongLTR.test(initial)||digits.test(initial)?'ltr':null;
     const direction=strong??(leftToRight!==rightToLeft?(leftToRight?'ltr':'rtl'):null);
     if(!direction)return null;
     ordered.push({text:segment.normalize('NFC'),start,end,direction,left,right});
@@ -38,30 +51,88 @@ function visualOrder(range,text,base){
 /** Compute the source's visual order in an isolated, unwrapped browser line.
     The browser's widths and positions are used only for order and direction.
     Actual caret and selection geometry must come from the compiled PDF. */
-export function measureBidiOrders(document,text,{font='20px Arial',bases=['ltr','rtl']}={}){
+export function measureBidiOrders(document,text,{font='20px Arial',bases=['ltr','rtl'],includeSpaces=false,spans=null}={}){
   if(!text||text.length>320||/[\r\n\t\p{Bidi_Control}]/u.test(text))return [];
   const parent=document.createElement('div');
   Object.assign(parent.style,{position:'fixed',top:'0',left:'0',visibility:'hidden',pointerEvents:'none',
     contain:'layout',whiteSpace:'pre',width:'max-content',font,unicodeBidi:'isolate'});
-  const node=document.createTextNode(text),range=document.createRange();
-  parent.append(node);document.body.append(parent);
+  const range=document.createRange(),parts=[];
+  let offset=0;
+  for(const {end,family} of spans??[{end:text.length}]){
+    const node=document.createTextNode(text.slice(offset,end));
+    if(family){
+      const span=document.createElement('span');
+      span.style.fontFamily=family;
+      span.append(node);
+      parent.append(span);
+    }else parent.append(node);
+    parts.push({node,offset,end});
+    offset=end;
+  }
+  document.body.append(parent);
   try{
-    range.setStart(node,0);
     return bases.map(base=>{
-      const order=visualOrder(range,text,base);
+      const order=visualOrder(parent,parts,range,text,base,includeSpaces);
       return order&&Object.assign(order,{base});
     }).filter(Boolean);
   }finally{parent.remove()}
 }
 
-/** Require every non-space authored grapheme to account for one independently
-    positioned glyph, in visual order. Refuse a second plausible source order. */
+// Shaping each prefix in isolation turns a medial Arabic letter into a
+// final form. Measure the complete run once, then fit its grapheme edges
+// to the width of this one PDF run (or its scaled canvas replacement).
+export function rtlAdvances(document,text,font){
+  if(!document?.body||!document.createRange||!/[\p{Script=Arabic}\p{Mark}]/u.test(text))return null;
+  const [order]=measureBidiOrders(document,text,{font,bases:['rtl'],includeSpaces:true});
+  if(!order?.length)return null;
+  const left=order[0].left,right=order.at(-1).right,width=right-left;
+  if(!(width>0))return null;
+  const advances=new Array(text.length+1);
+  let cursor=0,previous=0;
+  for(let i=order.length-1;i>=0;i--){
+    const glyph=order[i];
+    if(glyph.direction!=='rtl'||glyph.start!==cursor)return null;
+    const edge=i===0?left:(glyph.left+order[i-1].right)/2;
+    const fraction=(right-edge)/width;
+    if(!(fraction>previous&&fraction<=1))return null;
+    advances.fill(previous,cursor,glyph.end);
+    cursor=glyph.end;
+    previous=fraction;
+  }
+  if(cursor!==text.length)return null;
+  advances[cursor]=1;
+  return advances;
+}
+
+function positionedClusters(glyphs){
+  const bases=[],marks=[];
+  for(const {text,x,width} of glyphs){
+    if(!Number.isFinite(x)||!Number.isFinite(x+width)||x<0||width<0)return null;
+    const glyph={text:normalizedDisplay(text),left:x,right:x+width};
+    if(/^\p{Mark}+$/u.test(glyph.text))marks.push(glyph);
+    else if(width>0)bases.push(glyph);
+    else return null;
+  }
+  // PDFium can return niqqud or vowel signs in separate ink boxes. Only
+  // attach a mark if its centre belongs to exactly one base. Keep the base
+  // advance and require all marks to match the same authored cluster below.
+  for(const mark of marks){
+    const center=(mark.left+mark.right)/2;
+    const owners=bases.filter(glyph=>glyph.left<=center&&center<=glyph.right);
+    if(owners.length!==1||!strongRTL.test(owners[0].text[0]))return null;
+    owners[0].text=(owners[0].text+mark.text).normalize('NFC');
+  }
+  bases.sort((a,b)=>(a.left+a.right)-(b.left+b.right));
+  if(bases.some(({left,right},i)=>i>0&&left+right-bases[i-1].left-bases[i-1].right<0.1))return null;
+  return bases;
+}
+
+/** Require an independently positioned cluster for each non-space authored
+    grapheme in visual order. Refuse a second plausible source order. */
 export function bindBidiGlyphLayout(orders,glyphs){
   if(!glyphs.length||glyphs.length>320)return null;
-  const positioned=glyphs.map(({text,x,width})=>({text:text.normalize('NFC'),left:x,right:x+width}))
-    .sort((a,b)=>(a.left+a.right)-(b.left+b.right));
-  if(positioned.some(({left,right},i)=>!Number.isFinite(left)||!Number.isFinite(right)||left<0||left>=right||
-    i>0&&left+right-positioned[i-1].left-positioned[i-1].right<0.1))return null;
+  const positioned=positionedClusters(glyphs);
+  if(!positioned?.length)return null;
   let identity=null,bound=null,base=null;
   for(const order of orders){
     if(order.length!==positioned.length||order.some(({text},i)=>text!==positioned[i].text))continue;
@@ -115,10 +186,25 @@ export function bidiRangeEdge(clusters,anchor,head,step){
   return step<0?left:right;
 }
 
-export function moveBidiCaret(clusters,point,step){
+export function moveBidiCaret(clusters,point,step,wordText=null){
+  if(step!==-1&&step!==1)return null;
   const current=bidiCaretAtOffset(clusters,point.offset,point.affinity);
   if(!current)return null;
   const stops=bidiCaretStops(clusters),index=stops.findIndex(stop=>stop.offset===current.offset&&stop.affinity===current.affinity);
+  if(wordText!==null){
+    // Walk the intervals crossed on screen. A visual step left may advance
+    // the logical offset inside Hebrew, then decrease it in a numeric run.
+    const segments=words.segment(wordText);
+    let word=null,edge=null;
+    const first=step>0?Math.ceil(index/2):Math.floor((index-1)/2);
+    for(let i=first;i>=0&&i<clusters.length;i+=step){
+      const cluster=clusters[i],part=segments.containing(cluster.start);
+      if(word&&(part?.index!==word.index||cluster.direction!==word.direction))break;
+      if(part?.isWordLike)word={index:part.index,direction:cluster.direction};
+      edge=stops[2*i+(step>0?1:0)];
+    }
+    return edge;
+  }
   for(let i=index+step;i>=0&&i<stops.length;i+=step){
     if(stops[i].offset!==current.offset)return stops[i];
   }
