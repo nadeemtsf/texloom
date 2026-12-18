@@ -1,0 +1,174 @@
+/* Picture hit boxes use PDF ratios, so they track the paper when zoom changes. */
+.pdf-page > button.picture-hit,
+.pdf-page > button.picture-hit:enabled:is(:active, :hover, :focus) {
+  position: absolute;
+  z-index: 13;
+  display: block;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  min-width: 0;
+  min-height: 0;
+  background: transparent;
+  box-shadow: none;
+  color: inherit;
+  cursor: pointer;
+}
+.pdf-page > .picture-hit:is(:hover, :focus-visible) {
+  outline: 2px solid var(--focus-stroke, #246d58);
+  outline-offset: 2px;
+}
+.pdf-page > button.picture-hit.picture-adjusting:enabled {
+  background: white;
+}
+.picture-preview {
+  pointer-events: none;
+  position: absolute;
+  z-index: 16;
+  outline: 2px solid #147353;
+  box-shadow: 0 0 0 3px white;
+}
+.picture-clip {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+}
+.picture-preview .picture-clip canvas {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  max-width: none;
+  opacity: 0.95;
+  transform-origin: center;
+}
+.picture-clip canvas[hidden] {
+  display: none;
+}
+.picture-handle {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  pointer-events: auto;
+  touch-action: none;
+  cursor: nwse-resize;
+}
+.picture-handle::after {
+  content: '';
+  width: 10px;
+  height: 10px;
+  border: 2px solid #147353;
+  background: white;
+  box-shadow: 0 0 0 1px #fff;
+  border-radius: 2px;
+}
+.picture-handle[data-corner^='n'] {
+  top: -12px;
+}
+.picture-handle[data-corner^='s'] {
+  bottom: -12px;
+}
+.picture-handle[data-corner$='w'] {
+  left: -12px;
+}
+.picture-handle[data-corner$='e'] {
+  right: -12px;
+}
+.picture-handle:is([data-corner='ne'], [data-corner='sw']) {
+  cursor: nesw-resize;
+}
+.picture-panel {
+  position: fixed;
+  z-index: 900;
+  top: clamp(8px, 11vh, 120px);
+  width: min(292px, calc(100vw - 24px));
+  box-sizing: border-box;
+  max-height: calc(89vh - 14px);
+  overflow: auto;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+  padding: 14px;
+  color: CanvasText;
+  background: Canvas;
+  border: 1px solid #879e92;
+  border-radius: 12px;
+  box-shadow: 0 6px 28px #142c2430;
+  font-size: 13px;
+}
+.picture-panel :is(header, footer, .picture-row, .picture-check) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.picture-panel header {
+  justify-content: space-between;
+  font-size: 15px;
+  min-height: 0;
+  padding: 0;
+  background: none;
+  border: 0;
+}
+.picture-panel header button {
+  font-size: 18px;
+  padding: 1px 7px;
+}
+.picture-panel footer {
+  justify-content: flex-end;
+}
+.picture-panel .picture-row {
+  align-items: end;
+}
+.picture-panel .picture-row label {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+}
+.picture-panel .picture-row button {
+  white-space: nowrap;
+}
+.picture-panel :is(select, input[type='number']) {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 5px;
+  min-height: 30px;
+  border: 1px solid #95a79e;
+  border-radius: 5px;
+  background: Field;
+  color: FieldText;
+}
+.picture-panel details > * + * {
+  margin-top: 8px;
+}
+.picture-panel summary {
+  cursor: pointer;
+}
+.picture-panel p {
+  margin: 0;
+  line-height: 1.4;
+}
+.picture-panel [data-part='name'] {
+  overflow-wrap: anywhere;
+  font-weight: 500;
+}
+.picture-panel [data-part='hint'] {
+  font-size: 12px;
+}
+.picture-panel [data-part='message']:empty {
+  display: none;
+}
+.picture-panel [data-part='message'] {
+  font-weight: 600;
+}
+.picture-panel :is(button, input, select, summary):focus-visible {
+  outline: 2px solid Highlight;
+  outline-offset: 1px;
+}
+@media (forced-colors: active) {
+  .picture-preview,
+  .picture-handle::after {
+    outline: 2px solid Highlight;
+  }
+}

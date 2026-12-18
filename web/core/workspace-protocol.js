@@ -99,7 +99,7 @@ const commands = new Set([
     'startup_project_path', 'open_project', 'open_recent', 'recent_projects', 'create_project', 'import_project_archive', 'export_project_archive', 'import_image',
     'review_encoding', 'preview_encoding', 'convert_encoding', 'copy_document', 'project_recoveries', 'recover_document',
     'discard_document_recovery', 'typing_drafts', 'open_typing_draft', 'discard_typing_draft', 'close_document', 'mark_clean_exit',
-    'document_snapshot', 'document_prepare', 'describe_adapters', 'plan_adapter', 'plan_text_object', 'describe_text_edit', 'preview_text_edit', 'inline_flows', 'inline_glyphs',
+    'document_snapshot', 'document_prepare', 'describe_adapters', 'plan_adapter', 'plan_text_object', 'describe_text_edit', 'preview_text_edit', 'inline_flows', 'inline_glyphs', 'picture_targets', 'picture_raster',
 ]);
 export function acceptWorkspaceReply(name, args, value) {
     const a = args;
@@ -165,6 +165,37 @@ export function acceptWorkspaceReply(name, args, value) {
             require(a.source === undefined && nonempty(file) && nonempty(main) &&
                 Object.hasOwn(a.project.sources, main) && Object.hasOwn(a.project.sources, file));
             controls(value, a.project.sources[file]);
+        }
+    }
+    else if (name === 'picture_raster') {
+        record(value, ['build_id', 'asset', 'width', 'height', 'data']);
+        require(nonempty(a.buildId) && value.build_id === a.buildId && nonempty(a.asset) &&
+            value.asset === a.asset && /\.(png|jpe?g)$/i.test(a.asset) &&
+            [value.width, value.height].every(n => typeof n === 'number' && Number.isFinite(n) && n > 0) &&
+            nonempty(value.data) && value.data.length <= 27962028 && value.data.length % 4 === 0 &&
+            (/\.png$/i.test(a.asset) ? value.data.startsWith('iVBORw0KGgo') : value.data.startsWith('/9j/')) &&
+            !/[^A-Za-z0-9+/=]/u.test(value.data) &&
+            value.data.indexOf('=') === (value.data.endsWith('==') ? value.data.length - 2 : value.data.endsWith('=') ? value.data.length - 1 : -1));
+    }
+    else if (name === 'picture_targets') {
+        record(value, ['build_id', 'pictures']);
+        require(nonempty(a.buildId) && a.buildId === value.build_id && Array.isArray(value.pictures) && value.pictures.length <= 64);
+        const controls = new Set();
+        for (const p of value.pictures) {
+            record(p, ['page', 'control', 'line', 'asset', 'figure', 'sizing', 'can_align', 'alignment', 'rotation', 'trim', 'natural_width', 'natural_height', 'x', 'y', 'width', 'height']);
+            require(integer(p.page, 1) && integer(p.control) && !controls.has(p.control) && integer(p.line, 1) &&
+                nonempty(p.asset) && /^[a-z0-9_./-]+\.(png|jpe?g)$/i.test(p.asset) &&
+                p.asset.split('/').every(segment => !['', '.', '..'].includes(segment)) &&
+                typeof p.figure === 'boolean' && typeof p.can_align === 'boolean' &&
+                text(p.sizing) && ['fixed', 'width', 'height', 'scale', 'contain'].includes(p.sizing) &&
+                text(p.alignment) && ['', 'l', 'c', 'r'].includes(p.alignment) &&
+                integer(p.rotation) && [0, 90, 180, 270].includes(p.rotation) &&
+                Array.isArray(p.trim) && p.trim.length === 4 && p.trim.every(n => integer(n) && n <= 14400000) &&
+                (p.natural_width === null) === (p.natural_height === null) &&
+                [p.natural_width, p.natural_height].every(n => n === null || typeof n === 'number' && Number.isFinite(n) && n > 0) &&
+                [p.x, p.y, p.width, p.height].every(n => typeof n === 'number' && Number.isFinite(n)) &&
+                typeof p.width === 'number' && typeof p.height === 'number' && p.width > 0 && p.height > 0);
+            controls.add(p.control);
         }
     }
     else if (name === 'inline_glyphs') {

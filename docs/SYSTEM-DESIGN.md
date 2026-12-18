@@ -90,6 +90,24 @@ Risks to verify include PDF text-position caching, line breaks around PDF litera
 
 ## 5. Selection and interaction rules
 
+Pictures use page-space rectangles from the compiled build. The command index
+and paint order suggest a match. To approve a picture change, the native
+verifier replans against the exact source and typesets a same-size blank in
+place of the selected occurrence before and after the change. Each probe
+must remove that paint while retaining the other picture locations, text,
+links, outline and unrelated graphics. A clipped raster may be represented
+by a PDF form. The pinned PDFium reports the full paint bounds for both
+the raster and its clipping form. Selection and verification use the same
+visible rectangle, mapping the source crop through the picture rotation.
+Only the picture check treats these forms as potential image occurrences.
+Replacement uses the staged content identity
+and the existing source history and project save protocols.
+
+The on-page adjustment is temporary. Full preview pixels come from an
+image consumed by the verified build or a hash-checked staged replacement
+in the same project. Resizing, clipping and rotation use image coordinates
+until Apply. A new build or document invalidates the old targets.
+
 Select objects mode is the default editing surface; Read text provides ordinary text highlighting/copying. Both have explicit labels and a short persistent hint. Compile failures explain why layout editing is paused while preserving reading access.
 
 On a normal PDF text click:

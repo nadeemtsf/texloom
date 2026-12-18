@@ -13,6 +13,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import { open, save, confirm } from '@tauri-apps/plugin-dialog';
 import { preparePDFView, prepareLoadedPDF, publishPDFView, capturePDFScrollAnchor, parkPDFView, returnPDFView } from './core/pdf-surface.js';
 import { reflowReadingAnchor } from './core/reading-anchor.js';
+import { PictureEditor } from './core/picture-editor.js';
 import { createCompileInvoke } from './core/compile-progress.js';
 import { startPDFWorker } from './core/pdf-document.js';
 import { PreliminaryPreview } from './core/preliminary-preview.js';
@@ -302,6 +303,14 @@ const canvas = new CanvasController({
   selected: selection => showObjectInspector(selection),
   notify: text => toast(text)
 });
+const pictureEditor = new PictureEditor({
+  document, eventWindow: window, invoke, open, getSession: () => state,
+  identity: () => sessionIdentity(state),
+  ready: () => fresh() && state.mode !== 'read' && !homeLauncher.onHome && !closingTabs &&
+    !closingProjectTab && !hasInlineDrafts() &&
+    state.client === projectSessions.active?.client,
+  commit: commitSources, clearSelection: () => canvas.clear(), notify: toast, cancelCompile
+});
 const typingRecovery = draftRecoveryEnabled ? new TypingRecoveryController({
   invoke, document, getState: () => state, isDirty: dirty,
   adopt: project => openProject(null, project), notify: toast, confirm, saveCopy: saveProjectCopy,
@@ -499,6 +508,7 @@ function ownsDeferredCompile(request) {
   return !!request && request.client === state.client && request.epoch === state.buildEpoch;
 }
 function updateControls() {
+  pictureEditor.sync();
   const focused=document.activeElement;
   const inspectorFocus=$('object-selection').contains(focused);
   const commandGroup=focused?.matches('button:is(#compile,#cancel-compile,#save,#undo,#redo):enabled')

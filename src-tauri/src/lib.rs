@@ -399,6 +399,24 @@ async fn inline_flows(main: String, sources: std::collections::BTreeMap<String,S
 }
 
 #[tauri::command]
+async fn picture_targets(
+    state: State<'_, Arc<Backend>>, build_id: String, project: service::InlineProjectRequest,
+) -> Result<service::PicturePage, String> {
+    let request = service::PictureRequest { build_id, project };
+    let backend = state.inner().clone();
+    background(move || backend.picture_targets(request)).await
+}
+
+#[tauri::command]
+async fn picture_raster(
+    state: State<'_, Arc<Backend>>, build_id: String, asset: String,
+) -> Result<service::PictureRaster, String> {
+    let request = service::PictureRasterRequest { build_id, asset };
+    let backend = state.inner().clone();
+    background(move || backend.picture_raster(request)).await
+}
+
+#[tauri::command]
 async fn inline_glyphs(
     state: State<'_, Arc<Backend>>, build_id: String, page: usize,
 ) -> Result<service::InlineGlyphPage, String> {
@@ -512,6 +530,8 @@ pub fn run() {
             plan_text_object,
             inline_flows,
             inline_glyphs,
+            picture_targets,
+            picture_raster,
             describe_text_edit,
             preview_text_edit,
             resolve_text_selection

@@ -95,6 +95,9 @@ fn controls(controls: Vec<texloom_core::adapters::Control>) -> Vec<AdapterContro
 }
 
 pub fn plan(request: AdapterRequest) -> Result<AdapterPlan> {
+    if request.key == "picture" {
+        return super::layout_gate::pictures::plan(request).map(|(plan, _)| plan);
+    }
     plan_with_policy(request).map(|(plan, _)| plan)
 }
 

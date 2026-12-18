@@ -9,6 +9,7 @@ import {TypingRecoveryController} from '../web/core/typing-recovery.js';
 import {captureCloseEdits,CloseController} from '../web/core/close-controller.js';
 import {createWorkspaceInvoke} from '../web/core/workspace-protocol.js';
 import {ProjectControls,renderProjectRecents} from '../web/core/project-controls.js';
+import {PictureEditor} from '../web/core/picture-editor.js';
 import {HomeLauncher} from '../web/core/home-launcher.js';
 import {canParkProject,ProjectSessions,workspaceShortcut} from '../web/core/project-sessions.js';
 import {PDFEditMenu} from '../web/core/pdf-edit-menu.js';
@@ -252,7 +253,7 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
     monaco:{languages:{register(){},setMonarchTokensProvider(){},setLanguageConfiguration(){}},
       editor:{defineTheme(){},createModel:()=>model,create:()=>editor,EndOfLineSequence:{LF:0}},
       KeyMod:{CtrlCmd:1,Shift:2},KeyCode:{KeyS:3,Enter:4,KeyZ:5,KeyY:6}},
-    CanvasController:class{clear(){}bind(){}unbindPages(){}alignZoomFocus(){}},
+    PictureEditor,CanvasController:class{clear(){}bind(){}unbindPages(){}alignZoomFocus(){}},
     document:{getElementById:id=>elements.get(id)||null,createElement:()=>element(),createDocumentFragment:()=>element(),
       querySelectorAll:selector=>selector==='dialog[open]'?[...elements.values()].filter(e=>e.open):[],
       querySelector(selector){return this.querySelectorAll(selector)[0]??null},

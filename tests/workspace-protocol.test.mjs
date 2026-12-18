@@ -3,6 +3,26 @@ import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {acceptWorkspaceReply,createWorkspaceInvoke,WorkspaceProtocolError} from '../web/core/workspace-protocol.js';
 const wire=JSON.parse(await readFile(new URL('./fixtures/document-ipc.json',import.meta.url),'utf8'));
+test('picture replies bind each supported occurrence, dimensions and raster to the requested build',()=>{
+  const args={buildId:'new',project:{main:'main.tex',sources:{'main.tex':'\\includegraphics{image.png}'}}};
+  const hit={page:1,control:0,line:1,asset:'image.png',figure:false,sizing:'width',can_align:true,
+    alignment:'',rotation:0,trim:[0,0,0,0],natural_width:8,natural_height:6,x:12,y:10,width:40,height:30};
+  const check=(pictures,build_id='new')=>acceptWorkspaceReply('picture_targets',args,{build_id,pictures});
+  assert.equal(check([hit]).pictures[0],hit);
+  assert.throws(()=>check([hit],'old'),WorkspaceProtocolError);
+  assert.throws(()=>check([hit,hit]),WorkspaceProtocolError);
+  for(const change of [{width:NaN},{height:0},{rotation:46},{page:0},{line:0},{extra:true},
+    {asset:'../same.png'},{asset:'folder/other.tex'},{trim:[-1,0,0,0]},{trim:[0]},{natural_width:null},
+    {alignment:'inline'},{sizing:'automatic'}]){
+    assert.throws(()=>check([{...hit,...change}]),WorkspaceProtocolError);
+  }
+  const image={build_id:'new',asset:'image.png',width:8,height:6,data:'iVBORw0KGgo='};
+  const read=delta=>acceptWorkspaceReply('picture_raster',{buildId:'new',asset:hit.asset},{...image,...delta});
+  assert.deepEqual(read({}),image);
+  for(const bad of [{build_id:'old'},{asset:'other.png'},{height:Infinity},{data:'<svg>'},{data:'/9j/'},{data:'iVBORw0KGgo=abcd'}]){
+    assert.throws(()=>read(bad),WorkspaceProtocolError);
+  }
+});
 test('the inline range contract checks optional punctuation and continuation metadata',()=>{
   const args={main:'main.tex',sources:{'main.tex':'2--4'}};
   const primary={range:[0,4],expected:'2--4',text:'2–4',literal_text:'2--4'};
