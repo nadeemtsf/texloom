@@ -1,5 +1,8 @@
 # Verified development portable packaging
 
+For an opt-in check of the executable, verifier files, compiler and observed
+fonts during a build, see [Portable runtime records](RUNTIME-RECORDS.md).
+
 6 November: the official desktop build now emits a local build-pairing receipt beside the EXE. Portable packaging requires that receipt and rejects a different executable or verifier resource set. The former mixed-build gap was reproduced with an old app/new verifier, then the new guard refused it. A matched package passed independent CRC, exact 16-entry and per-file/resource-pairing checks. This is accidental-mismatch protection, not a signed source-to-binary attestation or native acceptance. The build receipt's source-head field is a contextual Git anchor; it does not certify an otherwise dirty working tree. Existing older 15-entry archives remain historical evidence.
 
 The former script reused artifacts/Texloom-Desktop-Windows-x64 and recursively compressed everything in it. A previous extracted app or project could therefore add unrelated files to a new package. The replacement creates a unique staging parent for every run, copies only the executable, three project documents, four verifier resources and the public example, and generates notices plus a receipt. Old staging folders and archives are never reused, overwritten, moved or deleted.

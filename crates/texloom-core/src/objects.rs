@@ -365,14 +365,28 @@ pub fn ensure_objects_package(source: &str) -> Result<String> {
 }
 
 pub fn wrap_text_object(source: &str, range: Range<usize>, id: &str, dx: f64, dy: f64, document: &str) -> Result<String> {
+    let content = checked_object_content(source, &range, id, document)?;
+    let replacement = format!("\\TexloomObject{{{id}}}{{{}}}{{{}}}{{{}\n}}", number(dx, false)?, number(dy, false)?, content);
+    let mut updated = source.to_string(); updated.replace_range(range, &replacement);
+    text_objects(&updated)?; Ok(updated)
+}
+
+/// Mark without starting a new paragraph or resetting the item's text matrix.
+/// The verifier separates the generated list label from the body glyphs.
+pub fn wrap_list_probe(source: &str, range: Range<usize>, id: &str, document: &str) -> Result<String> {
+    checked_object_content(source, &range, id, document)?;
+    crate::inline_flow::mark_list_item_probe(source, range, id)
+}
+
+fn checked_object_content<'a>(
+    source: &'a str, range: &Range<usize>, id: &str, document: &str,
+) -> Result<&'a str> {
     if !valid_id(id) { return Err("Invalid object identifier".into()); }
     let existing = text_objects(source)?;
     if existing.iter().any(|o| o.id == id || o.range.start < range.end && o.range.end > range.start) { return Err("Duplicate or nested text objects are not supported".into()); }
     let content = source.get(range.clone()).filter(|s| !s.trim().is_empty()).ok_or("Invalid source selection")?;
     validate_movable_text(content, document)?;
-    let replacement = format!("\\TexloomObject{{{id}}}{{{}}}{{{}}}{{{}\n}}", number(dx, false)?, number(dy, false)?, content);
-    let mut updated = source.to_string(); updated.replace_range(range, &replacement);
-    text_objects(&updated)?; Ok(updated)
+    Ok(content)
 }
 
 pub fn update_text_object(source: &str, id: &str, dx: Option<f64>, dy: Option<f64>, content: Option<&str>, document: &str) -> Result<String> {
@@ -462,15 +476,52 @@ pub fn plain_text_preview(fragment: &str, document: &str) -> Option<String> {
 }
 
 pub fn replace_plain_text(fragment: &str, value: &str, document: &str) -> Result<String> {
-    let definitions=simple_definitions(document);let segments=forced_segments(fragment)?;
-    let values:Vec<_>=if segments.len()==1 {vec![value]}else{value.split('\n').collect()};
-    if values.len()!=segments.len() {return Err("Keep the same number of lines, or use LaTeX mode to change line structure".into());}
-    let mut result=String::new();
-    for ((range,separator),value) in segments.iter().zip(values) {
-        result.push_str(&plain_segment(&fragment[range.clone()],&definitions,Some(value),0)?);result.push_str(separator);
-        if !separator.is_empty(){result.push('\n')}
+    replace_plain_text_in_source(fragment, value, document, document, 0)
+}
+
+pub fn replace_plain_text_in_source(
+    fragment: &str,
+    value: &str,
+    document: &str,
+    source: &str,
+    offset: usize,
+) -> Result<String> {
+    let definitions = simple_definitions(document);
+    let segments = forced_segments(fragment)?;
+    let values: Vec<_> = if segments.len() == 1 {
+        vec![value]
+    } else {
+        value.split('\n').collect()
+    };
+    if values.len() != segments.len() {
+        return Err(
+            "Keep the same number of lines, or use LaTeX mode to change line structure".into(),
+        );
     }
-    validate_movable_text(&result,document)?;Ok(result)
+    let mut result = String::new();
+    let mut generated = Vec::with_capacity(segments.len());
+    for ((range, separator), value) in segments.iter().zip(values) {
+        let start = result.len();
+        result.push_str(&plain_segment(
+            &fragment[range.clone()],
+            &definitions,
+            Some(value),
+            0,
+        )?);
+        generated.push(start..result.len());
+        result.push_str(separator);
+        if !separator.is_empty() {
+            result.push('\n');
+        }
+    }
+    crate::literal_text::validate_generated_inline_commands(
+        document,
+        source,
+        offset,
+        generated.into_iter().map(|range| &result[range]),
+    )?;
+    validate_movable_text(&result, document)?;
+    Ok(result)
 }
 
 #[cfg(test)]

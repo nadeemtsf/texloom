@@ -11,7 +11,7 @@ function setup(){
         addEventListener:(name,callback)=>{handlers[name]=callback},
         getAttribute:name=>attributes.get(name),
         setAttribute:(name,value)=>attributes.set(name,value),
-        showModal(){this.open=true},close(){this.open=false;handlers.close?.()},select(){this.selected=true},
+        showModal(){this.open=true},close(){this.open=false;handlers.close?.()},select(){this.selected=true},contains(){return false},closest(){return null},
         focus(){this.focused=true},getBoundingClientRect:()=>({top:50}),
       });
     }
@@ -21,8 +21,10 @@ function setup(){
     pageCount:2,pages:[{shell:{getBoundingClientRect:()=>({top:50})}},{shell:{getBoundingClientRect:()=>({top:550})}}],
     pdf:{getPage:async n=>({getTextContent:async()=>({items:[{str:'Page '+n,hasEOL:true},{str:'Second line.'}]})})},
   }};
+  const scroller=element('preview-scroll');
+  scroller.contains=node=>state.view.pages.some(page=>page.shell===node);
   const actions=new PDFPageActions({
-    document:{getElementById:element},scroller:element('preview-scroll'),count:element('page-count'),
+    document:{getElementById:element,querySelector:()=>null},scroller,count:element('page-count'),
     getContext:()=>({...state}),currentPage:()=>2,copyText:async text=>copies.push(text),notify:msg=>messages.push(msg),
   });
   actions.update();

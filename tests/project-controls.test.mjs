@@ -127,7 +127,15 @@ test('compilation failure retains the adopted project and leaves switching unloc
  await assert.rejects(t.controls.openPath(),/Compiler failed/);assert.equal(t.state.project.id,'new');assert.equal(t.locked(),false);
 });
 test('ZIP export flushes source and binds the acknowledged revision without reopening the project',async()=>{const t=setup();t.controls.flush=async()=>{t.state.revision=7;t.calls.push('flush')};t.controls.save=async()=> 'C:/copy.zip';await t.controls.exportZip();assert.deepEqual(t.calls[1],{name:'export_project_archive',args:{projectId:'p',revision:7,path:'C:/copy.zip'}});assert.equal(t.state.project.id,'p');assert.equal(t.locked(),false);assert.match(t.notices[0],/exported/)});
-test('importing an image cannot insert source against a failed new baseline',async()=>{const t=setup();t.controls.open=async()=> 'C:/image.png';await t.controls.image();assert.equal(t.state.sources['main.tex'],'Original');assert.equal(t.calls.includes('insert'),false);assert.match(t.notices[0],/Compile the project before inserting/);assert.equal(t.locked(),false)});
+test('importing an image cannot insert source against a failed new baseline', async () => {
+  const t = setup();
+  t.controls.open = async () => 'C:/image.png';
+  await t.controls.image();
+  assert.equal(t.state.sources['main.tex'], 'Original');
+  assert.equal(t.calls.includes('insert'), false);
+  assert.deepEqual(t.notices, ['Image staged as images/image-test.png. Compile the project and choose Import image again.']);
+  assert.equal(t.locked(), false);
+});
 
 function imageProject() {
   const t = setup();
@@ -200,7 +208,7 @@ test("image import rechecks the file and revision after the post-picker flush", 
   assert.equal(t.locked(), false);
 });
 
-test("image import can finish copying to its owner without compiling a replacement project", async () => {
+test("image import can finish staging for its owner without compiling a replacement project", async () => {
   const t = imageProject();
   const requested = Promise.withResolvers();
   const copy = Promise.withResolvers();
@@ -225,7 +233,7 @@ test("image import can finish copying to its owner without compiling a replaceme
   assert.equal(t.locked(), false);
 });
 
-test("image import uses the original source cursor after copying and publishing its own baseline", async () => {
+test("image import uses the original source cursor after staging and publishing its own baseline", async () => {
   const t = imageProject();
   const target = { file: "main.tex", source: "Original", selection: [2, 4] };
   t.state.revision = 9;
@@ -266,7 +274,7 @@ test("canceling the image picker preserves source and never copies an asset", as
   assert.equal(t.locked(), false);
 });
 
-test("switching to another file during the post-copy compile leaves the copied asset available", async () => {
+test("switching to another file during the baseline compile leaves the staged asset available", async () => {
   const t = imageProject();
   const compiling = Promise.withResolvers();
   const completed = Promise.withResolvers();
@@ -286,7 +294,7 @@ test("switching to another file during the post-copy compile leaves the copied a
     1,
   );
   assert.equal(t.calls.includes("insert"), false);
-  assert.match(t.notices[0], /Image copied to images\/image-test\.png/);
+  assert.match(t.notices[0], /Image staged as images\/image-test\.png/);
   assert.equal(t.locked(), false);
 });
 

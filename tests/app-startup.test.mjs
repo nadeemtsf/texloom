@@ -6,11 +6,12 @@ import * as transactions from '../web/core/transactions.js';
 import {buildInlineIndex} from '../web/core/inline-text.js';
 import {DocumentClient,editorText,sameSources} from '../web/core/document-client.js';
 import {TypingRecoveryController} from '../web/core/typing-recovery.js';
-import {CloseController} from '../web/core/close-controller.js';
+import {captureCloseEdits,CloseController} from '../web/core/close-controller.js';
 import {createWorkspaceInvoke} from '../web/core/workspace-protocol.js';
 import {ProjectControls,renderProjectRecents} from '../web/core/project-controls.js';
 import {HomeLauncher} from '../web/core/home-launcher.js';
-import {canParkProject,ProjectSessions} from '../web/core/project-sessions.js';
+import {canParkProject,ProjectSessions,workspaceShortcut} from '../web/core/project-sessions.js';
+import {PDFEditMenu} from '../web/core/pdf-edit-menu.js';
 import {PDFSearch} from '../web/core/pdf-search.js';
 import {PDFPageActions} from '../web/core/pdf-page-actions.js';
 import {bindPDFScrolling} from '../web/core/pdf-scroll.js';
@@ -106,6 +107,34 @@ test('the shipped shell requests and publishes only a settled PDF',async()=>{
  assert.equal(t.calls.some(([name])=>name==='verify_build'),true);
 });
 
+test('returning from Home cannot resume a Find started in the earlier workspace',async()=>{
+ const t=boot({deferCompile:true});await tick();
+ t.context.finishCompile(structuredClone(finalReply));await t.context.startup;
+ const {state}=t.context.shell,view=state.view;
+ let release,scrolls=0;
+ view.pdf.getPage=()=>new Promise(resolve=>{release=resolve});
+ view.pages=[{shell:{
+   isConnected:true,classList:{add(){}},scrollIntoView(){scrolls++},querySelectorAll:()=>[],
+ }}];
+ const query=t.elements.get('pdf-query'),next=t.elements.get('pdf-find-next'),count=t.elements.get('pdf-matches');
+ query.value='target';
+ const pending=next.onclick();
+ assert.equal(count.textContent,'Searching…');
+ await t.elements.get('home-tab').onclick();
+ assert.equal(next.disabled,true);
+ t.elements.get('editor-tab').onclick();
+ assert.equal(state.view,view);
+ assert.equal(next.disabled,false);
+ release({getTextContent:async()=>({items:[{str:'target'}]})});
+ await pending;
+ assert.equal(scrolls,0);
+ assert.equal(count.textContent,'');
+ assert.equal(query.value,'target');
+ await next.onclick();
+ assert.equal(scrolls,1);
+ assert.equal(count.textContent,'1 / 1');
+});
+
 test('a source edit between verification and publication retains the earlier PDF',async()=>{
  const t=boot({deferCompile:true});await tick();
  t.context.finishCompile(structuredClone(finalReply));await t.context.startup;
@@ -186,15 +215,15 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
   const calls=[],compileStates=[],elements=new Map(),options={},handlers={};
   function element(id=''){
     const classes=new Set(),attributes=new Map();
-    return {id,value:'',textContent:'',disabled:false,checked:false,open:false,children:[],style:{},dataset:{},inert:false,clientWidth:640,clientHeight:900,scrollTop:0,
+    return {id,value:'',textContent:'',disabled:false,checked:false,open:false,isConnected:true,children:[],style:{setProperty(){},removeProperty(){}},dataset:{},inert:false,clientWidth:640,clientHeight:900,scrollTop:0,
       classList:{add:n=>classes.add(n),remove:n=>classes.delete(n),contains:n=>classes.has(n),
         toggle(n,force){const enabled=force??!classes.has(n);if(enabled)classes.add(n);else classes.delete(n);return enabled}},
       setAttribute(k,v){attributes.set(k,v)},getAttribute:k=>attributes.get(k)??null,removeAttribute:k=>attributes.delete(k),
-      addEventListener(){},replaceChildren(...children){this.children=children},
+      addEventListener(){},removeEventListener(){},before(){},after(){},matches(){return false},closest(){return null},replaceChildren(...children){this.children=children},
       append(...children){for(const child of children)child.parentElement=this;this.children.push(...children)},
       remove(){if(this.parentElement)this.parentElement.children=this.parentElement.children.filter(x=>x!==this)},
       contains(node){for(let current=node;current;current=current.parentElement)if(current===this)return true;return false},
-      focus(){context.document.activeElement=this;this.onfocus?.()},showModal(){this.open=true},close(){this.open=false}};
+      getClientRects(){return [{}]},focus(){context.document.activeElement=this;this.onfocus?.()},showModal(){this.open=true},close(){this.open=false}};
   }
   for(const match of markup.matchAll(/\bid="([^"]+)"/g)){
     assert.ok(!elements.has(match[1]),'Duplicate HTML ID: '+match[1]);
@@ -207,12 +236,13 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
   const snapshot={revision:0,sources:project.sources,main:project.main,engine:'auto',can_undo:false,can_redo:false,selection:null,recovery:{draft_id:null,protected_revision:null,error:null}};
   const model={value:'',setValue(v){this.value=v},setEOL(){},getValue(){return this.value},getLineCount(){return this.value.split('\n').length}};
   const editor={createContextKey:()=>({set(){}}),updateOptions:o=>Object.assign(options,o),
-    onDidChangeModelContent(fn){handlers.change=fn},onDidChangeCursorPosition(){},onDidChangeCursorSelection(){},
+    onDidChangeModelContent(fn){handlers.change=fn},onDidChangeCursorPosition(){},onDidChangeCursorSelection(){return {dispose(){}}},
     addAction(){},addCommand(){},onDidCompositionStart(){},onDidCompositionEnd(){},getSelections:()=>[],hasTextFocus:()=>false,
     saveViewState:()=>({}),restoreViewState(){},setPosition(position){handlers.lastPosition=position},focus(){}};
   let nativeSource=source;
   const autoTimers=new Map();let nextTimer=0;
-  const context={buildInlineIndex,draftRecoveryEnabled:false,...transactions,bindPDFScrolling,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,DocumentClient,editorText,sameSources,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,renderProjectRecents,HomeLauncher,canParkProject,ProjectSessions,PDFSearch,PDFPageActions,SetupHelp,installPerformanceDiagnostics,performanceOutcome,AbortController,structuredClone,console,
+  const context={buildInlineIndex,draftRecoveryEnabled:false,...transactions,bindPDFScrolling,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,DocumentClient,editorText,sameSources,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,renderProjectRecents,HomeLauncher,canParkProject,ProjectSessions,PDFEditMenu,PDFSearch,PDFPageActions,SetupHelp,installPerformanceDiagnostics,performanceOutcome,AbortController,structuredClone,console,
+    captureCloseEdits,workspaceShortcut,
     createCompileInvoke,startPDFWorker,PreliminaryPreview,PreliminaryPDFSurface,renderPreliminaryPDF,acceptUnverifiedPreview,
     capturePDFScrollAnchor:()=>null,parkPDFView:()=>({top:0,left:0}),returnPDFView(){},
     Channel:class{constructor(callback){this.onmessage=callback}},
@@ -222,12 +252,12 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
     monaco:{languages:{register(){},setMonarchTokensProvider(){},setLanguageConfiguration(){}},
       editor:{defineTheme(){},createModel:()=>model,create:()=>editor,EndOfLineSequence:{LF:0}},
       KeyMod:{CtrlCmd:1,Shift:2},KeyCode:{KeyS:3,Enter:4,KeyZ:5,KeyY:6}},
-    CanvasController:class{clear(){}bind(){}unbindPages(){}},
+    CanvasController:class{clear(){}bind(){}unbindPages(){}alignZoomFocus(){}},
     document:{getElementById:id=>elements.get(id)||null,createElement:()=>element(),createDocumentFragment:()=>element(),
       querySelectorAll:selector=>selector==='dialog[open]'?[...elements.values()].filter(e=>e.open):[],
       querySelector(selector){return this.querySelectorAll(selector)[0]??null},
       addEventListener:(name,fn)=>{handlers[name]=fn}},
-    window:{addEventListener(){}},
+    navigator:{clipboard:{}},window:{addEventListener(){}},
     setTimeout(fn,delay){const id=++nextTimer;if(delay===800)autoTimers.set(id,fn);return id},
     clearTimeout:id=>autoTimers.delete(id),
     localStorage:{getItem:key=>preferences.get(key)??null,setItem:(key,value)=>preferences.set(key,value)},
@@ -265,6 +295,7 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
       if(name==='plan_adapter'&&adapterFailure)throw Error(adapterFailure);
       throw Error('Test compiler unavailable');
     }};
+  context.document.body=element("body");context.document.activeElement=context.document.body;
   context.workerStarts=0;context.workerDisposals=0;context.finalPDFLoads=0;
   if(deferCompile){
     context.temporaryDisposals=0;context.temporaryRenders=0;
@@ -772,7 +803,8 @@ test('the shipped setup help explains a known failure without invoking native op
   const calls=t.calls.length,before=structuredClone(t.context.shell.state.sources);
   t.context.shell.showFailure(Error('xelatex was not found. Install MiKTeX or TeX Live, then reopen Texloom.'));
   assert.equal(t.elements.get('setup-error-help').classList.contains('hidden'),false);
-  t.elements.get('setup-error-help').onclick();
+  const errorHelp=t.elements.get('setup-error-help');
+  errorHelp.onclick({currentTarget:errorHelp});
   assert.equal(t.elements.get('setup-dialog').open,true);
   assert.equal(t.elements.get('setup-context').textContent,'LaTeX compiler not found');
   assert.match(t.elements.get('setup-steps').children.map(c=>c.textContent).join(' '),/reopen Texloom/i);
@@ -781,7 +813,8 @@ test('the shipped setup help explains a known failure without invoking native op
   t.elements.get('setup-close').onclick();assert.equal(t.elements.get('setup-dialog').open,false);
   t.context.shell.showFailure(Error('Unsupported transformation'));
   assert.equal(t.elements.get('setup-error-help').classList.contains('hidden'),true);
-  t.elements.get('setup-help').onclick();assert.equal(t.elements.get('setup-context').textContent,'Set up LaTeX for Texloom');
+  const setupHelp=t.elements.get('setup-help');
+  setupHelp.onclick({currentTarget:setupHelp});assert.equal(t.elements.get('setup-context').textContent,'Set up LaTeX for Texloom');
 });
 
 test('an invalid native snapshot cannot replace the existing editor or destroy its displayed PDF',async()=>{
@@ -847,11 +880,31 @@ test('a refused layout value stays readable inside the open modal and cannot cha
 
 test('stale layout controls explain the refusal in the modal before asking native code to plan',async()=>{
   const t=boot();await t.context.startup;
-  t.elements.get('controls-dialog').showModal();
-  await t.context.shell.applyLayoutControl({identity:'obsolete'},{key:'factor',value:'1.15'});
+  await t.elements.get('layout-controls').onclick();
+  const context = t.context.shell.getLayoutContext();
+  assert.ok(context);
+  await changeSource(t, source => source + ' revised');
+  await t.context.shell.applyLayoutControl(context,{key:'factor',value:'1.15'});
   assert.match(t.elements.get('controls-message').textContent,/source changed.*Reopen Layout controls/);
   assert.equal(t.elements.get('controls-dialog').open,true);
   assert.equal(t.calls.some(([name])=>name==='plan_adapter'),false);
+});
+
+test('a detached layout action cannot replace feedback in a newly opened dialog', async () => {
+  const t = boot();
+  await t.context.startup;
+  const open = t.elements.get('layout-controls').onclick;
+  await open();
+  const previous = t.context.shell.getLayoutContext();
+  t.elements.get('controls-close').onclick();
+  await open();
+  assert.notEqual(t.context.shell.getLayoutContext(), previous);
+  const message = t.elements.get('controls-message');
+  message.textContent = 'Current dialog';
+  await t.context.shell.applyLayoutControl(previous, {key: 'factor', value: '1.15'});
+  assert.equal(message.textContent, 'Current dialog');
+  assert.equal(t.elements.get('controls-dialog').open, true);
+  assert.equal(t.calls.some(([name]) => name === 'plan_adapter'), false);
 });
 
 test('a compile that finishes after a tab switch updates only its originating project',async()=>{
@@ -1008,4 +1061,39 @@ test('the split control adjusts both by keyboard and pointer without compiling t
  assert.equal(divider.getAttribute('aria-valuenow'),'44');
  assert.deepEqual(updates.at(-1),['--source-pane-share','44%']);
  assert.equal(t.compileStates.length,compileCount);
+});
+
+test('Pane widths shares the accessible divider value and applies only on submit',async()=>{
+ const t=boot();await t.context.startup;
+ const trigger=t.elements.get('pane-widths'),dialog=t.elements.get('pane-width-dialog');
+ const slider=t.elements.get('source-width'),divider=t.elements.get('pane-divider');
+ const value=t.elements.get('source-width-value'),form=t.elements.get('pane-width-form');
+ const compiles=t.compileStates.length;
+ const open=()=>trigger.onclick({currentTarget:trigger});
+ function setWidth(width){
+   slider.value=String(width);
+   slider.valueAsNumber=width;
+   slider.oninput();
+ }
+ divider.onkeydown({key:'ArrowRight',preventDefault(){}});
+ open();
+ assert.equal(dialog.open,true);
+ assert.equal(slider.min,'30');assert.equal(slider.max,'70');
+ assert.equal(slider.value,'49');
+ setWidth(64);
+ assert.equal(value.textContent,'64%');
+ assert.equal(slider.getAttribute('aria-valuetext'),'64%');
+ assert.equal(divider.getAttribute('aria-valuenow'),'49');
+ t.elements.get('pane-width-cancel').onclick();
+ assert.equal(dialog.open,false);
+ assert.equal(divider.getAttribute('aria-valuenow'),'49');
+ for(const width of [30,57,70]){
+   open();
+   assert.equal(slider.value,divider.getAttribute('aria-valuenow'));
+   setWidth(width);
+   form.onsubmit({preventDefault(){}});
+   assert.equal(dialog.open,false);
+   assert.equal(divider.getAttribute('aria-valuenow'),String(width));
+ }
+ assert.equal(t.compileStates.length,compiles);
 });

@@ -3422,6 +3422,7 @@ dependencies = [
  "texloom-core",
  "ts-rs",
  "uuid",
+ "windows-version",
 ]
 
 [[package]]

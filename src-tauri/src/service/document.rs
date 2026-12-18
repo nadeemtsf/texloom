@@ -1,5 +1,6 @@
 //! Native document authority. IPC snapshots are replicas; only this service
 //! applies edits or history. Compiler jobs consume immutable session snapshots.
+use super::runtime_record::{Attempt, Stage};
 use super::*;
 use texloom_core::document::{
     self as core, projection::EditorProjection, FileChange, Origin, Patch, Profile, ProfileChange,
@@ -588,6 +589,12 @@ impl Backend {
         sequence: u64,
         preview: Option<&mut dyn FnMut(&str, texloom_build::engine::UnverifiedPreview)>,
     ) -> Result<CompileResult> {
+        // Start before taking any session or scheduler lock. The record
+        // follows all early returns and is written after the guards drop.
+        let mut attempt = self
+            .runtime_record
+            .as_ref()
+            .map(|recorder| Attempt::start(recorder, Some(sequence), Some(revision)));
         let purpose = match (token, purpose) {
             (None, None | Some("preview")) => "preview",
             (None, Some("export")) => "export",
@@ -601,6 +608,9 @@ impl Backend {
             }
             _ => return Err("Unknown build purpose".into()),
         };
+        if let Some(record) = &mut attempt {
+            record.validated(purpose);
+        }
         let ticket = {
             let mut docs = self.documents.lock().map_err(fail)?;
             let slot = docs.get_mut(id).ok_or("Reopen this project")?;
@@ -626,7 +636,13 @@ impl Backend {
 
             ticket
         };
+        if let Some(record) = &mut attempt {
+            record.enter(Stage::Queue);
+        }
         let lease = ticket.acquire()?;
+        if let Some(record) = &mut attempt {
+            record.acquired(&lease.cancel);
+        }
         let (request, plan) = {
             let docs = self.documents.lock().map_err(fail)?;
             lease.cancel.check()?;
@@ -670,7 +686,13 @@ impl Backend {
         };
         // Preliminary output is never a visual candidate or verified export.
         let preview = if token.is_none() && purpose == "preview" { preview } else { None };
+        if let Some(record) = &mut attempt {
+            record.source(&request);
+        }
         let result = self.compile_inner(&request, &lease, preview)?;
+        if let Some(record) = &mut attempt {
+            record.compiled(&result, result.ok && result.verification_eligible && plan.is_some());
+        }
         let approval = if result.ok && result.verification_eligible {
             plan.as_ref()
                 .map(|p| self.approve_layout(p, &request, &result, &lease))
@@ -678,6 +700,10 @@ impl Backend {
         } else {
             None
         };
+        if let Some(record) = &mut attempt {
+            record.enter(Stage::RecheckSession);
+        }
+        let storing_approval = approval.is_some() && token.is_some();
         let mut docs = self.documents.lock().map_err(fail)?;
         lease.cancel.check()?;
         let slot = docs.get_mut(id).ok_or("Reopen this project")?;
@@ -693,6 +719,9 @@ impl Backend {
                 return Err("The visual compilation was superseded".into());
             }
             pending.approval = approval;
+        }
+        if let Some(record) = &mut attempt {
+            record.returned(result.revision, storing_approval);
         }
         Ok(result)
     }
@@ -714,6 +743,10 @@ impl Backend {
         build_id: &str,
         history: Option<crate::document_protocol::VisualSelectionRequest>,
     ) -> Result<DocumentSnapshot> {
+        let mut attempt = self
+            .runtime_record
+            .as_ref()
+            .map(|recorder| Attempt::start(recorder, None, None));
         let mut docs = self.documents.lock().map_err(fail)?;
         let slot = docs.get_mut(id).ok_or("Reopen this project")?;
         slot.require_resolved_source_intents()?;
@@ -729,6 +762,9 @@ impl Backend {
             return Err("The source revision changed".into());
         }
         approval.check(id, slot.session.revision().0, build_id)?;
+        if let Some(record) = &mut attempt {
+            record.bound(slot.session.revision().0, build_id);
+        }
         let mut invalidate_reordered_selection = false;
         let history = history
             .map(|history| -> Result<VisualHistorySelection> {
@@ -789,6 +825,9 @@ impl Backend {
             from_revision: base,
             revision: revision.0,
         });
+        if let Some(record) = &mut attempt {
+            record.committed(revision.0);
+        }
         Ok(slot.snapshot())
     }
 

@@ -60,6 +60,19 @@ flowchart TB
 
 Frontend extraction should follow ownership: project/session coordinator, command executor, selection/input session, preview lifecycle, inspector/dialog routing and history/recovery integration. Preserve existing pure geometry, protocol and transaction modules. Avoid extending the single `app.js` closure with another collection of unrelated state flags.
 
+### Frontend ownership and follow-up work
+
+`ProjectSessions` in `web/core/project-sessions.js` owns the set of open projects and the current activation. A tab switch invalidates an activation even when the user returns to the same client and PDF. The command dispatcher checks the active project and client before calling the app's availability predicate. Asynchronous handlers receive a function that checks whether the initiating activation still owns the operation.
+
+`ProjectTabControls` renders the tab strip, updates unsaved labels, handles window-level tab shortcuts and chooses a focus destination when a tab disappears. It receives activation and close callbacks. The app owns the confirmation dialogs and suspends the PDF, editor and drafts before changing projects. Disposing the tab controls removes their window listener.
+
+`CanvasController` owns one binding to a mounted PDF, its selection, and pending gestures. Rebinding invalidates pending mapping requests and removes old hit targets. Zoom may restore a unique object in the same view. Changing tabs clears that authority. The inspector and the keyboard share the controller's capability checks. A completed native transaction can outlive the control that started it, so focus restoration also checks for intervening user input.
+
+Two boundaries merit separate follow-up work.
+
+- In `web/app.js`, clipboard, draft and input handlers share the same passage and selection checks. Extracting those checks with their cancellation listeners would reduce the risk that a new input path acts on an old passage.
+- In `src-tauri/src/service/layout_gate.rs`, operation planning and verification share a large match over edit types. Keeping each operation's proof and refusal tests together would make it easier to review changes to one operation without affecting another.
+
 ## 4. Derived structure and identity
 
 Use a bounded, lossless structural projection over exact sources. Recognized entities can include literal spans, paragraphs, forced-line groups, headings, list items, image references, captions and later supported tables. Unknown macros, dynamic TeX behavior and unsupported environments remain opaque source regions. Opening incomplete source must remain possible.

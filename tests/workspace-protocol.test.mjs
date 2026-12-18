@@ -83,3 +83,12 @@ test('generated anchors stay inside both projected text ranges and point to auth
   for(const bad of [[],[[4,8,5,5]],[[4,7,4,5]],[[4,7,5,6]],[[4,7,5,13]],[[4,7,5,5],[4,7,5,5]]])
     assert.throws(()=>check(bad),WorkspaceProtocolError);
 });
+
+test('staged image names must identify the exact reported content', () => {
+  const sha256 = 'a'.repeat(64);
+  const receipt = {asset: 'images/texloom-' + sha256 + '.png', sha256};
+  assert.deepEqual(acceptWorkspaceReply('import_image', {}, receipt), receipt);
+  assert.throws(() => acceptWorkspaceReply('import_image', {}, {
+    ...receipt, sha256: 'b'.repeat(64)
+  }), WorkspaceProtocolError);
+});

@@ -18,12 +18,14 @@ import { PreliminaryPreview } from './core/preliminary-preview.js';
 import { PreliminaryPDFSurface, renderPreliminaryPDF } from './core/preliminary-pdf.js';
 import { acceptUnverifiedPreview } from './core/build-protocol.js';
 import { CanvasController } from './core/canvas-controller.js';
+import { PDFEditMenu } from './core/pdf-edit-menu.js';
 import { bindPDFScrolling } from './core/pdf-scroll.js';
+import {pagesInVerticalRange} from './core/pdf-page-view.js';
 import { stageCandidate, sessionIdentity, StaleCandidate, CompilationFailure, CommittedPresentationFailure, CommitStatusUnknown, compileDiagnostic } from './core/transactions.js';
 import { inside, intersects } from './core/geometry.js';
 import { DocumentClient, editorText, sameSources, VisualCommitRefused } from './core/document-client.js';
 import { TypingRecoveryController } from './core/typing-recovery.js';
-import { CloseController } from './core/close-controller.js';
+import { captureCloseEdits, CloseController } from './core/close-controller.js';
 import draftRecoveryEnabled from './draft-recovery.json';
 import { validateSelectionProbe } from './core/selection-proof.js';
 import { bidiCaretAtX, bidiRangeEdge, moveBidiCaret } from './core/bidi-geometry.js';
@@ -32,8 +34,9 @@ import { InlineSurface, inlineSelectionMark } from './core/inline-surface.js';
 import {currentRangeCaret,exactPdfParagraph,exactPdfParagraphSplit,extendPlainParagraphDelete,generatedSourceUseAtRow,inlineRangeParts,literalPdfHistoryRange,moveRangeHead,moveRangeRow,moveRangeWord,planAdjacentPdfDelete,planPlainParagraphChange,planPlainParagraphDelete,rangePointAtRow,provenBidiCaret,reprojectRangePoint,restoreProvenBidiCaret,sourceCaretForPdfPoint,tailPdfParagraph} from './core/inline-range.js';
 import { createWorkspaceInvoke } from './core/workspace-protocol.js';
 import { ProjectControls, renderProjectRecents } from './core/project-controls.js';
+import { renderTableControls } from './core/table-controls.js';
 import { HomeLauncher } from './core/home-launcher.js';
-import { canParkProject, ProjectSessions } from './core/project-sessions.js';
+import { canParkProject, ProjectSessions, workspaceShortcut } from './core/project-sessions.js';
 import { PDFSearch } from './core/pdf-search.js';
 import { PDFPageActions } from './core/pdf-page-actions.js';
 import { SetupHelp } from './core/setup-help.js';
@@ -77,6 +80,14 @@ monaco.editor.defineTheme('texloom', {
 });
 
 const $ = id => document.getElementById(id);
+const toastAnnouncements = new Map();
+for (const container of [document.body, ...document.querySelectorAll('dialog')]) {
+  const announcement = document.createElement('div');
+  announcement.className = 'visually-hidden';
+  announcement.setAttribute('role', 'status');
+  container.append(announcement);
+  toastAnnouncements.set(container, announcement);
+}
 const clone = value => structuredClone(value);
 const message = error => typeof error === 'string' ? error : error?.message || String(error);
 const PT_PER_MM = 72 / 25.4;
@@ -89,7 +100,7 @@ const editor = monaco.editor.create($('editor'), {
 });
 const state = {
   project: null, sources: {}, saved: {}, savedProfile: null, file: '', engine: 'auto', revision: 0, compiled: -1, result: null, pdf: null, view: null,
-  objectSelection: null, lastHistory: 0, typingGroup: 0, suppress: false, client: null,
+  lastHistory: 0, typingGroup: 0, suppress: false, client: null,
   canUndo: false, canRedo: false, opening: false, mutating: false, composing: false,
   buildEpoch: 0, cancelRequested: false,
   recovery: null, restoredDirty: false,
@@ -97,17 +108,129 @@ const state = {
 };
 let inlineEditContext = null, inlineTransaction = null, pdfTextRange = null, pdfHistorySelection = null;
 const pdfHistoryCarets=new WeakMap();
+let keyboardPdfReturn=null,pdfKeyboardEntry=null;
+let pdfPointerRange=null;
 let inlineSessions = new Set();
+let waitingSave = null;
+let showingDraftStatus = false;
 let sourceCompositionEpoch = 0;
 const projectSessions = new ProjectSessions();
 let closingTabs = false, closingProjectTab = false;
-let activeProjectTabButton = null;
-let inlineCutPending = false;
+let renderedFileClient=null,sourceNavigation=null;
+let renderedDiagnosticClient = null;
+let inlineCutPending=false,inlinePastePending=false;
 const inlineStyleShortcuts = new Map([['b', 'bold'], ['i', 'italic'], ['u', 'underline']]);
 // Dedicated keys follow native history even when setValue clears Monaco's stack.
 const undoContext = editor.createContextKey('texloomCanUndo', false);
 const redoContext = editor.createContextKey('texloomCanRedo', false);
+const reorderContext = editor.createContextKey('texloomCanReorder', false);
 const surfaceElements = { pages: $('pages'), scroller: $('preview-scroll'), count: $('page-count'), empty: $('empty') };
+const pdfRangeButton=document.createElement('button');
+pdfRangeButton.id='pdf-select-range';pdfRangeButton.type='button';pdfRangeButton.textContent='Select range';
+pdfRangeButton.title='Select PDF text by clicking both ends without dragging';
+pdfRangeButton.setAttribute('aria-controls','preview-scroll');
+pdfRangeButton.setAttribute('aria-pressed','false');
+pdfRangeButton.disabled=true;
+pdfRangeButton.onclick=togglePdfPointerRange;
+pdfRangeButton.onpointerdown=event=>{
+  if(pdfPointerRange&&event.button===0)event.preventDefault();
+};
+$('inline-mode').after(pdfRangeButton);
+function pdfMenuCommand(id,label,description,shortcut){
+  const button=document.createElement('button');
+  button.id=id;button.type='button';button.textContent=label;
+  button.title=description+' ('+shortcut+')';
+  button.setAttribute('aria-label',label);
+  button.setAttribute('aria-keyshortcuts',shortcut.replace('Ctrl+','Control+'));
+  const keys=document.createElement('kbd');
+  keys.textContent=shortcut;
+  button.append(keys);
+  button.setAttribute('role','menuitem');
+  button.setAttribute('aria-controls','preview-scroll');
+  // The keyboard shortcuts act in the editor. These equivalent pointer
+  // commands must not take focus away from its caret or selection.
+  button.tabIndex=-1;button.disabled=true;
+  button.onpointerdown=event=>{if(event.button===0)event.preventDefault()};
+  return button;
+}
+const pdfCopySelectionButton=pdfMenuCommand('pdf-copy-selection','Copy selection','Copy the current PDF selection','Ctrl+C');
+const pdfCutSelectionButton=pdfMenuCommand('pdf-cut-selection','Cut selection','Cut the current PDF selection','Ctrl+X');
+const pdfDeleteSelectionButton=pdfMenuCommand('pdf-delete-selection','Delete selection','Delete selected PDF text without changing the clipboard','Delete');
+const pdfPasteButton=pdfMenuCommand('pdf-paste','Paste','Paste plain text into the current PDF passage','Ctrl+V');
+pdfCopySelectionButton.onclick=async event=>{
+  if(!event.isTrusted)return;
+  const context=activePdfClipboardContext();
+  const text=context&&inlineClipboardSelection(context)?.text;
+  if(!text)return;
+  try{await navigator.clipboard.writeText(text);toast('Text copied.')}
+  catch{toast('Clipboard write failed. Try Ctrl+C in the PDF preview.')}
+};
+pdfCutSelectionButton.onclick=event=>{
+  const context=activePdfClipboardContext();
+  if(context&&!pdfCutSelectionButton.disabled)void cutInlineText(event,context);
+};
+pdfDeleteSelectionButton.onclick=event=>{
+  if(!event.isTrusted||pdfDeleteSelectionButton.disabled)return;
+  const context=activePdfClipboardContext(),selected=context&&inlineClipboardSelection(context);
+  if(!canDeletePdfSelection(context,selected))return;
+  const range=pdfTextRange?.owner===context?pdfTextRange:null;
+  deletePdfSelection(context,selected,range);
+};
+pdfPasteButton.onclick=pastePdfFromClipboard;
+const pdfFormatButtons=Array.from(inlineStyleShortcuts,([key,style])=>{
+  const label=style[0].toUpperCase()+style.slice(1);
+  const button=pdfMenuCommand('pdf-format-'+style,label,label+' the current PDF selection','Ctrl+'+key.toUpperCase());
+  button.onclick=event=>{
+    const context=activePdfClipboardContext();
+    if(event.isTrusted&&context&&!button.disabled)formatPdfSelection(context,style);
+  };
+  return button;
+});
+const pdfParagraphBreakButton=pdfMenuCommand('pdf-paragraph-break','New paragraph/item','Split or continue the current PDF paragraph or list item','Enter');
+const pdfLineBreakButton=pdfMenuCommand('pdf-line-break','Line break','Insert a line break within the current PDF passage','Shift+Enter');
+const pdfInsertTabButton=pdfMenuCommand('pdf-insert-tab','Insert tab','Insert four-space tab spacing at the PDF caret','Tab');
+pdfInsertTabButton.onclick=event=>{
+  if(event.isTrusted&&!pdfInsertTabButton.disabled)insertPdfTab(activePdfClipboardContext());
+};
+for(const [button,soft] of [[pdfParagraphBreakButton,false],[pdfLineBreakButton,true]])button.onclick=event=>{
+  const context=activePdfClipboardContext();
+  if(event.isTrusted&&context&&!button.disabled)applyPdfBreak(context,soft);
+};
+const pdfJoinKeys=['Backspace','Delete'];
+const pdfJoinButtons=pdfJoinKeys.map(key=>{
+  const label=key==='Delete'?'Join next':'Join previous';
+  const button=pdfMenuCommand('pdf-join-'+key.toLowerCase(),label,label+' at the current PDF passage boundary',key);
+  button.onclick=event=>{
+    const context=activePdfClipboardContext();
+    if(!event.isTrusted||button.disabled||!canChangeCleanPdfPassage(context))return;
+    const join=planPdfBoundaryJoin(context,key);
+    if(!join)return toast('There is no supported join at this PDF caret.');
+    if(join.adjacent)draftAdjacentPdfDelete(context,join.adjacent);
+    else if(join.bullets)applyPdfBulletJoin(context,join.bullets);
+    else if(!applyPlainPdfChange(context,join.selection,join.deletion))toast('The PDF passages could not be joined.');
+  };
+  return button;
+});
+const pdfMenu=$('pdf-edit-menu');
+const pdfAppendItem=pdfMenuCommand('pdf-append','Append paragraph','Append paragraph','Ctrl+Shift+Enter');
+pdfAppendItem.onclick=()=>commands.run('add');
+pdfMenu.append(pdfAppendItem,pdfCopySelectionButton,pdfCutSelectionButton,pdfDeleteSelectionButton,pdfPasteButton,...pdfFormatButtons,
+  pdfParagraphBreakButton,pdfLineBreakButton,pdfInsertTabButton,...pdfJoinButtons);
+const pdfEditMenu = new PDFEditMenu({
+  document, eventWindow: window, scroller: surfaceElements.scroller, menu: pdfMenu, trigger: $('pdf-edit-actions'),
+  input: () => activePdfClipboardContext()?.surface.element,
+  enabled: () => state.mode === 'inline' && !homeLauncher.onHome && !state.opening &&
+    !state.composing && !inlineEditContext?.composing && !document.querySelector('dialog[open]'),
+  refresh: () => {
+    updatePdfInputCommands();
+    pdfAppendItem.disabled = !commands.can('add');
+  },
+  append: () => {
+    if (commands.can('add')) commands.run('add');
+    else toast('Finish editing and compile the document before adding a paragraph.');
+  }
+});
+
 const preliminarySurface = ENABLE_PRELIMINARY_PREVIEW ? new PreliminaryPDFSurface({
   container: surfaceElements.scroller, pages: surfaceElements.pages, document,
   dismiss: () => { preliminary?.clear(); $('cancel-compile').focus() }
@@ -128,14 +251,26 @@ const preliminary = preliminarySurface ? new PreliminaryPreview({
   show: prepared => { pdfSearch.reset(); preliminarySurface.show(prepared) }, hide: () => preliminarySurface.hide()
 }) : null;
 const pdfNavigation = bindPDFScrolling(surfaceElements.scroller, {
-  getScale: () => state.pdf && state.result && state.view && !state.busy ? (state.zoom || state.view.scale) : null,
+  getScale: () => canZoom() ? (state.zoom || state.view.scale) : null,
   onZoom: (scale, origin) => zoomPDF(scale, origin),
   onNavigate: () => canvas.cancelGesture?.(),
   renderZoom: () => finishPDFZoom(), setTimer: (fn, delay) => setTimeout(fn, delay), clearTimer: id => clearTimeout(id)
 });
 const sourceHighlight = new SourceHighlight({ editor, getState: () => state, isCurrent: () => fresh() && state.mode === 'select', activateFile: activateSourceFile });
-const setupHelp = new SetupHelp({ document });
-const pdfSearch = new PDFSearch({ document, getView: () => preliminary?.visible ? null : state.view, notify: toast });
+const setupHelp = new SetupHelp({
+  document,
+  focusOwner: () => {
+    const client = state.client;
+    const generation = homeLauncher.generation;
+    return () => !!client && state.client === client && !state.opening &&
+      !homeLauncher.onHome && homeLauncher.generation === generation;
+  }
+});
+const pdfSearch = new PDFSearch({
+  document,
+  getView: () => preliminary?.visible || homeLauncher.onHome ? null : state.view,
+  notify: toast
+});
 const pdfPageActions = new PDFPageActions({
   document, scroller: surfaceElements.scroller, count: surfaceElements.count,
   getContext: () => ({
@@ -148,14 +283,21 @@ const pdfPageActions = new PDFPageActions({
 const canvas = new CanvasController({
   diagnostics,
   getSession: () => state,
+  available: view => state.view === view && state.client === projectSessions.active?.client &&
+    !homeLauncher.onHome && !closingTabs && !hasInlineDrafts(),
   resolve: resolveSourceSelection,
   move: (selection, dx, dy, trace) => moveText(selection, dx, dy, trace),
   reorder: (selection, destination) => reorderText(selection, destination),
   edit: selection => editText(selection),
+  showSource,
+  detachObject: selection => textOperation(selection, { detach: true }),
   inlineEdit: openInlineEdit,
   restoreInlineRangePage,
   releaseInlineRangePage,
   revealSource: revealPDFSource,
+  extendSelection:()=>$('object-add-lines').checked,
+  inlineRangePicking:()=>!!pdfPointerRange,
+  pickInlineRange:pickPdfPointerRange,
   selected: selection => showObjectInspector(selection),
   notify: text => toast(text)
 });
@@ -185,18 +327,76 @@ const projectControls = new ProjectControls({
       },
       expectedIdentity: identity,
       baselineBuildId
-    })) toast('The image file is available at ' + asset + '. Its source insertion was not accepted.');
+    })) toast('The image remains staged. Its source insertion was not accepted.');
+    else toast('Image inserted. Save to write ' + asset + ' into the project.');
   }
 });
 
 const homeLauncher = new HomeLauncher({
   home: $('home-page'), editor: $('workspace-editor'), toolbar: $('workspace-toolbar'),
   homeButton: $('home-tab'), editorButton: $('editor-tab'), recentList: $('home-recents'),
-  onChanged: () => { renderProjectTabs(); syncCompilerOutput(); updateControls() },
+  onChanged: () => {
+    $('new-project-tab').classList.toggle('hidden', !homeLauncher.newTab);
+    pdfEditMenu.hide(false);
+    if (homeLauncher.onHome) endWorkspaceInput();
+    if (waitingSave) status();
+    projectTabs.render(); syncCompilerOutput(); updateControls();
+  },
   hasProject: () => !!state.project, readRecents: () => invoke('recent_projects', {}),
   renderRecents: (list, entries, openRecent) => renderProjectRecents(document, list, entries, openRecent),
   openRecent: entry => projectControls.run(() => projectControls.openRecent(entry)),
-  focusEditor: () => editor.focus(), focusHome: () => $('home-title').focus(), notify: toast
+  focusEditor: () => editor.focus(), focusHome: () => $(homeLauncher.newTab ? 'home-new' : 'home-title').focus(), notify: toast
+});
+$('close-new-tab').onclick = () => homeLauncher.closeTab();
+const projectTabs = projectSessions.createTabControls({
+  openTab: () => {
+    if (!state.opening && !closingTabs && !closingProjectTab && !state.composing && !inlineEditContext?.composing)
+      return homeLauncher.openTab();
+  },
+  closeNewTab: () => homeLauncher.closeTab(),
+  document, eventWindow: window, strip: $('project-tabs'), homeButton: $('home-tab'),
+  onHome: () => homeLauncher.onHome,
+  isUnsaved: session => {
+    const snapshot = projectSessions.stateFor(session, state);
+    const drafts = session === projectSessions.active ? hasInlineDrafts() : session.presentation?.inline?.dirty;
+    return drafts || (snapshot && dirty(snapshot));
+  },
+  activate: switchProjectTab,
+  close: closeProjectTab
+});
+const commands = projectSessions.commands({
+  getState: () => state,
+  available: (name, current) => {
+    if (homeLauncher.onHome || closingTabs || closingProjectTab || current.opening ||
+        current.saving || current.client.error) return false;
+    // Only Save can wait on the inline transaction that owns the lock.
+    // An unrelated mutation still blocks every project command.
+    if (current.mutating && !(name === 'save' && inlineTransaction)) return false;
+    switch (name) {
+      case 'compile': return !current.busy;
+      case 'save': return !current.composing && ![...inlineSessions].some(context => context.composing) &&
+        (!current.busy || !!inlineTransaction);
+      case 'undo':
+      case 'redo':
+        if (current.composing || inlineEditContext?.composing) return false;
+        if (name === 'undo' && canCancelPdfCommand(inlineEditContext)) return true;
+        if (!$('auto').checked && hasInlineDrafts()) return false;
+        return name === 'undo' ? current.canUndo : current.canRedo;
+      case 'layout': return !current.composing && !current.busy && !hasInlineDrafts();
+      case 'add':
+      case 'showPdf': return fresh() && !hasInlineDrafts();
+      default: return false;
+    }
+  },
+  handlers: {
+    save: owns => saveActiveProject(owns),
+    compile: () => compile(),
+    undo: owns => undo(false, owns),
+    redo: owns => undo(true, owns),
+    layout: () => openLayoutControls(),
+    add: () => openParagraphEditor(),
+    showPdf: () => showCurrentSourceInPDF()
+  }
 });
 $('home-open').onclick = () => projectControls.run(() => projectControls.browse(false));
 $('home-new').onclick = () => projectControls.run(async () => {
@@ -207,16 +407,45 @@ $('home-new').onclick = () => projectControls.run(async () => {
 $('home-example').onclick = () => openProject();
 
 function toast(text) {
-  $('toast').textContent = text; $('toast').classList.remove('hidden'); clearTimeout(toast.timer);
-  toast.timer = setTimeout(() => $('toast').classList.add('hidden'), 5500);
+  const dialog = document.activeElement?.closest('dialog:modal');
+  const container = dialog ?? document.body;
+  const visual = $('toast');
+  if (visual.parentElement !== container) {
+    container.append(visual);
+  }
+  visual.textContent = text;
+  visual.classList.remove('hidden');
+
+  clearTimeout(toast.announcementTimer);
+  if (toast.announcement) {
+    toast.announcement.textContent = '';
+  }
+  const announcement = toastAnnouncements.get(container);
+  toast.announcement = announcement;
+  // Give assistive technology a separate update when the same message repeats.
+  toast.announcementTimer = setTimeout(() => {
+    if (!dialog || dialog.open) {
+      announcement.textContent = text;
+    }
+  }, 100);
+
+  clearTimeout(toast.timer);
+  toast.timer = setTimeout(() => {
+    visual.classList.add('hidden');
+    announcement.textContent = '';
+  }, 5500);
 }
 function dirty(projectState = state) {
   const { client, sources, saved, savedProfile, project, engine, restoredDirty } = projectState;
   return restoredDirty || !!client?.pending || !!client?.error || !sameSources(sources, saved) ||
     !!savedProfile && (project?.main !== savedProfile.main || engine !== savedProfile.engine);
 }
-function status(text) {
-  const label = text || (dirty() ? 'Unsaved changes' : 'All changes saved'), element = $('status');
+function status(text, inlinePending = hasInlineDrafts()) {
+  showingDraftStatus = inlinePending;
+  const label = (waitingSave?.visible() && waitingSave.label) ||
+    (inlinePending ? 'Unsaved PDF edits' : text) ||
+    (dirty() ? 'Unsaved changes' : 'All changes saved');
+  const element = $('status');
   if (element.textContent !== label) element.textContent = label;
 }
 function acceptDocument(snapshot) {
@@ -265,38 +494,48 @@ function canExport() { return !!state.project && !!state.client && !state.busy &
 function canChangeBuildProfile(inlinePending = hasInlineDrafts()) {
   return !!state.project && !!state.client && !state.opening && !state.saving && !state.mutating && !state.client.error && !inlinePending;
 }
-function canUseHistory() {
-  return !!state.client && !state.opening && !state.mutating && !state.saving && !state.composing && !state.client.error;
-}
 function ownsDeferredCompile(request) {
   return !!request && request.client === state.client && request.epoch === state.buildEpoch;
 }
 function updateControls() {
+  const focused=document.activeElement;
+  const inspectorFocus=$('object-selection').contains(focused);
+  const commandGroup=focused?.matches('button:is(#compile,#cancel-compile,#save,#undo,#redo):enabled')
+    ?focused.closest('[data-command-focus]'):null;
   typingRecovery?.renderProtection();
+  pdfSearch.setWorkspaceAvailable(!!state.project && !homeLauncher.onHome && !closingTabs);
   pdfPageActions.update();
   const inlinePending = hasInlineDrafts();
-  if (activeProjectTabButton && activeProjectTabButton.dataset.projectTab === state.project?.id)
-    setProjectTabUnsaved(activeProjectTabButton, inlinePending || dirty());
-  const ready = fresh() && !inlinePending, object = ready && !!state.objectSelection;
-  for (const id of ['add-text', 'show-pdf']) $(id).disabled = !ready;
-  for (const id of ['object-apply', 'object-edit', 'object-source']) $(id).disabled = !object;
-  const destinations = object ? canvas.reorderDestinations?.(state.objectSelection) || [] : [];
-  $('object-before').disabled = !destinations.some(item => item.before);
-  $('object-after').disabled = !destinations.some(item => !item.before);
-  $('object-detach').disabled = !object || state.objectSelection?.kind !== 'object';
-  $('object-reset').disabled = !object || state.objectSelection?.kind !== 'object' || (!state.objectSelection.dx && !state.objectSelection.dy);
-  $('compile').disabled = state.opening || state.busy || !!state.saving || !!state.client?.error;
-  $('save').disabled = state.opening || !!state.saving || state.busy && !inlineTransaction || state.composing || !!state.client?.error;
+  if (inlinePending !== showingDraftStatus) status(undefined, inlinePending);
+  projectTabs.updateActive(state.project?.id, inlinePending || dirty());
+  for (const name of ['compile', 'save', 'undo', 'redo']) $(name).disabled = !commands.can(name);
+  pdfAppendItem.disabled = !commands.can('add');
+  $('show-pdf').disabled = !commands.can('showPdf');
+  $('layout-controls').disabled = !commands.can('layout');
+  for (const id of ['zoom-in', 'zoom-out', 'fit']) $(id).disabled = !canZoom();
+  for (const mode of ['select', 'inline', 'read']) $(mode + '-mode').disabled = !canChooseMode();
+  for (const name of ['apply', 'edit', 'source', 'before', 'after', 'detach', 'reset']) {
+    $('object-' + name).disabled = !canvas.selection || !canvas.can(name === 'apply' ? 'move' : name);
+  }
+  const ready = fresh() && !inlinePending;
+  const groupSelection = state.mode === 'select' && canvas.selection?.kind === 'source';
+  $('object-add-lines-control').classList.toggle('hidden', !groupSelection);
+  $('object-add-lines').disabled = !groupSelection || !canvas.can('edit');
+  if (!groupSelection) $('object-add-lines').checked = false;
   $('export').disabled = !canExport() || inlinePending;
   $('open').disabled = !!state.saving || state.mutating || state.opening;
-  for (const id of ['projects', 'layout-controls', 'import-image']) $(id).disabled = inlinePending || state.busy || state.composing || state.mutating || state.opening || !!state.saving;
+  for (const id of ['projects', 'import-image']) $(id).disabled = inlinePending || state.busy || state.composing || state.mutating || state.opening || !!state.saving;
   $('engine').disabled = $('main-file').disabled = !canChangeBuildProfile(inlinePending);
   const compileQueued = state.pending === 'manual' || [...inlineSessions].some(context => ownsDeferredCompile(context.compileAfterComposition));
   $('cancel-compile').disabled = state.mutating || !state.busy && !compileQueued;
-  const canUseCurrentHistory = canUseHistory();
-  $('undo').disabled = !state.canUndo || !canUseCurrentHistory;
-  $('redo').disabled = !state.canRedo || !canUseCurrentHistory;
   undoContext.set(!$('undo').disabled); redoContext.set(!$('redo').disabled);
+  reorderContext.set(canReorderDocument() && !inlineEditContext);
+  // The browser can drop focus when a command disables its own button.
+  // Use a stable group, never another action that a repeated key could fire.
+  if(commandGroup&&focused.disabled&&!state.opening&&!homeLauncher.onHome&&
+      !document.querySelector('dialog[open]')&&commandGroup.getClientRects().length&&
+      (document.activeElement===focused||document.activeElement===document.body))
+    commandGroup.focus({preventScroll:true});
   const compiling = state.busy ? 'Compiling candidate…' : compileQueued ? 'Compile queued' : null;
   for (const [id, text] of [
     ['compile-state', compiling ?? state.compileFeedback?.label ?? ''],
@@ -308,15 +547,30 @@ function updateControls() {
   const timing = $('last-compile-time'), seconds = state.result?.seconds;
   const label = Number.isFinite(seconds) && seconds >= 0 ? `Last compile ${seconds.toFixed(2)} s` : '';
   if (timing.textContent !== label) timing.textContent = label;
-  $('pages').classList.toggle('stale', state.revision !== state.compiled || state.busy);
+  // Refuse stale canvas commands without blurring a hit during its own proof.
+  // A changed source revision cannot keep that hit as a focus target.
+  const staleRevision=state.revision!==state.compiled;
+  if((inspectorFocus&&focused.disabled||staleRevision&&state.mode==='select'&&
+      surfaceElements.pages.contains(focused)&&focused.matches('.line-hit,.text-object-hit,.text-object-frame'))&&
+      (document.activeElement===focused||document.activeElement===document.body))
+    surfaceElements.scroller.focus({preventScroll:true});
+  surfaceElements.pages.classList.toggle('stale',staleRevision||state.busy);
   const readOnlyPassage = inlineEditContext && isPdfSelectionOnly(inlineEditContext.entry);
-  $('selection-hint').textContent = pdfTextRange ? 'Text selected. Use Copy or press Escape.' : inlineEditContext?.error ||
+  const rangeAvailable=ready&&state.mode==='inline'&&!!state.view?.inlineIndex;
+  if(pdfPointerRange&&!ownsPdfPointerRange(pdfPointerRange))clearPdfPointerRange();
+  if(!rangeAvailable&&document.activeElement===pdfRangeButton&&!homeLauncher.onHome)
+    surfaceElements.scroller.focus({preventScroll:true});
+  pdfRangeButton.classList.toggle('hidden',state.mode!=='inline');
+  pdfRangeButton.disabled=!rangeAvailable;
+  updatePdfInputCommands();
+  const hint=pdfPointerRange?(pdfPointerRange.anchor?'Click the other end of the range.':'Click one end of the range.'):
+    pdfTextRange?'Text selected. Use Copy or press Escape.':inlineEditContext?.error||
     (readOnlyPassage ? 'Select or copy this text. Ctrl+click to edit its source.' : inlinePending && !$('auto').checked && !state.busy ?
       'PDF edits waiting for Compile or Save.' : state.mode === 'read' ? 'Select text to copy, or choose Copy page text.' :
-        state.mode === 'inline' ? 'Click to type. Drag to select text.' :
-          state.result && !state.result.objects?.length ?
-            'Click text to select it. Shift-click or draw a box for a group.' :
-            'Select text or an object. Drag its frame; double-click to edit.');
+    state.mode==='inline'&&inlineEditContext?.surface.element===focused?'Shift+Tab returns to the PDF preview. F6 switches to source.':
+    state.mode==='inline'?'Click to type, or press Enter in the PDF preview.':
+    'Click text to select it. Press Enter in the preview to choose a text line with the keyboard.');
+  if($('selection-hint').textContent!==hint)$('selection-hint').textContent=hint;
 }
 function sourceChanged(revision) {
   state.revision = revision ?? state.revision + 1; state.compileFeedback = null; canvas.clear(); status(); scheduleCompile(); updateControls();
@@ -327,26 +581,44 @@ function layoutFeedback(text) {
   else toast(text);
 }
 async function openLayoutControls() {
-  if (!state.client || state.busy || state.composing || state.saving) return;
-  const client = state.client, request = ++layoutRequest;
+  if (!commands.can('layout') || document.querySelector('dialog[open]')) return;
+  const origin=$('layout-controls'),client=state.client,file=state.file,request=++layoutRequest;
+  const generation=homeLauncher.generation;
+  const owns = projectSessions.ownsActivation();
+  const active = () => owns() && request === layoutRequest && client === state.client &&
+    file === state.file && generation === homeLauncher.generation && commands.can('layout');
+  origin.focus({preventScroll:true});
+  if(document.activeElement!==origin)return;
+  const attempt=new AbortController(),{signal}=attempt,cancel=()=>attempt.abort();
+  const caretListener=editor.onDidChangeCursorSelection(cancel);
+  origin.addEventListener('blur',cancel,{once:true,signal});
+  document.addEventListener('pointerdown',cancel,{capture:true,signal});
+  document.addEventListener('keydown',cancel,{capture:true,signal});
+  window.addEventListener('blur',cancel,{signal});
+  const current = () => !signal.aborted && active() && document.activeElement === origin &&
+    !origin.disabled && !document.querySelector('dialog[open]');
   try {
     await client.flush();
-    if (request !== layoutRequest || client !== state.client) return;
-    const file = state.file, source = state.sources[file], selection = editor.getSelection?.();
-    const line = editor.getPosition?.()?.lineNumber;
+    if(!current())return;
+    const source=state.sources[file],selections=editor.getSelections();
+    const selection=selections?.length===1?selections[0]:null;
+    const line=selection?editor.getPosition()?.lineNumber:null;
     const mixed = selection && !selection.isEmpty() && selection.getStartPosition().lineNumber !== selection.getEndPosition().lineNumber;
     const context = {
-      identity: sessionIdentity(state), file, source, sources: clone(state.sources), main: state.project.main,
+      client, generation, origin, identity: sessionIdentity(state), file, source, sources: clone(state.sources), main: state.project.main,
       selection: selection && !selection.isEmpty() ? [model.getOffsetAt(selection.getStartPosition()), model.getOffsetAt(selection.getEndPosition())] : null
     };
     const controls = await invoke('describe_adapters', { file, project: { main: context.main, sources: context.sources } });
-    if (request !== layoutRequest || client !== state.client || file !== state.file) return;
+    if(!current())return;
     if (context.identity !== sessionIdentity(state)) throw new StaleCandidate();
     if (!Array.isArray(controls)) throw Error('Invalid layout controls');
     layoutContext = context; $('controls-list').replaceChildren(); $('controls-message').textContent = '';
     const choice = $('controls-choice'); choice.replaceChildren(); choice.disabled = !controls.length;
     const onCaretLine = mixed ? [] : controls.filter(control => control.line === line);
-    const initial = onCaretLine.length === 1 ? onCaretLine[0] : null;
+    const gridOnLine = onCaretLine.filter(control => control.kind === 'table-grid');
+    const initial = onCaretLine.length === 1 ? onCaretLine[0] :
+      onCaretLine.length === 2 && gridOnLine.length === 1 &&
+      onCaretLine.some(control => control.kind === 'table') ? gridOnLine[0] : null;
     if (controls.length && !initial) {
       const prompt = document.createElement('option'); prompt.value = ''; prompt.textContent = 'Choose a source parameter'; prompt.disabled = true;
       choice.append(prompt);
@@ -358,17 +630,65 @@ async function openLayoutControls() {
       const group = document.createElement('fieldset'), legend = document.createElement('legend');
       legend.textContent = control.label + ' · line ' + control.line; group.append(legend);
       if (control.reason) { const reason = document.createElement('p'); reason.textContent = control.reason; group.append(reason) }
-      for (const parameter of control.parameters) {
-        const row = document.createElement('label'); row.className = 'parameter-row'; const label = document.createElement('span'); label.textContent = parameter.label;
+      if (control.kind === 'float' || control.kind === 'image') {
+        const help = document.createElement('p');
+        help.textContent = control.kind === 'float'
+          ? 'LaTeX chooses the final position. Use h for here, t for top, b for bottom or p for a page of floats. Combine them, for example htbp.'
+          : 'Adding a caption to a standalone image creates a floating figure. Move changes source order. LaTeX chooses the final page position.';
+        group.append(help);
+      }
+      if (control.kind === 'table-grid') {
+        renderTableControls(document, group, control, (key, value) =>
+          applyLayoutControl(context, { control: control.id, key, value, selection: null }));
+      } else if (control.kind === 'table') {
+        const hint = document.createElement('p');
+        hint.textContent = controls.some(other => other.kind === 'table-grid' && other.line === control.line)
+          ? 'Choose Edit table for this line to change cells, rows, columns or captions.'
+          : 'Cell editing supports simple tabular grids up to 8 × 8. Use source editing for larger tables, merged cells, math or custom commands.';
+        group.append(hint);
+      }
+      for (const [index, parameter] of (control.kind === 'table-grid' ? [] : control.parameters).entries()) {
+        if (['figure_earlier', 'figure_later'].includes(parameter.key)) {
+          const move = document.createElement('button');
+          move.type = 'button';
+          move.textContent = parameter.label;
+          move.disabled = !!(control.reason || parameter.reason);
+          move.onclick = () => applyLayoutControl(context, { control: control.id, key: parameter.key, value: '', selection: null });
+          group.append(move);
+          continue;
+        }
+        const row = document.createElement('div');
+        row.className = 'parameter-row';
         const input = document.createElement(parameter.key === 'keepaspectratio' ? 'select' : 'input');
-        if (parameter.key === 'keepaspectratio') for (const value of ['true', 'false']) { const option = document.createElement('option'); option.value = value; option.textContent = value === 'true' ? 'Keep proportions' : 'Allow both dimensions'; input.append(option) }
-        input.value = parameter.value; input.setAttribute('aria-label', control.label + ' ' + parameter.label);
-        const apply = document.createElement('button'); apply.type = 'button'; apply.textContent = 'Apply';
+        input.id = `layout-parameter-${index}`;
+        const label = document.createElement('label');
+        label.htmlFor = input.id;
+        label.textContent = parameter.label;
+        if (parameter.key === 'keepaspectratio') {
+          for (const value of ['true', 'false']) {
+            const option = document.createElement('option');
+            option.value = value;
+            option.textContent = value === 'true' ? 'Keep proportions' : 'Allow both dimensions';
+            input.append(option);
+          }
+        }
+        const parameterName = `${control.label} ${parameter.label}`;
+        input.value = parameter.value;
+        input.setAttribute('aria-label', parameterName);
+        const apply = document.createElement('button');
+        apply.type = 'button';
+        apply.textContent = 'Apply';
+        apply.setAttribute('aria-label', `Apply ${parameterName}`);
         input.disabled = apply.disabled = !!(control.reason || parameter.reason);
         input.title = parameter.reason || (parameter.key === 'break_length' ? 'Enter a number in the existing unit.' :
           parameter.key === 'factor' ? 'Line spacing multiplier between 0.5 and 3.' : 'Examples: 35mm, 2cm, 0.5\\linewidth');
+        if (parameter.key === 'figure_caption') {
+          input.title = 'Enter a single line of plain text. Existing labels stay with the figure.';
+          input.placeholder = 'Enter caption';
+        } else if (parameter.key === 'placement') input.title = 'LaTeX placement preferences, for example htbp';
         apply.onclick = () => applyLayoutControl(context, { control: control.id, key: parameter.key, value: input.value, selection: null });
-        row.append(label, input, apply); group.append(row);
+        row.append(label, input, apply);
+        group.append(row);
       }
       if (control.removable_image) {
         const remove = document.createElement('button');
@@ -377,21 +697,36 @@ async function openLayoutControls() {
         remove.onclick = () => applyLayoutControl(context, { control: control.id, key: 'remove_image_reference', value: '', selection: null });
         group.append(remove);
       }
-      const show = document.createElement('button'); show.type = 'button'; show.textContent = 'Show source'; show.onclick = () => { $('controls-dialog').close(); editor.setPosition({ lineNumber: control.line, column: 1 }); editor.revealLineInCenter(control.line); editor.focus() }; group.append(show);
+      const show = document.createElement('button'); show.type = 'button'; show.textContent = 'Show source';
+      show.onclick = () => {
+        if (layoutContext !== context || !$('controls-dialog').open) return;
+        if (!active() || context.identity !== sessionIdentity(state))
+          return layoutFeedback('The source changed. Reopen Layout controls.');
+        $('controls-dialog').close();
+        editor.setPosition({ lineNumber: control.line, column: 1 });
+        editor.revealLineInCenter(control.line); editor.focus();
+      };
+      group.append(show);
       $('controls-list').append(group);
     };
-    choice.onchange = () => renderControl(controls.find(control => String(control.id) === choice.value));
+    choice.onchange = () => {
+      if (active() && layoutContext === context) renderControl(controls.find(control => String(control.id) === choice.value));
+    };
     choice.value = String(initial?.id ?? ''); renderControl(initial);
     if (!controls.length) $('controls-message').textContent = 'No supported image, table, font or spacing parameters were found in this file.';
     $('controls-style-apply').disabled = !context.selection; $('controls-dialog').showModal();
-  } catch (error) { if (request === layoutRequest && client === state.client) toast(message(error)) }
+  }catch(error){if(current())toast(message(error))}
+  finally{cancel();caretListener.dispose()}
 }
 async function applyLayoutControl(context, edit) {
-  if (!context || context !== layoutContext || context.identity !== sessionIdentity(state))
+  const dialog=$('controls-dialog');
+  if (!dialog.open || !context || context !== layoutContext) return;
+  const current=()=>context&&context===layoutContext&&context.client===state.client&&context.file===state.file&&
+    context.identity===sessionIdentity(state)&&context.generation===homeLauncher.generation;
+  if(!current())
     return layoutFeedback('The source changed. Reopen Layout controls.');
   if (context.applying) return;
   if (!fresh()) return layoutFeedback('Compile the current source before applying a layout change.');
-  const dialog = $('controls-dialog');
   const baselineBuildId = state.result.build_id;
   const request = { sources: context.sources, main: context.main, file: context.file, expected_source: context.source, ...edit };
   context.applying = true;
@@ -399,7 +734,7 @@ async function applyLayoutControl(context, edit) {
   try {
     const plan = await invoke('plan_adapter', { request });
     if (context !== layoutContext || !dialog.open) return;
-    if (context.identity !== sessionIdentity(state)) throw new StaleCandidate();
+    if(!current())throw new StaleCandidate();
     if (sameSources(plan.sources, context.sources)) { layoutFeedback('No change.'); return }
     const { control, selection, key, value } = edit;
     let intent;
@@ -410,12 +745,12 @@ async function applyLayoutControl(context, edit) {
     const accepted = await commitSources(plan.sources, {
       file: context.file,
       operation,
+      ownsTarget: () => layoutContext === context && dialog.open,
       expectedIdentity: context.identity,
       baselineBuildId
     });
     if (context !== layoutContext) return;
     if (accepted) {
-      layoutContext = null;
       dialog.close();
     } else layoutFeedback(state.cancelRequested ? 'Layout change canceled.' : 'The layout change could not be verified. Check Compiler output or revise the value.');
   } catch (error) { if (context === layoutContext) layoutFeedback(message(error)) }
@@ -442,23 +777,68 @@ function showFailure(error) {
 }
 function renderDiagnostics(diagnostics) {
   const client = state.client;
-  $('diagnostics').replaceChildren();
-  for (const d of diagnostics) {
-    const el = document.createElement(d.file ? 'button' : 'p');
-    el.className = 'diagnostic ' + d.severity; el.textContent = (d.file ? d.file + (d.line ? ':' + d.line : '') + ' — ' : '') + d.message;
-    if (d.file) el.onclick = () => navigateProjectSource(client, d.file, d.line || 1);
-    $('diagnostics').append(el);
+  const list = $('diagnostics');
+  const focused = document.activeElement;
+  const children = [...list.children];
+  const focusKey = renderedDiagnosticClient === client && children.includes(focused)
+    ? focused.dataset.diagnosticKey
+    : undefined;
+  renderedDiagnosticClient = client;
+
+  const rows = diagnostics.map(({ severity, file, line, message }) => {
+    const row = document.createElement(file ? 'button' : 'p');
+    row.className = `diagnostic ${severity}`;
+    row.textContent = file ? `${file}${line ? `:${line}` : ''} — ${message}` : message;
+    if (file) {
+      row.type = 'button';
+      row.dataset.diagnosticKey = JSON.stringify([severity, file, line, message]);
+      row.onclick = () => navigateProjectSource(client, file, line || 1);
+    }
+    return row;
+  });
+
+  if (focusKey !== undefined) {
+    const matchesFocus = row => row.dataset.diagnosticKey === focusKey;
+    const index = rows.findIndex(matchesFocus);
+    if (index !== -1 && index === rows.findLastIndex(matchesFocus) &&
+        children.findIndex(matchesFocus) === children.findLastIndex(matchesFocus)) {
+      // Keep the focused node connected so an in-flight source jump keeps its origin.
+      for (const child of children) {
+        if (child !== focused) {
+          child.remove();
+        }
+      }
+      focused.before(...rows.slice(0, index));
+      focused.after(...rows.slice(index + 1));
+      focused.scrollIntoView({ block: 'nearest' });
+      return;
+    }
+    $('log').focus({ preventScroll: true });
   }
+
+  list.replaceChildren(...rows);
 }
 async function navigateProjectSource(client, file, line = null) {
-  if (!client || client !== state.client || state.opening) return;
+  const owns = projectSessions.ownsActivation(), generation = homeLauncher.generation;
+  const active = () => client && owns() && client === state.client && !state.opening &&
+    !state.saving && !state.mutating && !homeLauncher.onHome && generation === homeLauncher.generation;
+  if (!active()) return;
+  const request = {}, origin = document.activeElement;
+  const focus = new AbortController(), {signal} = focus;
+  if (line !== null) origin?.addEventListener('blur', () => focus.abort(), {once:true, signal});
+  sourceNavigation = request;
+  const current = () => sourceNavigation === request && active();
   try {
     await client.flush();
-    if (client !== state.client || state.opening || !Object.hasOwn(state.sources, file)) return;
+    if (!current() || !Object.hasOwn(state.sources, file)) return;
     state.lastHistory = 0; activateSourceFile(file);
-    if (line !== null) { editor.setPosition({ lineNumber: Math.min(line, model.getLineCount()), column: 1 }); editor.focus() }
+    if(line!==null){
+      editor.setPosition({lineNumber:Math.min(line,model.getLineCount()),column:1});
+      if(!signal.aborted&&document.activeElement===origin&&!document.querySelector('dialog[open]'))editor.focus();
+    }
     sendSelection();
-  } catch (error) { if (client === state.client && !state.opening) syncFailed(error) }
+  }catch(error){if(current())syncFailed(error)}
+  finally{focus.abort();if(sourceNavigation===request)sourceNavigation=null}
 }
 async function cancelCompile() {
   preliminary?.clear();
@@ -470,6 +850,8 @@ async function cancelCompile() {
   // Cancel invalidates the Compile request. A composition already bound to
   // the current passage can still settle against the same source and PDF.
   for (const context of inlineSessions) {
+    clearTimeout(context.timer);
+    context.timer = null;
     context.compileAfterComposition = null;
     const selection = context.compositionSelection;
     if (selection?.identity === compositionIdentity && selection.entry === context.entry)
@@ -482,63 +864,49 @@ async function cancelCompile() {
   }
 }
 function renderFiles() {
-  if (!state.project) return;
-  const client = state.client;
-  $('file-list').replaceChildren();
-  for (const name of Object.keys(state.sources).sort()) {
-    const button = document.createElement('button'); button.textContent = name; button.title = name;
+  if (!state.project) {
+    renderedFileClient = null;
+    $('file-list').replaceChildren();
+    $('main-file').replaceChildren();
+    return;
+  }
+  const list=$('file-list'),client=state.client,sameProject=client===renderedFileClient;
+  const focused=list.contains(document.activeElement)?document.activeElement:null;
+  const existing=sameProject?new Map([...list.children].map(button=>[button.dataset.sourceFile,button])):new Map();
+  const buttons=Object.keys(state.sources).sort().map(name=>{
+    let button=existing.get(name);
+    if(!button){
+      button=document.createElement('button');button.type='button';button.textContent=name;button.title=name;
+      button.dataset.sourceFile=name;button.onclick=()=>navigateProjectSource(client,name);
+    }
     button.classList.toggle('active', name === state.file);
-    button.onclick = () => navigateProjectSource(client, name); $('file-list').append(button);
+    if(name===state.file)button.setAttribute('aria-current','true');else button.removeAttribute('aria-current');
+    return button;
+  });
+  renderedFileClient=client;
+  if(buttons.length!==list.children.length||buttons.some((button,index)=>button!==list.children[index])){
+    list.replaceChildren(...buttons);
+    if(sameProject&&focused&&document.activeElement===document.body)
+      (focused.isConnected?focused:$('toggle-files')).focus();
   }
   $('main-file').replaceChildren();
   for (const name of Object.keys(state.sources).filter(n => n.endsWith('.tex'))) {
     const option = document.createElement('option'); option.value = name; option.textContent = name; $('main-file').append(option);
   }
-  $('main-file').value = state.project.main; $('engine').value = state.engine;
+  $('main-file').value=state.project?.main??'';$('engine').value=state.engine;
 }
-function setProjectTabUnsaved(button, unsaved) {
-  const value = String(!!unsaved);
-  if (button.dataset.unsaved === value) return;
-  button.dataset.unsaved = value;
-  const name = button.textContent;
-  button.setAttribute('aria-label', unsaved ? name + ', unsaved changes' : name);
+function captureProjectTransitionFocus({last=false}={}){
+  const focused=document.activeElement;
+  return focused?.closest(last?'#workspace-editor,#workspace-toolbar,#log-panel':
+    '#preview-scroll,#object-selection,#file-list,#log-panel,#home-page,#editor-tab')?focused:null;
 }
-function renderProjectTabs() {
-  const strip = $('project-tabs');
-  const focused = document.activeElement?.dataset;
-  const items = [];
-  let restoreFocus = null;
-  activeProjectTabButton = null;
-  for (const session of projectSessions.items.values()) {
-    const { project } = session, group = document.createElement('div');
-    group.className = 'project-tab';
-    const label = document.createElement('button');
-    label.type = 'button'; label.textContent = project.name; label.title = project.name;
-    label.dataset.projectTab = project.id;
-    const active = projectSessions.active === session;
-    label.setAttribute('aria-pressed', String(!homeLauncher.onHome && active));
-    if (active) activeProjectTabButton = label;
-    const snapshot = active ? state : session.snapshot;
-    const inlinePending = active ? hasInlineDrafts() : session.presentation?.inline?.dirty;
-    setProjectTabUnsaved(label, inlinePending || snapshot && dirty(snapshot));
-    label.onclick = () => switchProjectTab(project.id);
-    const close = document.createElement('button');
-    close.type = 'button'; close.className = 'project-tab-close'; close.textContent = '×';
-    close.setAttribute('aria-label', 'Close ' + project.name);
-    close.dataset.projectTabClose = project.id;
-    close.onclick = async () => {
-      const hadFocus = document.activeElement === close;
-      if (await closeProjectTab(project.id) && hadFocus && document.activeElement === document.body) {
-        const target = homeLauncher.onHome ? $('home-tab') : strip.querySelector('[aria-pressed="true"]');
-        target?.focus({ preventScroll: true });
-      }
-    };
-    if (focused?.projectTab === project.id) restoreFocus = label;
-    if (focused?.projectTabClose === project.id) restoreFocus = close;
-    group.append(label, close); items.push(group);
-  }
-  strip.replaceChildren(...items);
-  restoreFocus?.focus({ preventScroll: true });
+function settleProjectTransitionFocus(origin){
+  if(!origin)return;
+  const current=document.activeElement;
+  // Canvas cleanup can already have moved an outgoing frame or inspector to the scroller.
+  if(current===origin||current===document.body||current===surfaceElements.scroller&&
+      (surfaceElements.scroller.contains(origin)||$('object-selection').contains(origin)||!origin.isConnected))
+    projectTabs.focusDestination().focus();
 }
 function parkInlineDrafts() {
   clearPdfTextRange();
@@ -552,6 +920,7 @@ function parkInlineDrafts() {
     clearTimeout(context.timer); context.timer = null;
     const input = context.surface.element;
     if(document.activeElement===input)surfaceElements.scroller.focus({preventScroll:true});
+    input.contentEditable = 'false';
     if (input.id === 'inline-text') {
       // Leave the shared input template available for the next project.
       const template = input.cloneNode(false);
@@ -563,8 +932,11 @@ function parkInlineDrafts() {
     }
     fragment.append(input);
   }
-  const parked={contexts:inlineSessions,current:inlineSessions.has(current)?current:null,
-    dirty:inlineSessions.size>0,fragment,view:state.view};
+  const parked = {
+    contexts: inlineSessions, current: inlineSessions.has(current) ? current : null,
+    dirty: inlineSessions.size > 0, fragment, view: state.view,
+    client: state.client, epoch: state.buildEpoch
+  };
   inlineSessions = new Set(); inlineEditContext = null;
   return parked;
 }
@@ -575,7 +947,19 @@ function restoreInlineDrafts(parked) {
   surfaceElements.scroller.append(parked.fragment);
   inlineEditContext=parked.current||[...inlineSessions].at(-1)||null;
   for (const context of inlineSessions) {
-    const page=parked.view===state.view&&state.view?.pages.find(page=>page.number===context.entry.page);
+    if (context.surface.unmapped) {
+      continue;
+    }
+    // Parking changes the epoch to invalidate asynchronous work. A queued
+    // cut or deletion is a draft, tied to the original source and PDF.
+    const pending = context.pendingAdjacentDelete;
+    if (pending && parked.client === state.client && parked.view === state.view &&
+        pending.view === state.view && pending.buildId === state.result?.build_id &&
+        pending.identity === sessionIdentity({ ...state, buildEpoch: parked.epoch })) {
+      pending.identity = sessionIdentity(state);
+    }
+    const pageNumber = context.surface.page?.number ?? context.entry.page;
+    const page = parked.view === state.view && state.view?.pages.find(page => page.number === pageNumber);
     if (page) context.surface.position(page, context.entry, state.view.scale, surfaceElements.scroller);
     if(page&&!closingTabs&&inlineDirty(context)&&!context.error)queueInlineEdit(context);
   }
@@ -584,16 +968,36 @@ function restoreInlineDrafts(parked) {
   editorReadOnly();
 }
 
+function endWorkspaceInput() {
+  pdfModeRequest?.abort();
+  pdfKeyboardEntry?.abort();
+  keyboardPdfReturn = null;
+  sourceNavigation = null;
+  pdfSourceJump?.abort();
+  pdfHistorySelection?.controller.abort();
+  pdfHistorySelection = null;
+  layoutRequest++;
+  layoutContext = null;
+  if ($('controls-dialog').open) $('controls-dialog').close();
+  if (state.dialog) closeTextEditor(false);
+  clearPdfTextRange();
+  canvas.clear();
+  sourceHighlight.clear();
+}
+
 function parkCurrentProject() {
   if (!state.project) return;
+  endWorkspaceInput();
   const inline = parkInlineDrafts();
-  const searchState = pdfSearch.suspend(); canvas.clear(); canvas.unbindPages();
+  const searchState = pdfSearch.suspend();
+  canvas.bind(null);
   const display = {
     editor: editor.saveViewState(), inline,
     pdf: state.view ? parkPDFView(state.view, surfaceElements) : null,
     banner: $('banner').textContent, bannerHidden: $('banner').classList.contains('hidden'),
     log: $('log').textContent, logHidden: $('log-panel').classList.contains('hidden'),
     search: $('pdf-query').value, searchState, error: null,
+    saveCopy: !$('save-copy').classList.contains('hidden'),
   };
   preliminary?.clear(); pdfNavigation.cancelZoom();
   clearTimeout(state.compileTimer);
@@ -617,6 +1021,7 @@ function restoreProjectTab(id) {
   $('pdf-query').value = display.search;
   setupHelp.update(display.error); renderDiagnostics(display.error?.diagnostics || state.result?.diagnostics || []);
   renderSaveRecoveries();
+  $('save-copy').classList.toggle('hidden', !display.saveCopy);
   syncEditor(); editor.restoreViewState(display.editor); setMode(state.mode);
   if (state.view) {
     state.view.mode = state.mode;
@@ -644,13 +1049,21 @@ function resumeProjectCompile() {
 
 async function switchProjectTab(id, { duringClose = false, schedule = true } = {}) {
   if (closingTabs && !duringClose) return false;
-  if (projectSessions.active?.project.id === id) { homeLauncher.showEditor(); return true }
+  if (projectSessions.active?.project.id === id) {
+    if (homeLauncher.onHome || duringClose) {
+      const focus = homeLauncher.onHome ? captureProjectTransitionFocus() : null;
+      homeLauncher.showEditor();
+      settleProjectTransitionFocus(focus);
+    }
+    return true;
+  }
   if (!canSwitchTabs()) return toast('Wait for the current project operation to finish.');
   state.opening = true; editorReadOnly(); updateControls();
   try {
     await state.client?.flush();
     if (!projectSessions.items.has(id)) return false;
-    parkCurrentProject(); restoreProjectTab(id);
+    const focus=captureProjectTransitionFocus();
+    parkCurrentProject();restoreProjectTab(id);settleProjectTransitionFocus(focus);
   } catch (error) { toast(message(error)); return false }
   finally { state.opening = false; editorReadOnly(); updateControls() }
   sendSelection(); if (schedule) resumeProjectCompile();
@@ -679,14 +1092,20 @@ async function openProject(path = null, supplied = null, { compileOnOpen = false
       if (!Object.hasOwn(workspace?.sources ?? {}, project.main)) {
         throw new MovedOpenProjectSource('Close the open tab for this folder before opening the moved source file.');
       }
+      const focus=duplicate!==projectSessions.active||homeLauncher.onHome?captureProjectTransitionFocus():null;
       if (duplicate === projectSessions.active) homeLauncher.showEditor();
       else { parkCurrentProject(); restoreProjectTab(duplicate.project.id) }
       if (!inlineEditContext && Object.hasOwn(state.sources, project.main)) activateSourceFile(project.main);
+      settleProjectTransitionFocus(focus);
       reused = true;
       return true;
     }
     const snapshot = await invoke('document_snapshot', { projectId: project.id });
-    client = new DocumentClient(invoke, project.id, snapshot, { changed: next => { if (state.client === client) acceptDocument(next) }, failed: syncFailed });
+    client = new DocumentClient(invoke, project.id, snapshot, {
+      changed: next => { if (projectSessions.active?.client === client) acceptDocument(next) },
+      failed: error => { if (projectSessions.active?.client === client) syncFailed(error) }
+    });
+    const focus=captureProjectTransitionFocus();
     if (replaced) for (const context of inlineSessions) closeInlineEdit(context);
     parkCurrentProject();
     const retired = replaced ? projectSessions.forget(replaced.project.id) : null;
@@ -709,6 +1128,8 @@ async function openProject(path = null, supplied = null, { compileOnOpen = false
     $('banner').classList.add('hidden'); setCompilerOutput(false); $('log').textContent = '';
     renderDiagnostics([]);
     syncEditor(); status(); updateControls();
+    $('save-copy').classList.add('hidden');
+    settleProjectTransitionFocus(focus);
     if (retired) await disposeRetiredProject(retired);
     renderSaveRecoveries();
     await typingRecovery?.refresh();
@@ -744,38 +1165,102 @@ async function openProject(path = null, supplied = null, { compileOnOpen = false
   }
   await compile('auto');
 }
+async function saveActiveProject(owns) {
+  const generation = homeLauncher.generation;
+  const visible = () => owns() && generation === homeLauncher.generation;
+  if (waitingSave?.visible()) return;
+
+  // Keep the intent on the tab activation. The original input element
+  // can disappear while a split or join is being published.
+  const request = {
+    visible,
+    label: hasInlineDrafts() ? 'Save queued for PDF edits' : 'Preparing to save…'
+  };
+  waitingSave = request;
+  let acknowledged = false;
+  const progress = phase => {
+    if (waitingSave !== request || !visible()) return;
+    if (phase === 'saved') {
+      acknowledged = true;
+      request.label = '';
+    } else if (phase === 'writing') {
+      request.label = 'Saving project…';
+      status();
+    } else if (phase === 'failed') {
+      request.label = 'Save not confirmed';
+      status();
+    }
+  };
+  try {
+    status();
+    return await saveProject(progress, () => waitingSave === request && visible() && commands.can('save'));
+  } finally {
+    if (waitingSave === request) {
+      if (visible() && !acknowledged) progress('failed');
+      waitingSave = null;
+      if (owns() && (acknowledged || !visible())) status();
+    }
+  }
+}
+
 function saveWorkspace() {
   const { client, project } = state;
+  const owns = projectSessions.ownsActivation();
   const generation = homeLauncher.generation;
   return {
     client,
     project,
-    current: () => state.client === client && state.project === project && homeLauncher.generation === generation,
+    current: () => owns() && state.client === client && state.project === project && homeLauncher.generation === generation,
   };
 }
 
-function saveProject() {
+function saveProject(progress = null, admitted = () => true) {
   const trace = diagnostics.begin('save-project');
-  if (!trace) return saveProjectSources();
-  return saveProjectSources(trace).catch(error => {
+  const saving = saveProjectSources(progress, admitted, trace);
+  if (!trace) return saving;
+  return saving.catch(error => {
     trace.finish(performanceOutcome(error));
     throw error;
   }).finally(() => trace.finish('refused'));
 }
 
-async function saveProjectSources(trace) {
+async function saveProjectSources(progress, admitted, trace) {
   const { client, project, current } = saveWorkspace();
-  const canStart = () => client && project && current() &&
-    !state.saving && !state.opening && !state.mutating && !state.composing;
-  if (!canStart()) return;
-  if (inlineEditContext && !await finishInlineEdit({ verify: true, keepFocus: true })) return;
-  if (!canStart()) return;
+  const epoch = state.buildEpoch;
+  const ownsRequest = () => client && project && current() && state.buildEpoch === epoch &&
+    !state.saving && !state.opening && !state.composing && admitted();
+  // A split or join can retire the active host before releasing the mutation
+  // lock. Wait for its transaction and look up the remaining passages again.
+  while (true) {
+    if (!ownsRequest()) return;
+    if (inlineTransaction) {
+      if (!await inlineTransaction) return;
+      continue;
+    }
+    if (state.mutating) return;
+    if (!inlineEditContext && !inlineSessions.size) break;
+    if (!await finishInlineEdit({ verify: true, keepFocus: true, current: ownsRequest })) return;
+    // A focused passage may have received input while a sibling verified.
+    if (!hasInlineDrafts()) break;
+  }
+  if (!ownsRequest() || state.mutating) return;
   if (state.busy) return toast('Wait for the current compilation before saving.');
-  state.saving = true; editorReadOnly(); updateControls();
+  // Keep composition and input live. Drafts typed during the native write
+  // remain unsaved and resume automatic verification after the lock clears.
+  const focused = inlineEditContext;
+  if (focused) focused.saving = true;
+  state.saving = true;
+  editorReadOnly();
+  updateControls();
   try {
     await client.flush();
     trace?.mark('sync-flushed');
-    if (!current()) return;
+    if (!current() || state.buildEpoch !== epoch) return;
+    if (hasInlineDrafts()) {
+      toast('The PDF text changed before saving. Choose Save again.');
+      return;
+    }
+    progress?.('writing');
     const saved = await client.save();
     trace?.mark('native-saved');
     trace?.finish('saved');
@@ -784,17 +1269,30 @@ async function saveProjectSources(trace) {
     state.savedProfile = { main: saved.main, engine: saved.engine };
     state.restoredDirty = false;
     project.draft_warning = null;
+    progress?.('saved');
     status();
-    if (current()) toast('Project source saved.');
+    if (current()) {
+      toast(hasInlineDrafts() ? 'Project source saved. Newer PDF edits are still unsaved.' : 'Project source saved.');
+    }
+    return true;
   } catch (error) {
     trace?.finish(performanceOutcome(error));
+    progress?.('failed');
     if (current()) {
       toast(message(error));
       $('save-copy').classList.remove('hidden');
       await refreshSaveRecoveries({ client, project, owns: current }).catch(() => {});
     }
   } finally {
-    state.saving = false; editorReadOnly(); updateControls();
+    state.saving = false;
+    editorReadOnly();
+    updateControls();
+    if (focused) {
+      focused.saving = false;
+      if (inlineSessions.has(focused) && !focused.composing && inlineDirty(focused)) {
+        queueInlineEdit(focused);
+      }
+    }
   }
 }
 async function saveProjectCopy() {
@@ -874,7 +1372,7 @@ function closeSaveRecovery({ reopened = false } = {}) {
   dialog.close();
   if (restoreFocus && document.activeElement === document.body &&
       !document.querySelector('dialog[open]')) {
-    activeProjectTabButton?.focus({ preventScroll: true });
+    projectTabs.focusActive();
   }
 }
 async function showSaveRecovery({fromOpen=false}={}){
@@ -964,10 +1462,10 @@ async function discardSaveRecovery() {
   finally { state.saving = false; editorReadOnly(); updateControls() }
 }
 const selectionProofs = new WeakMap();
-async function resolveSourceSelection({ buildId, page, points, hits, trace = null }) {
+async function resolveSourceSelection({ buildId, page, points, hits, trace = null, owns = () => true }) {
   if (!fresh() || buildId !== state.result.build_id) throw new StaleCandidate();
   const identity = sessionIdentity(state), baseline = state.view, scale = baseline.scale, dpr = globalThis.devicePixelRatio || 1, client = state.client, seen = new Set();
-  const assertCurrent = () => { if (sessionIdentity(state) !== identity || state.view !== baseline || baseline.scale !== scale || (globalThis.devicePixelRatio || 1) !== dpr || state.previewZooming) throw new StaleCandidate() };
+  const assertCurrent = () => { if (!owns() || sessionIdentity(state) !== identity || state.view !== baseline || baseline.scale !== scale || (globalThis.devicePixelRatio || 1) !== dpr || state.previewZooming) throw new StaleCandidate() };
   const variants = [points, ...[0.5, 0.85].map(fraction => hits.map(h => ({ x: h.x + h.width * fraction, y: h.baseline - h.height * 0.35 })))];
   state.busy = true; state.cancelRequested = false; clearTimeout(state.compileTimer); updateControls();
   try {
@@ -1002,7 +1500,7 @@ async function resolveSourceSelection({ buildId, page, points, hits, trace = nul
         const candidate = await client.prepare(plan.sources, buildId); token = candidate.token;
         trace?.mark('native-prepared');
         const staged = await stageCandidate({
-          revision: candidate.revision, identity, getIdentity: () => sessionIdentity(state),
+          revision: candidate.revision, identity, getIdentity: () => owns() ? sessionIdentity(state) : null,
           compile: () => client.compile(token), prepare: result => preparePDFView(pdfViewLibrary, result, { width: $('preview-scroll').clientWidth, zoom: baseline.scale, mode: state.mode }),
           requireVerified: true, verify: result => client.verify(result.build_id), trace
         });
@@ -1150,6 +1648,9 @@ function publishPrepared(prepared, result, { preserveAnchor = false } = {}) {
   prepared.result = { ...result, pdf: [] }; prepared.mode = state.mode;
   let binding = false;
   try {
+    // Page controls belong to the outgoing build. Do not infer a matching
+    // line or frame from text, geometry or object IDs in a different view.
+    if(surfaceElements.pages.contains(document.activeElement))scroller.focus({preventScroll:true});
     publishPDFView(prepared, surfaceElements, { preserveAnchor });
     binding = true;
     canvas.bind(prepared);
@@ -1204,6 +1705,15 @@ function publishParkedPreview(session, target, prepared, result) {
 }
 
 async function compile(reason = 'manual') {
+  const selectionAbort = new AbortController();
+  try {
+    return await compilePreview(reason, selectionAbort);
+  } finally {
+    selectionAbort.abort();
+  }
+}
+
+async function compilePreview(reason, selectionAbort) {
   if (closingTabs || !state.project) return; clearTimeout(state.compileTimer);
   if (state.saving || state.opening || state.mutating) return;
   if (state.composing) {
@@ -1214,7 +1724,7 @@ async function compile(reason = 'manual') {
   if (reason === 'manual' && !state.busy && state.pending === 'manual') {
     state.pending = false; updateControls();
   }
-  let selection = null, focusAfterClose;
+  let selection=null;
   let recoveringDrafts = [];
   if (inlineEditContext) {
     if (reason !== 'manual') return;
@@ -1232,10 +1742,12 @@ async function compile(reason = 'manual') {
       }
     } else {
       selection = capturePdfSelection();
-      const originalFocus = document.activeElement;
       for (const context of inlineSessions) closeInlineEdit(context);
-      if (selection && document.activeElement === originalFocus) originalFocus.blur();
-      focusAfterClose = document.activeElement;
+      if (selection && document.activeElement === surfaceElements.scroller) {
+        watchPdfFocusReturn(selectionAbort);
+      } else {
+        selection = null;
+      }
     }
   }
   if (!state.compileApproved && reason !== 'manual') return;
@@ -1251,20 +1763,6 @@ async function compile(reason = 'manual') {
   const ownsDrafts = () => recovering ? canRefreshInlineDrafts(recoveringDrafts) : !inlineEditContext;
   const recoveringComposition = () => recoveringDrafts.find(context => inlineSessions.has(context) && context.composing);
   const trace = diagnostics.begin(reason === 'manual' ? 'compile-manual' : 'compile-auto');
-  const selectionAbort = new AbortController();
-  if (selection) {
-    const cancel = () => selectionAbort.abort(), signal = selectionAbort.signal;
-    if (document.activeElement !== focusAfterClose || selection.view !== state.view) cancel();
-    else {
-      document.addEventListener('pointerdown', cancel, { capture: true, signal });
-      document.addEventListener('wheel', cancel, { capture: true, passive: true, signal });
-      document.addEventListener('keydown', cancel, { capture: true, signal });
-      document.addEventListener('focusin', event => { if (event.target !== focusAfterClose) cancel() }, { signal });
-      window.addEventListener('blur', cancel, { signal });
-    }
-  }
-  let session = null;
-  try {
     try { await client.flush(); trace?.mark('sync-flushed') } catch (error) {
       if (!ownsStartup()) {
         trace?.finish('superseded');
@@ -1287,12 +1785,15 @@ async function compile(reason = 'manual') {
       trace?.finish('superseded'); return;
     }
     if (state.busy) { trace?.finish('superseded'); if (reason === 'manual' || !state.pending) state.pending = reason; return }
-    const active = projectSessions.active;
-    if (!active || active.client !== client) { trace?.finish('superseded'); return }
-    session = active;
-  } finally {
-    if (!session) selectionAbort.abort();
+  const session = projectSessions.active;
+  if (!session || session.client !== client) {
+    trace?.finish('superseded');
+    return;
   }
+  if (selection && selection.view !== state.view) {
+    selectionAbort.abort();
+  }
+
   const revision = state.revision, sources = { ...state.sources };
   const history = pdfHistorySelection;
   const historySelection = history?.client === client && history.identity === sessionIdentity(state) &&
@@ -1406,7 +1907,8 @@ async function compile(reason = 'manual') {
           preliminary?.clear(); finishJob();
           if (selection && published && state.view === published && !job.cancelled && !selectionAbort.signal.aborted &&
             state.client === client && state.buildEpoch === epoch && state.revision === revision &&
-            document.activeElement === focusAfterClose && !inlineEditContext && fresh())
+              state.mode==='inline'&&!homeLauncher.onHome&&document.activeElement===surfaceElements.scroller&&
+              !inlineEditContext&&fresh())
             restorePdfSelection(selection);
           if (published === state.view && fresh()) void restorePdfHistorySelection();
           else if (pdfHistorySelection?.client === client && pdfHistorySelection.identity === sessionIdentity(state)) {
@@ -1414,7 +1916,7 @@ async function compile(reason = 'manual') {
             pdfHistorySelection = null;
           }
         } else if (destination) destination.busy = false;
-      } finally { selectionAbort.abort(); settled() }
+      }finally{settled()}
     }
   }
 }
@@ -1445,9 +1947,11 @@ async function commitSources(
     historySelection,
     historyDestination = null,
     historyCaret = null,
+    ownsTarget = () => true,
+    documentOrder = null,
   } = {},
 ) {
-  if (!fresh() || sessionIdentity(state) !== expectedIdentity || state.result.build_id !== baselineBuildId) {
+  if (!ownsTarget() || !fresh() || sessionIdentity(state) !== expectedIdentity || state.result.build_id !== baselineBuildId) {
     return toast('The source or PDF changed. Start the edit again from the latest preview.');
   }
   const client = state.client, baseRevision = client.snapshot.revision;
@@ -1455,7 +1959,8 @@ async function commitSources(
   const compositionEpoch = sourceCompositionEpoch;
   // A source composition can begin before Monaco reports changed bytes.
   // A native source write can also be pending before its revision is published.
-  const getIdentity = () => state.client === client && !state.opening && !state.composing &&
+  const getIdentity = () => ownsTarget() && (!documentOrder || documentOrder.current()) &&
+    state.client === client && !state.opening && !state.composing &&
     sourceCompositionEpoch === compositionEpoch && !client.pending && !client.error && !client.unresolvedSourceIntent &&
     client.snapshot.revision === baseRevision && state.result?.build_id === baselineBuildId ?
     sessionIdentity(state) : null;
@@ -1503,6 +2008,13 @@ async function commitSources(
     rememberCommittedCaret(snapshot);
     trace?.mark('native-committed');
     state.file = file; state.lastHistory = 0; syncEditor();
+    if (documentOrder && snapshot.selection?.file === file) {
+      documentOrder.selection = snapshot.selection;
+      const anchor = model.getPositionAt(snapshot.selection.anchor);
+      const head = model.getPositionAt(snapshot.selection.head);
+      editor.setSelection(new monaco.Selection(anchor.lineNumber, anchor.column, head.lineNumber, head.column));
+      editor.revealPositionInCenter(head);
+    }
     publishPrepared(prepared, candidate.result, { preserveAnchor: inlinePublicationKinds.has(policy?.kind) }); prepared = null;
     trace?.mark('published');
     return true;
@@ -1539,7 +2051,9 @@ async function commitSources(
       trace?.finish(performanceOutcome(failure)); showFailure(failure);
       throw failure;
     }
-    trace?.finish(performanceOutcome(error)); showFailure(error); return false;
+    trace?.finish(performanceOutcome(error));
+    if (ownsTarget()) showFailure(error);
+    return false;
   }
   finally {
     try {
@@ -1556,16 +2070,39 @@ async function commitSources(
     }
   }
 }
-async function textOperation(selection,{dx,dy,content,literalEdits,spacingEdits,plain=false,detach=false,inlinePolicy=null,inlineFormat=null,historySelection,historyDestination=null,historyCaret=null}={},trace=diagnostics.begin('text-edit')){
+function isPositionedSelectionFrame(element, selection) {
+  return selection?.kind === 'object' && element?.matches?.('.text-object-frame[data-object]') &&
+    element.dataset.object === selection.id;
+}
+
+async function textOperation(selection, {
+  dx, dy, content, literalEdits, spacingEdits, plain = false, detach = false,
+  inlinePolicy = null, inlineFormat = null, historySelection, historyDestination = null, historyCaret = null,
+  returnFrameFocus = false,
+} = {}, trace = diagnostics.begin('text-edit')) {
+  const ownsTarget = inlinePolicy ? () => true : () => canvas.selection === selection && !homeLauncher.onHome;
+  if (!selection || !ownsTarget()) { trace?.finish('stale'); return false }
   if (!fresh()) { trace?.finish('refused'); return toast('Compile the current source before changing the canvas.') }
   if (selection.kind === 'source' && state.sources[selection.file] !== selection.expected_source) { trace?.finish('stale'); return toast('That source selection changed. Select it again.') }
   const identity = sessionIdentity(state);
   const baselineBuildId = state.result.build_id;
   const id = selection.kind === 'object' ? selection.id : 'text-' + crypto.randomUUID().slice(0, 8);
+  const { client, mode } = state;
   if ((literalEdits || spacingEdits) && !literalEdits?.length && !spacingEdits?.length) { trace?.finish('refused'); return true }
   const isEdit = content !== undefined || literalEdits !== undefined || spacingEdits !== undefined || inlineFormat !== null;
   const direct = selection.kind === 'source';
   const action = inlinePolicy?.kind === 'inline-continuation' ? 'insert_inline_continuation' : inlinePolicy?.exactReplacement ? 'replace_plain_range' : inlinePolicy?.kind === 'inline-paragraph-split' ? 'split_plain_paragraph' : inlinePolicy?.exactDelete ? 'delete_plain_range' : inlinePolicy?.kind === 'inline-list-split' ? 'split_bullet_item' : inlinePolicy?.kind === 'inline-list-join' ? 'join_bullet_items' : inlinePolicy?.kind === 'inline-soft-break' ? 'insert_inline_soft_break' : inlinePolicy ? 'edit_plain_flow' : detach ? 'detach' : direct ? (isEdit ? 'replace_source' : 'move_source') : isEdit ? 'edit' : 'move';
+  const focus = inlinePolicy ? null : captureSelectionFocus();
+  const ownsActivation = projectSessions.ownsActivation();
+  const { scroller } = surfaceElements;
+  const departure = document.activeElement;
+  const ownsFrameFocus = !direct && !detach &&
+    (isPositionedSelectionFrame(departure, selection) || (returnFrameFocus && departure === scroller));
+  const focusReturn = ownsFrameFocus ? new AbortController() : null;
+  if (focusReturn) {
+    watchPdfFocusReturn(focusReturn, departure === scroller ? null : departure);
+  }
+
   let accepted = false;
   try {
     const request = {
@@ -1582,6 +2119,7 @@ async function textOperation(selection,{dx,dy,content,literalEdits,spacingEdits,
     };
     const plan = await invoke('plan_text_object', { request });
     trace?.mark('planned');
+    if (!ownsTarget()) { trace?.finish('stale'); return false }
     if (!fresh() || sessionIdentity(state) !== identity || state.result.build_id !== baselineBuildId) {
       trace?.finish('stale');
       return toast('The source or PDF changed. Select the text again.');
@@ -1655,10 +2193,15 @@ async function textOperation(selection,{dx,dy,content,literalEdits,spacingEdits,
     }
     const ok = await commitSources(plan.sources, {
       file: plan.file, expectedIdentity: identity, baselineBuildId,
-      operation, trace, policy, historySelection, historyDestination, historyCaret
+      operation, trace, policy, historySelection, historyDestination, historyCaret, ownsTarget
     });
     accepted = !!ok;
-    if (ok && !detach && !direct) canvas.selectObject(id, { record: false });
+    const returnToFrame = focusReturn && !focusReturn.signal.aborted && document.activeElement === scroller;
+    if (ok && ownsActivation() && client === state.client && mode === state.mode && mode === 'select' &&
+        !homeLauncher.onHome && (focus?.current() || returnToFrame)) {
+      const restored = !detach && !direct && canvas.selectObject(id, { record: false, focus: !!returnToFrame });
+      if (!returnToFrame) focus.restore(restored);
+    }
     const view = state.view; trace?.finish(ok ? 'published' : 'refused', { paint: !!ok && !view.lazy, isCurrent: () => state.view === view && fresh() });
     return ok;
   } catch (error) {
@@ -1669,18 +2212,122 @@ async function textOperation(selection,{dx,dy,content,literalEdits,spacingEdits,
     }
     trace?.finish(performanceOutcome(error));
     if (inlinePolicy && (error instanceof CommittedPresentationFailure || error instanceof CommitStatusUnknown)) throw error;
+    if (!inlinePolicy && !accepted && !ownsTarget()) return false;
     toast(message(error)); return false;
+  } finally {
+    if (!accepted && focus && ownsTarget() && canvas.can('edit', selection)) focus.restore(selection);
+    focus?.dispose();
+    focusReturn?.abort();
   }
 }
+
+function captureSelectionFocus() {
+  const focus = canvas.watchFocus();
+  const origin = document.activeElement;
+  const control = origin?.closest?.('#object-selection') ? origin.id : null;
+  const fromFrame = origin?.classList?.contains('text-object-frame');
+  return {
+    current: focus.current,
+    dispose: focus.dispose,
+    restore(selection) {
+      if (!focus.current() || (!control && !fromFrame)) return;
+      if (selection && control && !$(control).disabled) $(control).focus({preventScroll:true});
+      else if (selection) canvas.focusSelection(selection);
+      else surfaceElements.scroller.focus({preventScroll:true});
+    }
+  };
+}
+
+function canReorderDocument() {
+  return !homeLauncher.onHome && !closingTabs && fresh() && !hasInlineDrafts() && !!state.view && !inlineTransaction;
+}
+
+function sourceOrderSelection() {
+  const selections = editor.getSelections();
+  if (selections?.length !== 1) return null;
+  const [range] = selections;
+  return {
+    file: state.file,
+    anchor: model.getOffsetAt({ lineNumber: range.selectionStartLineNumber, column: range.selectionStartColumn }),
+    head: model.getOffsetAt({ lineNumber: range.positionLineNumber, column: range.positionColumn })
+  };
+}
+
+async function reorderDocumentUnit(earlier, context = null) {
+  if (!canReorderDocument() || (!context && inlineEditContext)) return toast('Finish editing and compile the document before changing its order.');
+  if (context && (context !== inlineEditContext || !hasCurrentPdfCaret() ||
+      context.surface.element !== document.activeElement || context.entry.repeatedText || pdfTextRange)) {
+    return toast('Select text within one mapped passage or use the source editor.');
+  }
+  const selection = context ? pdfSourceSelection(context.entry, context.surface.selection) : sourceOrderSelection();
+  if (!selection || !selection.file.endsWith('.tex')) return toast('Choose a single paragraph or list item.');
+  const { file, anchor, head } = selection;
+  const { client, view, mode } = state;
+  const identity = sessionIdentity(state), baselineBuildId = state.result.build_id;
+  const generation = homeLauncher.generation;
+  const request = {
+    sources: clone(state.sources), main: state.project.main, file,
+    action: 'reorder_paragraph', id: 'reorder-' + crypto.randomUUID().slice(0, 8),
+    selection: [Math.min(anchor, head), Math.max(anchor, head)], before_neighbor: earlier
+  };
+  const historyCaret = context && capturePdfHistoryCaret(context);
+  if (context) {
+    closeInlineEdit(context);
+    surfaceElements.scroller.focus({ preventScroll: true });
+  }
+  const controller = new AbortController(), { signal } = controller;
+  const cancel = () => controller.abort();
+  for (const type of ['pointerdown', 'keydown', 'wheel']) {
+    document.addEventListener(type, cancel, { capture: true, passive: true, signal });
+  }
+  window.addEventListener('blur', cancel, { signal });
+  const active = () => !signal.aborted && client === state.client && generation === homeLauncher.generation &&
+    mode === state.mode && !homeLauncher.onHome;
+  const documentOrder = {
+    current: () => active() && view === state.view && identity === sessionIdentity(state) &&
+      !hasInlineDrafts() && (context ? document.activeElement === surfaceElements.scroller :
+        samePdfHistorySelection(selection, sourceOrderSelection()))
+  };
+  try {
+    const plan = await invoke('plan_text_object', { request });
+    if (!documentOrder.current() || !fresh()) return;
+    const accepted = await commitSources(plan.sources, {
+      file, operation: { kind: 'text', request }, expectedIdentity: identity,
+      baselineBuildId, historySelection: selection, historyCaret, documentOrder
+    });
+    if (!accepted || !active()) return;
+    toast(earlier ? 'Moved earlier in the document.' : 'Moved later in the document.');
+  } catch (error) {
+    if (active()) toast(message(error));
+  } finally {
+    if (context && active() && fresh() && document.activeElement === surfaceElements.scroller &&
+        (documentOrder.selection || documentOrder.current())) {
+      const source = documentOrder.selection || selection;
+      if (literalPdfHistoryRange(state.view.inlineIndex, source)) {
+        pdfHistorySelection?.controller.abort();
+        pdfHistorySelection = { controller, client, source, identity: sessionIdentity(state), focus: document.activeElement };
+        await restorePdfHistorySelection();
+      } else if (documentOrder.selection) {
+        editor.focus();
+        toast('The selection moved in source. Its PDF position could not be confirmed.');
+      }
+    }
+    controller.abort();
+  }
+}
+
 async function reorderText(selection, { line, before, wholeParagraph = false }) {
-  if (!fresh() || selection.expected_source !== state.sources[selection.file]) return toast('Compile the current source and select the paragraph again.');
+  const ownsTarget = () => canvas.selection === selection && !homeLauncher.onHome;
+  if (!ownsTarget() || !fresh() || selection.expected_source !== state.sources[selection.file]) return toast('Compile the current source and select the paragraph again.');
   const identity = sessionIdentity(state), buildId = state.result.build_id;
+  const focus = captureSelectionFocus();
+  const owns = projectSessions.ownsActivation();
   try {
     const neighbor = await resolveSourceSelection({
-      buildId, page: selection.page, hits: [line],
+      buildId, page: selection.page, hits: [line], owns: ownsTarget,
       points: [{ x: line.x + Math.min(line.width / 2, 15), y: line.baseline - line.height * .35 }]
     });
-    if (!fresh() || identity !== sessionIdentity(state) || state.result.build_id !== buildId) throw new StaleCandidate();
+    if (!ownsTarget() || !fresh() || identity !== sessionIdentity(state) || state.result.build_id !== buildId) throw new StaleCandidate();
     const edge = before ? neighbor.proof.lines[0] : neighbor.proof.lines.at(-1);
     if (neighbor.kind !== 'paragraph' || neighbor.file !== selection.file || (!wholeParagraph && edge !== line)) {
       return toast('Reorder needs a drop at the edge of a neighboring paragraph in the same source file.');
@@ -1697,14 +2344,21 @@ async function reorderText(selection, { line, before, wholeParagraph = false }) 
       kind: 'reorder_paragraph', file: request.file, selection: request.selection, expected: request.expected,
       neighbor: request.neighbor, expected_neighbor: neighbor.content, before_neighbor: request.before_neighbor
     };
-    await commitSources(plan.sources, {
+    if (!ownsTarget()) return;
+    const accepted = await commitSources(plan.sources, {
       file: plan.file,
       operation,
+      ownsTarget,
       expectedIdentity: identity,
       baselineBuildId: buildId,
       historySelection
     });
-  } catch (error) { toast(message(error)) }
+    if (accepted && owns() && !homeLauncher.onHome) focus.restore(null);
+  } catch (error) { if (ownsTarget()) toast(message(error)) }
+  finally {
+    if (ownsTarget() && canvas.can('edit', selection)) focus.restore(selection);
+    focus.dispose();
+  }
 }
 function moveText(selection, dx, dy, trace = diagnostics.begin('text-move')) {
   if (!selection) { trace?.finish('refused'); return }
@@ -1715,12 +2369,17 @@ function moveText(selection, dx, dy, trace = diagnostics.begin('text-move')) {
   if (!inside(proposed, state.view.pageSizes.get(selection.page))) { trace?.finish('refused'); return toast('Keep the selected text inside the page.') }
   return textOperation(selection, { dx: (selection.dx || 0) + dx, dy: (selection.dy || 0) + dy }, trace);
 }
-async function editText(selection = state.objectSelection) {
-  if (!selection || !fresh()) return;
-  const identity = sessionIdentity(state); let textModel = null;
+async function editText(selection) {
+  if (state.dialog || document.querySelector('dialog[open]') || !canvas.can('edit', selection)) return;
+  const identity = sessionIdentity(state), owner = editDialogOwner(document.activeElement);
+  const focus = canvas.watchFocus(owner.origin);
+  let textModel = null;
   try { textModel = await invoke('describe_text_edit', { content: selection.content, document: state.sources[state.project.main] }) } catch { }
-  if (identity !== sessionIdentity(state) || !fresh()) return;
-  state.dialog = { kind: 'text-object', selection: clone(selection), identity, literalInputs: [], spacingInputs: [] };
+  const current = focus.current();
+  focus.dispose();
+  if (!current || state.dialog || document.querySelector('dialog[open]') || identity !== sessionIdentity(state) ||
+      owner.view !== state.view || owner.generation !== homeLauncher.generation || !canvas.can('edit', selection)) return;
+  state.dialog = { ...owner, kind: 'text-object', selection, identity, literalInputs: [], spacingInputs: [] };
   const simple = typeof selection.plain_text === 'string';
   showEditor('Edit selected text', simple ? selection.plain_text : selection.content, simple, !simple);
   if (simple && textModel?.runs?.length === 1 && textModel.runs[0].text === selection.plain_text)
@@ -1746,7 +2405,7 @@ async function editText(selection = state.objectSelection) {
     $('literal-fields').classList.remove('hidden'); $('edit-text').classList.add('hidden'); $('plain-label').classList.add('hidden'); $('edit-latex').classList.remove('hidden');
     renderProtectedCommands(document, $('protected-fields'), textModel.protected);
     $('edit-help').textContent = 'Edit the words below; listed commands stay unchanged. Line-gap changes may reflow following content. Check the PDF for exact appearance.';
-    (state.dialog.literalInputs[0] || state.dialog.spacingInputs[0])?.input.focus();
+    ((state.dialog.literalInputs[0]||state.dialog.spacingInputs[0])?.input||$('edit-latex')).focus();
   }
   positionTextEditor();
 }
@@ -1754,7 +2413,8 @@ function literalChanges(context) { return context.literalInputs.filter(run => ru
 function spacingChanges(context) { return (context.spacingInputs || []).filter(run => !run.input.value.trim() || Number(run.input.value) !== Number(run.initial)).map(run => ({ id: run.id, value: run.input.value })) }
 function editInputs(context) { return [...context.literalInputs, ...context.spacingInputs || []] }
 function showObjectInspector(selection) {
-  state.objectSelection = selection;
+  if(!selection&&$('object-selection').contains(document.activeElement))
+    surfaceElements.scroller.focus({preventScroll:true});
   $('object-selection').classList.toggle('hidden', !selection);
   if (selection) {
     $('object-title').textContent = selection.kind === 'source' ? 'Selected ' + selection.unitKind : 'Movable text';
@@ -1781,14 +2441,24 @@ function hasCurrentPdfCaret() {
   return state.revision === state.compiled && state.mode === 'inline' && state.sources[entry.file] === entry.expected_source &&
     state.view?.inlineIndex?.byLine.get(line.originalLine || line)?.entry === entry;
 }
+function canZoom() {
+  return !!state.pdf && !!state.result && !!state.view?.zoomTo && !state.busy && !state.opening &&
+    !state.saving && !state.mutating && !closingTabs && !homeLauncher.onHome &&
+    (!inlineEditContext || hasCurrentPdfCaret());
+}
 function zoomPDF(scale, origin, fit = false) {
   const view = state.view;
-  if (!view?.zoomTo || state.busy || inlineEditContext && !hasCurrentPdfCaret()) return;
+  if (!canZoom()) return;
   const context = inlineEditContext, range = pdfTextRange;
-  if (!state.previewZooming) { canvas.clear(); state.previewZooming = true; surfaceElements.pages.classList.add('zooming') }
+  if(!state.previewZooming){
+    canvas.beginZoom();
+    state.previewZooming=true;
+    surfaceElements.pages.classList.add('zooming');
+  }
   state.zoom = fit ? 0 : scale;
   // PDF.js stretches its existing canvas synchronously; no compilation or view replacement.
   view.zoomTo(scale, surfaceElements, origin);
+  canvas.alignZoomFocus(view);
   if (context) {
     const { surface, entry } = context;
     surface.adoptPage(surface.page, entry, view.scale, surfaceElements.scroller);
@@ -1813,7 +2483,7 @@ async function finishPDFZoom() {
   }
 }
 function renderPDF(requestedZoom = state.zoom) {
-  if (!state.view || !state.pdf || !state.result || state.busy) return;
+  if (!canZoom()) return;
   const first = state.view.pageSizes.get(1);
   const scale = requestedZoom || Math.max(0.2, Math.min(1.5, (surfaceElements.scroller.clientWidth - 48) / first.width));
   if (!zoomPDF(scale, undefined, !requestedZoom)) return;
@@ -1898,17 +2568,21 @@ async function appendParagraph(context, content) {
   if (!fresh() || context.identity !== sessionIdentity(state)) return toast('Compile the current source before adding a paragraph.');
   const file = state.project.main;
   const baselineBuildId = state.result.build_id;
+  const generation = homeLauncher.generation;
+  const ownsTarget = () => generation === homeLauncher.generation && context.view === state.view;
   const id = 'text-' + crypto.randomUUID().slice(0, 8);
   const request = { sources: clone(state.sources), main: file, file, action: 'append_paragraph', id, content, plain: true };
   try {
     const plan = await invoke('plan_text_object', { request });
+    if (!ownsTarget()) return;
     await commitSources(plan.sources, {
       file,
+      ownsTarget,
       operation: { kind: 'append_paragraph', content },
       expectedIdentity: context.identity,
       baselineBuildId
     });
-  } catch (error) { toast(message(error)) }
+  } catch (error) { if (ownsTarget()) toast(message(error)) }
 }
 function positionTextEditor() {
   const dialog = $('edit-dialog'); if (!dialog.open) return;
@@ -1924,8 +2598,37 @@ function positionTextEditor() {
   }
   positionDialogNear(dialog, target);
 }
+function currentTextEditor(context) {
+  return !!context && state.dialog === context && $('edit-dialog').open &&
+    context.view === state.view && context.identity === sessionIdentity(state) &&
+    context.client === state.client && context.generation === homeLauncher.generation &&
+    (context.kind === 'paragraph' ? commands.can('add') : canvas.can('edit', context.selection));
+}
+function closeTextEditor(restore = true, submit = false){
+  const dialog=$('edit-dialog'),context=state.dialog;
+  const canRestore = restore && currentTextEditor(context);
+  const before = document.activeElement;
+  const owned = dialog.contains(before) || before === document.body;
+  state.dialog = null;
+  if (dialog.open) dialog.close();
+  clearDialogPosition(dialog);
+  $('edit-latex').removeAttribute('aria-disabled');
+  if (!owned || !canRestore || state.opening || homeLauncher.onHome || document.querySelector('dialog[open]')) return;
+  const {origin}=context,active=document.activeElement;
+  // Native close may have restored the trigger. Leave other focus alone.
+  if(active!==document.body&&active!==origin)return;
+  if(!submit&&context.view===state.view&&origin?.isConnected&&origin!==document.body&&
+      !origin.matches(':disabled')&&!origin.closest('[inert],[hidden],.hidden')&&origin.getClientRects().length){
+    if(active!==origin)origin.focus({preventScroll:true});
+    if(document.activeElement===origin)return;
+  }
+  // Apply can disable the trigger or retire its canvas page. Use the stable
+  // preview region rather than trying to identify a replacement hit.
+  surfaceElements.scroller.focus({preventScroll:true});
+}
 function showEditor(title, value, plain, locked = false) {
   clearDialogPosition($('edit-dialog'));
+  $('edit-latex').removeAttribute('aria-disabled');
   $('protected-fields').replaceChildren(); $('protected-fields').classList.add('hidden');
   $('spacing-fields').replaceChildren(); $('spacing-fields').classList.add('hidden');
   $('literal-fields').replaceChildren(); $('literal-fields').classList.add('hidden'); $('edit-latex').classList.add('hidden'); $('edit-text').classList.remove('hidden'); $('plain-label').classList.remove('hidden');
@@ -1934,27 +2637,66 @@ function showEditor(title, value, plain, locked = false) {
   $('edit-title').textContent = title; $('edit-text').value = value; $('plain').checked = plain; $('plain').disabled = locked; $('edit-dialog').showModal(); $('edit-text').focus();
   positionTextEditor();
 }
-async function undo(redo = false) {
-  pdfHistorySelection?.controller.abort();
-  pdfHistorySelection = null;
-  const restore = inlineEditContext && document.activeElement === inlineEditContext.surface.element && $('auto').checked;
-  const departureClient=state.client,departureRevision=state.revision;
-  const departing=restore&&hasCurrentPdfCaret()?capturePdfHistoryCaret(inlineEditContext):null;
-  const controller = restore ? new AbortController() : null;
-  if (controller) {
-    const cancel = () => controller.abort(), signal = controller.signal;
+function editDialogOwner(origin){
+  return {origin,view:state.view,client:state.client,generation:homeLauncher.generation};
+}
+function watchPdfFocusReturn(controller,departure=null){
+  const {signal}=controller,scroller=surfaceElements.scroller;
+  const view=state.view,{scrollTop,scrollLeft}=scroller;
+  const cancel=()=>controller.abort();
+  // The one allowed transfer is from the retiring PDF control to the stable region.
+  departure?.addEventListener('blur',event=>{if(event.relatedTarget!==scroller)cancel()},{once:true,signal});
+  scroller.addEventListener('blur',cancel,{once:true,signal});
+  scroller.addEventListener('scroll',()=>{
+    if(state.view===view&&(scroller.scrollTop!==scrollTop||scroller.scrollLeft!==scrollLeft))cancel();
+  },{passive:true,signal});
     document.addEventListener('pointerdown', cancel, { capture: true, signal });
     document.addEventListener('wheel', cancel, { capture: true, passive: true, signal });
     document.addEventListener('keydown', cancel, { capture: true, signal });
     window.addEventListener('blur', cancel, { signal });
   }
-  if (inlineEditContext && !await finishInlineEdit()) { controller?.abort(); return }
-  if (!canUseHistory()) { controller?.abort(); return }
+// A queued join or range deletion has no native history entry yet. Cancel
+// just that command, leaving ordinary text and the document history intact.
+function canCancelPdfCommand(context) {
+  return !!context && inlineSessions.has(context) && !context.composing && !context.inFlight &&
+    !context.surface.unmapped && (!!context.pendingAdjacentDelete ||
+      !!context.pendingJoin && context.surface.value === context.entry.text);
+}
+function cancelPdfCommand(context) {
+  clearTimeout(context.timer);
+  context.timer = null;
+  context.pendingAdjacentDelete = null;
+  context.pendingJoin = null;
+  if (!inlineDirty(context) && document.activeElement !== context.surface.element) closeInlineEdit(context);
+  else updateControls();
+}
+async function undo(redo, owns) {
+  if (!redo && canCancelPdfCommand(inlineEditContext)) {
+    cancelPdfCommand(inlineEditContext);
+    return;
+  }
+  pdfHistorySelection?.controller.abort();
+  pdfHistorySelection = null;
+  const departure = inlineEditContext?.surface.element;
+  const restore = departure && document.activeElement === departure && $('auto').checked;
+  const departureClient=state.client,departureRevision=state.revision;
+  const departing=restore&&hasCurrentPdfCaret()?capturePdfHistoryCaret(inlineEditContext):null;
+  const controller = restore ? new AbortController() : null;
+  if (controller) watchPdfFocusReturn(controller, departure);
+  let ready = false;
+  try {
+    ready = (!inlineEditContext || await finishInlineEdit({ current: owns })) && owns() &&
+      state.client === departureClient && commands.can(redo ? 'redo' : 'undo');
+  } finally {
+    if (!ready) controller?.abort();
+  }
+  if (!ready) return;
   preliminary?.clear();
   state.mutating = true; editorReadOnly(); updateControls();
   try {
-    await state.client.flush(); if (!(redo ? state.canRedo : state.canUndo)) return;
-    const before = clone(state.sources), snapshot = await state.client.history(redo);
+    await departureClient.flush();
+    if (!owns() || state.client !== departureClient || !(redo ? state.canRedo : state.canUndo)) return;
+    const before = clone(state.sources), snapshot = await departureClient.history(redo);
     const changed = Object.keys(snapshot.sources).find(name => snapshot.sources[name] !== before[name]);
     state.file = snapshot.selection?.file || changed || (snapshot.sources[state.file] !== undefined ? state.file : snapshot.main);
     state.lastHistory = 0; syncEditor(); sourceChanged(snapshot.revision);
@@ -1968,7 +2710,8 @@ async function undo(redo = false) {
       });
       state.suppress = true; editor.setSelections(selections); state.suppress = false;
       editor.revealPositionInCenter(model.getPositionAt(snapshot.selection.head));
-      if (controller && !controller.signal.aborted && !snapshot.selection.secondary?.length) {
+      if (controller && !controller.signal.aborted && !snapshot.selection.secondary?.length &&
+          document.activeElement === surfaceElements.scroller && state.mode === 'inline' && !homeLauncher.onHome) {
         const revision = snapshot.visualEntryRevision;
         if (departureClient === state.client && snapshot.revision === departureRevision + 1) {
           rememberPdfHistoryCaret(state.client, revision, redo ? 'before' : 'after', departing);
@@ -2094,10 +2837,12 @@ document.addEventListener('selectionchange', () => {
   const { surface } = inlineEditContext;
   inlineEditContext.lastSelection = surface.selection || inlineEditContext.lastSelection;
   if (!pdfTextRange) surface.drawSelection();
+  updatePdfInputCommands();
 });
 
 function closeInlineEdit(context) {
   if (!inlineSessions.delete(context)) return;
+  if (pdfEditMenu.owner === context.surface.element) pdfEditMenu.hide(false);
   clearTimeout(context.compositionEnd);
   if (pdfTextRange?.owner === context) clearPdfTextRange();
   clearTimeout(context.timer);
@@ -2107,6 +2852,7 @@ function closeInlineEdit(context) {
   node.removeEventListener('compositionend', context.onCompositionEnd);
   node.onblur = node.onfocus = node.oninput = node.onkeydown = null;
   node.oncopy = node.oncut = node.onpaste = node.onbeforeinput = null;
+  if(document.activeElement===node&&!homeLauncher.onHome)surfaceElements.scroller.focus({preventScroll:true});
   context.surface.dispose();
   if (node.id === 'inline-text') { node.hidden = true; node.replaceChildren() } else node.remove();
   if (inlineEditContext === context) inlineEditContext = [...inlineSessions].at(-1) || null;
@@ -2153,6 +2899,10 @@ function openInlineEdit(line, page, x, { extend = false, drag = false, word = fa
     const selectionOnly = isPdfSelectionOnly(entry);
     node.tabIndex = -1;
     node.setAttribute('aria-readonly', String(!!selectionOnly));
+    node.setAttribute('aria-describedby','pdf-typing-keys');
+    node.setAttribute('aria-keyshortcuts',(selectionOnly?'':'Tab ')+'Shift+Tab F6 Shift+F10 Control+Shift+Enter');
+    node.setAttribute('aria-controls','pdf-edit-menu');
+    node.setAttribute('aria-haspopup','menu');
     const surface = new InlineSurface(node);
     context = { entry, surface, error: '', composing: false };
     inlineSessions.add(context);
@@ -2191,7 +2941,7 @@ function openInlineEdit(line, page, x, { extend = false, drag = false, word = fa
       context.selectionInput = null;
       if (!acceptsInput(event)) { event.preventDefault(); return }
       if (!event.isComposing && !context.composing) capturePdfDraftSelection(context);
-      if (selectionOnly || context.pendingAdjacentDelete || pdfTextRange?.owner === context) {
+      if (selectionOnly || (surface.unmapped && !context.composing) || context.pendingAdjacentDelete || pdfTextRange?.owner === context) {
         event.preventDefault(); return;
       }
       if (key && event.isTrusted && event.inputType === 'insertText' && event.data === key.text &&
@@ -2337,12 +3087,23 @@ function openInlineEdit(line, page, x, { extend = false, drag = false, word = fa
         context.trustedCompositionInput = null;
         sameHostCompositionInput = null;
         context.compositionBlurred = false;
-        if (!ownsInput()) releaseInput();
+        if (!ownsInput() || surface.unmapped) {
+          releaseInput();
+        }
         const request = context.compileAfterComposition;
         context.compileAfterComposition = null;
         const resume = ownsDeferredCompile(request);
         const original = context.compositionSelection;
         context.compositionSelection = null;
+        if (surface.unmapped) {
+          if (inlineDirty(context)) {
+            surface.refresh();
+            updateControls();
+          } else {
+            closeInlineEdit(context);
+          }
+          return;
+        }
         if (context.virtualComposition) {
           context.virtualComposition = false;
           restoreVirtualDraft();
@@ -2378,7 +3139,9 @@ function openInlineEdit(line, page, x, { extend = false, drag = false, word = fa
     node.addEventListener('compositionend', context.onCompositionEnd);
     node.onfocus = () => {
       context.compositionBlurred = false;
-      if (!selectionOnly) node.contentEditable = 'plaintext-only';
+      if (!selectionOnly && !surface.unmapped) {
+        node.contentEditable = 'plaintext-only';
+      }
       inlineEditContext = context; updateControls();
     };
     node.onblur = event => {
@@ -2392,11 +3155,18 @@ function openInlineEdit(line, page, x, { extend = false, drag = false, word = fa
       surface.clearSelection();
       // Let a composition that began here finish before disabling its host.
       if (!context.composing) releaseInput();
+      updatePdfInputCommands();
       // Pointer focus can move to another passage while verification is pending.
+      const epoch = state.buildEpoch;
       setTimeout(() => {
-        if (!inlineSessions.has(context) || node.contains(document.activeElement)) return;
-        if (!context.composing && !inlineDirty(context) && !context.inFlight) closeInlineEdit(context);
-        else if (!context.composing) queueInlineEdit(context);
+        if (!inlineSessions.has(context) || node.contains(document.activeElement) || context.composing || context.inFlight) {
+          return;
+        }
+        if (!inlineDirty(context)) {
+          closeInlineEdit(context);
+        } else if (!context.error && state.buildEpoch === epoch) {
+          queueInlineEdit(context);
+        }
       }, 0);
     };
     node.onkeydown = event => {
@@ -2668,6 +3438,83 @@ function focusMappedPdfPoint(point, { reveal = true } = {}) {
   return true;
 }
 
+function ownsPdfPointerRange(attempt){
+  return pdfPointerRange===attempt&&state.mode==='inline'&&!homeLauncher.onHome&&!closingTabs&&
+    state.client===attempt.client&&state.revision===attempt.revision&&state.view===attempt.view&&
+    attempt.view.scale===attempt.scale&&fresh()&&!hasInlineDrafts();
+}
+function clearPdfPointerRange(){
+  const attempt=pdfPointerRange;
+  pdfPointerRange=null;
+  attempt?.controller.abort();
+  pdfRangeButton.setAttribute('aria-pressed','false');
+}
+function togglePdfPointerRange(){
+  if(pdfPointerRange){clearPdfPointerRange();updateControls();return}
+  if(pdfRangeButton.disabled||document.querySelector('dialog[open]'))return;
+  const controller=new AbortController(),{signal}=controller;
+  const attempt={controller,client:state.client,revision:state.revision,view:state.view,scale:state.view.scale,
+    anchor:null,context:null,placing:false};
+  pdfPointerRange=attempt;
+  const cancel=()=>{if(pdfPointerRange===attempt){clearPdfPointerRange();updateControls()}};
+  pdfRangeButton.focus({preventScroll:true});
+  if(document.activeElement!==pdfRangeButton){cancel();return}
+  pdfRangeButton.setAttribute('aria-pressed','true');
+  pdfRangeButton.addEventListener('blur',()=>{if(!attempt.placing)cancel()},{once:true,signal});
+  document.addEventListener('pointerdown',event=>{
+    if(event.target!==pdfRangeButton&&!surfaceElements.scroller.contains(event.target))cancel();
+  },{capture:true,signal});
+  document.addEventListener('keydown',event=>{
+    if(event.target===pdfRangeButton&&(event.key==='Enter'||event.key===' '))return;
+    if(event.key==='Escape'){
+      event.preventDefault();event.stopPropagation();cancel();toast('Range selection canceled.');
+    }else cancel();
+  },{capture:true,signal});
+  window.addEventListener('blur',cancel,{signal});
+  updateControls();
+}
+function pickPdfPointerRange(line,page,x){
+  const attempt=pdfPointerRange;
+  if(!attempt)return;
+  if(!ownsPdfPointerRange(attempt)||document.querySelector('dialog[open]')){
+    clearPdfPointerRange();updateControls();return;
+  }
+  const {view,anchor,context}=attempt,index=view.inlineIndex;
+  if(view.pages[page.number-1]!==page||!page.shell.isConnected)return;
+  const mapped=index.byLine.get(line.originalLine||line);
+  const point=mapped&&Number.isFinite(x)&&x>=mapped.row.line.x&&!mapped.entry.repeatedText&&
+    mapped.entry.expected_source===state.sources[mapped.entry.file]&&rangePointAtRow(mapped.entry,mapped.row,x);
+  if(!point)return toast('Choose text that maps to a unique source passage.');
+  if(!anchor){
+    if(document.activeElement!==pdfRangeButton){clearPdfPointerRange();updateControls();return}
+    attempt.placing=true;
+    let placed=false;
+    try{placed=focusMappedPdfPoint(point,{reveal:false})}
+    finally{attempt.placing=false}
+    if(!placed||!ownsPdfPointerRange(attempt)){
+      clearPdfPointerRange();updateControls();return toast('Could not place the start of the range.');
+    }
+    attempt.anchor=point;attempt.context=inlineEditContext;
+    const {signal}=attempt.controller;
+    attempt.context.surface.element.addEventListener('blur',()=>{
+      if(pdfPointerRange===attempt){clearPdfPointerRange();updateControls()}
+    },{once:true,signal});
+    updateControls();return;
+  }
+  if(inlineEditContext!==context||document.activeElement!==context.surface.element){
+    clearPdfPointerRange();updateControls();return;
+  }
+  const range=inlineRangeParts(index,anchor,point);
+  if(!range||range.parts.some(({entry})=>entry.repeatedText))return toast('These passages cannot be selected together.');
+  clearPdfPointerRange();
+  if(anchor.entry===point.entry&&!point.entry.multiPage){
+    context.surface.select(point.offset,point.row,anchor.offset,null,point.affinity);
+    context.surface.drawSelection();
+    if(range.text)toast('Text selected. Use Copy or press Escape.');
+  }else paintPdfTextRange(context,anchor,point,range,{reveal:false});
+  updateControls();
+}
+
 function visualRangeEdge(entry, row, anchor, head, step) {
   if (!row?.clusters || row.start > Math.min(anchor, head) || Math.max(anchor, head) > row.end) return null;
   const edge = bidiRangeEdge(row.clusters, anchor, head, step);
@@ -2766,8 +3613,72 @@ function pdfArrowPoint(index, point, step, { vertical, word, column }) {
   return word ? moveRangeWord(index, point, step) : moveRangeHead(index, point, step);
 }
 
+function inlineClipboardSelection(context){
+  const range=pdfTextRange?.owner===context?pdfTextRange:null;
+  if(range)return range.view===state.view&&range.revision===state.revision?range.range:null;
+  return selectedInlineText(context);
+}
+function activePdfClipboardContext(){
+  const context=inlineEditContext;
+  if(state.mode!=='inline'||homeLauncher.onHome||state.opening||closingTabs||
+      !context||context.composing||!inlineSessions.has(context)||document.activeElement!==context.surface.element)
+    return null;
+  return context;
+}
+function canChangePdfClipboard(context){
+  return !!context&&!context.surface.unmapped&&fresh()&&!context.inFlight&&!inlineTransaction&&!context.previewRecovery;
+}
+function ownsEditablePdfPassage(context){
+  return !!context&&!context.surface.unmapped&&activePdfClipboardContext()===context&&pdfTextRange?.owner!==context&&!isPdfSelectionOnly(context.entry)&&
+    state.sources[context.entry.file]===context.entry.expected_source&&
+    state.view?.inlineIndex?.bySource.get(context.entry.file)?.get(context.entry.start)===context.entry;
+}
+function canChangeCleanPdfPassage(context){
+  return ownsEditablePdfPassage(context)&&canChangePdfClipboard(context)&&!inlineCutPending&&!inlinePastePending&&!hasInlineDrafts();
+}
+function canDeletePdfSelection(context,selected){
+  if(!selected?.text||!canChangePdfClipboard(context)||inlineCutPending||inlinePastePending)return false;
+  if(pdfTextRange?.owner===context)return !hasInlineDrafts();
+  return ownsEditablePdfPassage(context)&&!context.pendingAdjacentDelete&&!context.pendingJoin&&
+    !context.pendingSplit&&!context.pendingPlainSplit&&!context.pendingContinuation;
+}
+function updatePdfInputCommands(){
+  const context=activePdfClipboardContext(),range=!!context&&pdfTextRange?.owner===context;
+  const canChange=canChangePdfClipboard(context),selection=context&&!context.surface.unmapped&&inlineClipboardSelection(context);
+  const writable=typeof navigator.clipboard?.writeText==='function';
+  for(const button of [pdfCopySelectionButton,pdfCutSelectionButton,pdfDeleteSelectionButton,pdfPasteButton,...pdfFormatButtons,
+    pdfParagraphBreakButton,pdfLineBreakButton,pdfInsertTabButton,...pdfJoinButtons])
+    button.classList.toggle('hidden',state.mode!=='inline');
+  pdfCopySelectionButton.disabled=!writable||!selection?.text;
+  pdfCutSelectionButton.disabled=!canChange||!writable||inlineCutPending||inlinePastePending||!selection?.text||
+    !range&&isPdfSelectionOnly(context.entry);
+  pdfDeleteSelectionButton.disabled=!canDeletePdfSelection(context,selection);
+  pdfPasteButton.disabled=!canChange||typeof navigator.clipboard?.readText!=='function'||inlinePastePending||inlineCutPending||
+    range||isPdfSelectionOnly(context.entry)||!context.surface.selection;
+  const clean=canChangeCleanPdfPassage(context),canFormat=!!selection?.text&&clean;
+  for(const button of pdfFormatButtons)button.disabled=!canFormat;
+  const canBreak=canChange&&ownsEditablePdfPassage(context)&&!inlineCutPending&&!inlinePastePending&&
+    !context.pendingSplit&&!context.pendingJoin&&!context.pendingContinuation&&!!context.surface.selection;
+  pdfLineBreakButton.disabled=!canBreak||!context.entry.listItem&&hasInlineDrafts();
+  pdfParagraphBreakButton.disabled=!canBreak||context.pendingSoftBreak||hasInlineDrafts()||
+    context.entry.listItem&&!context.entry.ordinaryBullet&&!context.entry.numberedTail;
+  pdfInsertTabButton.disabled=!canInsertPdfTab(context)||inlineCutPending||inlinePastePending;
+  pdfJoinButtons.forEach((button,index)=>{button.disabled=!clean||!planPdfBoundaryJoin(context,pdfJoinKeys[index])});
+}
+function watchPdfClipboardInput(context){
+  const controller=new AbortController(),{signal}=controller;
+  const {entry,surface}=context,client=state.client,revision=state.revision,view=state.view,scale=view?.scale;
+  const cancel=()=>controller.abort();
+  surface.element.addEventListener('blur',cancel,{once:true,signal});
+  document.addEventListener('pointerdown',cancel,{capture:true,signal});
+  document.addEventListener('keydown',cancel,{capture:true,signal});
+  window.addEventListener('blur',cancel,{signal});
+  const owns=()=>!signal.aborted&&state.client===client&&state.revision===revision&&state.view===view&&
+    view?.scale===scale&&context.entry===entry&&activePdfClipboardContext()===context;
+  return {owns,cancel};
+}
 function copyInlineText(event, context) {
-  const selected = pdfTextRange?.owner === context ? pdfTextRange.range : selectedInlineText(context);
+  const selected=inlineClipboardSelection(context);
   if (!selected || !event.clipboardData) return;
   event.clipboardData.setData('text/plain', selected.text);
   event.preventDefault();
@@ -2775,57 +3686,95 @@ function copyInlineText(event, context) {
 
 async function cutInlineText(event, context) {
   event.preventDefault();
-  if (!event.isTrusted || context.composing || document.activeElement !== context.surface.element) return;
+  if (context.surface.unmapped) {
+    return toast(context.error);
+  }
+  if(!event.isTrusted||activePdfClipboardContext()!==context)return;
   const range = pdfTextRange?.owner === context ? pdfTextRange : null;
   if (!range && isPdfSelectionOnly(context.entry)) return toast('Use the source editor to change this passage.');
-  const selected = range?.range ?? selectedInlineText(context);
+  const selected=inlineClipboardSelection(context);
   if (!selected?.text) return;
-  if (inlineCutPending) { toast('A clipboard write is still running. Try Cut again.'); return }
-  const { entry, surface } = context, identity = sessionIdentity(state);
+  if(inlineCutPending||inlinePastePending){toast('A clipboard action is still running. Try Cut again.');return}
+  const {surface}=context,authority=watchPdfClipboardInput(context);
   inlineCutPending = true;
+  updatePdfInputCommands();
+  let owned=false;
   try {
     await navigator.clipboard.writeText(selected.text);
+    owned=authority.owns();
   } catch {
     toast('Clipboard write failed. Use Copy and Delete separately.');
     return;
-  } finally { inlineCutPending = false }
+  }finally{authority.cancel();inlineCutPending=false;updatePdfInputCommands()}
   const current = surface.selection;
   const stillSelected = range ? pdfTextRange === range && range.view === state.view :
     surface.value === selected.value && current?.anchor === selected.anchor && current?.head === selected.head;
-  if (!inlineSessions.has(context) || context.composing || context.entry !== entry || sessionIdentity(state) !== identity ||
-    document.activeElement !== surface.element || !stillSelected) {
+  if(!owned||!stillSelected){
     toast('Text copied. The selection changed before it could be cut.');
     return;
   }
+  deletePdfSelection(context,selected,range,{cut:true});
+}
+
+function deletePdfSelection(context,selected,range,{cut=false}={}){
+  const {entry,surface}=context;
   if (range) {
     const plan = fresh() && !hasInlineDrafts() && planAdjacentPdfDelete(state.view.inlineIndex, range, { key: 'Delete' });
-    if (!plan) return toast('Text copied. Use the source editor to remove this range.');
-    draftAdjacentPdfDelete(context, plan, { cut: true });
+    if(!plan)return toast(cut?'Text copied. Use the source editor to remove this range.':'Use the source editor to remove this range.');
+    draftAdjacentPdfDelete(context,plan,{cut});
     return;
   }
+  if(surface.caretBoundaries&&(!surface.caretBoundaries.has(selected.anchor)||!surface.caretBoundaries.has(selected.head)))
+    return toast(cut?'Text copied. Select complete characters to cut.':'Select complete characters to delete.');
   const exact = selected.value === entry.text && planPlainParagraphDelete(entry, selected, { key: 'Delete' });
   if (exact) {
     if (!fresh() || hasInlineDrafts() || !applyPlainPdfChange(context, selected, exact)) {
-      toast('Text copied. The PDF selection could not be cut.');
+      toast(cut?'Text copied. The PDF selection could not be cut.':'The PDF selection could not be deleted.');
       return;
     }
   } else {
-    capturePdfDraftSelection(context, current);
+    capturePdfDraftSelection(context,surface.selection);
     if (!surface.deleteSelection() || surface.value === selected.value) {
-      toast('Text copied. The draft text could not be cut.');
+      toast(cut?'Text copied. The draft text could not be cut.':'The PDF draft selection could not be deleted.');
       return;
     }
   }
-  context.cutDraft = surface.value;
+  context.cutDraft=cut?surface.value:null;
 }
 
 function pasteInlineText(event, context) {
   event.preventDefault();
+  if (context.surface.unmapped) {
+    return toast(context.error);
+  }
   if (document.activeElement !== context.surface.element) return;
   if (isPdfSelectionOnly(context.entry)) return toast('Use the source editor to change this passage.');
   if (pdfTextRange?.owner === context) return toast('Select one editable PDF passage before pasting.');
   if (!event.isTrusted || context.composing) return;
-  const text = event.clipboardData?.getData('text/plain')?.replace(/\r\n?/gu, '\n');
+  insertPdfClipboardText(context,event.clipboardData?.getData('text/plain'));
+}
+async function pastePdfFromClipboard(event){
+  if(!event.isTrusted||pdfPasteButton.disabled)return;
+  const context=activePdfClipboardContext();
+  if(!canChangePdfClipboard(context)||isPdfSelectionOnly(context.entry)||pdfTextRange?.owner===context)return;
+  const {surface}=context,selection=surface.selection,value=surface.value;
+  if(!selection)return;
+  const authority=watchPdfClipboardInput(context);
+  inlinePastePending=true;updatePdfInputCommands();
+  try{
+    let text;
+    try{text=await navigator.clipboard.readText()}
+    catch{toast('Clipboard access was unavailable. Try Ctrl+V in the PDF preview.');return}
+    const current=surface.selection;
+    if(!authority.owns()||!canChangePdfClipboard(context)||surface.value!==value||current?.anchor!==selection.anchor||
+        current?.head!==selection.head||pdfTextRange?.owner===context){
+      toast('Paste canceled because the PDF caret or selection changed.');return;
+    }
+    insertPdfClipboardText(context,text);
+  }finally{authority.cancel();inlinePastePending=false;updatePdfInputCommands()}
+}
+function insertPdfClipboardText(context,raw){
+  const text=raw?.replace(/\r\n?/gu,'\n');
   if (!text) return;
   const { surface, entry } = context, selection = surface.selection;
   const exact = selection && surface.value === entry.text && planPlainParagraphChange(entry, selection, { replacement: text });
@@ -2938,21 +3887,67 @@ function queueAdjacentPdfDelete(event, context) {
 }
 
 function draftAdjacentPdfDelete(context, plan, { cut = false } = {}) {
-  context.pendingAdjacentDelete = { ...plan, view: state.view, identity: sessionIdentity(state), cut };
+  context.pendingAdjacentDelete = {
+    ...plan, view: state.view, buildId: state.result?.build_id, identity: sessionIdentity(state), cut
+  };
   if (!$('auto').checked) toast(cut ? 'Text copied. Choose Compile or Save to apply the cut.' :
     'Choose Compile or Save to apply the pending PDF deletion.');
   queueInlineEdit(context);
   updateControls();
 }
 
+function planPdfBoundaryJoin(context,key){
+  const {entry,surface}=context,selection=surface.selection;
+  if(!selection||selection.anchor!==selection.head||surface.value!==entry.text)return null;
+  const forward=key==='Delete',offset=selection.head,index=state.view.inlineIndex;
+  const atEdge=offset===(forward?entry.text.length:0);
+  if(entry.listItem){
+    const bullets=atEdge&&planPdfBulletJoin(context,forward);
+    return bullets?{bullets}:null;
+  }
+  if(atEdge){
+    const point={entry,offset};
+    const adjacent=planAdjacentPdfDelete(index,{anchor:point,head:point},{key});
+    const range=adjacent?.deletion.displayRange;
+    return range&&adjacent.entry.text.slice(range.start,range.end)==='\n'?{adjacent}:null;
+  }
+  if(entry.text[forward?offset:offset-1]!=='\n')return null;
+  const deletion=planPlainParagraphDelete(entry,selection,{key});
+  const range=deletion?.displayRange;
+  return range&&entry.text.slice(range.start,range.end)==='\n'?{selection,deletion}:null;
+}
+
+function planPdfBulletJoin(context,forward){
+  if(!fresh()||!ownsEditablePdfPassage(context))return null;
+  const index=state.view.inlineIndex,join=adjacentBulletJoin(index,context.entry,forward);
+  return join&&[join.first,join.second].every(entry=>!isPdfSelectionOnly(entry)&&
+    index.bySource.get(entry.file)?.get(entry.start)===entry)?join:null;
+}
+
+function applyPdfBulletJoin(context,join){
+  if(!$('auto').checked){
+    context.pendingJoin=join;
+    updateControls();
+    toast('Choose Compile or Save to join these bullets.');
+  }else void flushInlineEdit(context,null,{join});
+}
+
 async function commitAdjacentPdfDelete(context, automatic) {
   const pending = context.pendingAdjacentDelete;
   if (automatic && !$('auto').checked) return false;
-  if (pending.view !== state.view || pending.identity !== sessionIdentity(state) || !fresh()) {
+  if (pending.view !== state.view || pending.buildId !== state.result?.build_id ||
+      pending.identity !== sessionIdentity(state)) {
     context.pendingAdjacentDelete = null;
     context.error = pending.cut ? 'Text copied. The source changed before the cut could be applied.' :
       'The source changed. Select the range again.';
+    toast(context.error);
     updateControls();
+    return false;
+  }
+  // A timer can fire while switching projects. Leave the draft with its
+  // tab until the same preview can accept the operation again.
+  if (!fresh()) {
+    if (!automatic) toast('Wait for the current operation before applying the PDF deletion.');
     return false;
   }
   const { entry, deletion } = pending;
@@ -2986,8 +3981,11 @@ async function commitAdjacentPdfDelete(context, automatic) {
       if (other === context) continue;
       const previous = other.entry;
       if (previous.file === entry.file && previous.start < entry.end && entry.start < previous.end) {
-        if (!inlineDirty(other) && !other.composing) closeInlineEdit(other);
-        else other.error = 'The deletion changed this passage. Your additional draft is still available.';
+        if (!inlineDirty(other) && !other.composing) {
+          closeInlineEdit(other);
+        } else {
+          retainUnmappedDraft(other);
+        }
         continue;
       }
       const start = previous.file === entry.file && previous.start >= entry.end ? previous.start + delta : previous.start;
@@ -3006,23 +4004,132 @@ async function commitAdjacentPdfDelete(context, automatic) {
   })().catch(error => handleInlinePublicationFailure(context, error, draft)).finally(() => {
     inlineTransaction = null; context.inFlight = false; updateControls();
   });
+  // textOperation can acquire its lock synchronously, before assignment.
+  updateControls();
   return inlineTransaction;
 }
 
+function formatPdfSelection(context,style){
+  const {surface}=context,selection=surface.selection;
+  if(!selection||selection.anchor===selection.head)return toast('Select the PDF text to format.');
+  if(!canChangeCleanPdfPassage(context))return toast('Formatting needs a current selection in one editable PDF passage.');
+  const start=Math.min(selection.anchor,selection.head),end=Math.max(selection.anchor,selection.head);
+  if(surface.caretBoundaries&&(!surface.caretBoundaries.has(start)||!surface.caretBoundaries.has(end)))
+    return toast('Select complete characters to format.');
+  void flushInlineEdit(context,{start,end,style});
+}
+function applyPdfBreak(context,soft){
+  if(!ownsEditablePdfPassage(context))return toast('Choose one current editable PDF passage.');
+  if(context.pendingSplit||context.pendingJoin||context.pendingContinuation)
+    return toast('Apply the pending structural edit before adding another break.');
+  const {surface,entry}=context,selection=surface.selection;
+  if(soft){
+    if(!selection)return;
+    if(!entry.listItem&&hasInlineDrafts())return toast('Wait for the current PDF edit to finish.');
+    const value=surface.value;
+    let start=Math.min(selection.anchor,selection.head),end=Math.max(selection.anchor,selection.head);
+    if(!entry.listItem&&value.slice(start,end).trim())return toast('Place the caret inside the passage.');
+    while(start>0&&value[start-1]===' ')start--;
+    while(value[end]===' ')end++;
+    if(surface.caretBoundaries&&(!surface.caretBoundaries.has(start)||!surface.caretBoundaries.has(end)))
+      return toast('Place the break between complete characters.');
+    const before=value.slice(0,start).split('\n').at(-1),after=value.slice(end).split('\n')[0];
+    if(!before.trim()||!after.trim())return toast('A line break needs text on both sides.');
+    capturePdfDraftSelection(context,selection);
+    surface.select(end,surface.rowAt(end),start);
+    if(!entry.listItem)context.pendingSoftBreak=true;
+    surface.insert('\n');
+    return;
+  }
+  if(context.pendingSoftBreak)return toast('Apply the pending line break before adding a paragraph.');
+  if(entry.listItem){
+    if(!entry.ordinaryBullet&&!entry.numberedTail)return toast('Use the source editor to change this list structure.');
+    if(!selection||selection.anchor!==selection.head||
+        (surface.caretBoundaries&&!surface.caretBoundaries.has(selection.head)))
+      return toast('Put the caret inside the bullet text.');
+    if(hasInlineDrafts())return toast('Wait for the current PDF edit to finish.');
+    if(selection.head===entry.text.length){beginInlineContinuation(context,selection);return}
+    if(!entry.ordinaryBullet)return toast('Put the caret at the end of the last numbered item.');
+    const text=surface.value;
+    if(!text.slice(0,selection.head).trim()||!text.slice(selection.head).trim())
+      return toast('Place the caret between text within the bullet item.');
+    context.pendingSplit={at:selection.head};
+    surface.insert('\n');
+    queueInlineEdit(context);
+    return;
+  }
+  if(!fresh()||hasInlineDrafts())return toast('Wait for the current PDF edit to finish.');
+  if(!selection)return;
+  const atEnd=selection.anchor===entry.text.length&&selection.head===entry.text.length;
+  if(entry.headingAfter!==undefined){
+    if(!atEnd)return toast('Place the caret at the end of the heading to start a paragraph.');
+    beginInlineContinuation(context,selection);
+    return;
+  }
+  const split=planPlainParagraphChange(entry,selection,{key:'Enter'});
+  if(split)draftPlainParagraphSplit(context,selection,split);
+  else if(atEnd)beginInlineContinuation(context,selection);
+  else toast('Choose a split with text on both sides of the paragraph.');
+}
+function canInsertPdfTab(context){
+  return ownsEditablePdfPassage(context)&&!context.pendingAdjacentDelete&&!!context.surface.selection;
+}
+function insertPdfTab(context){
+  if(!canInsertPdfTab(context))return toast('Place the caret in a current editable PDF passage to insert a tab.');
+  capturePdfDraftSelection(context);
+  context.surface.insert('\t');
+}
+function rememberPdfKeyboardReturn(){
+  const selection=capturePdfSelection();
+  keyboardPdfReturn=selection?{selection,identity:sessionIdentity(state)}:null;
+}
 function inlineKeydown(event, context) {
+  if (context.surface.unmapped) {
+    if (event.isComposing || context.composing) return;
+    const key = event.key.toLowerCase();
+    const shortcut = (event.ctrlKey || event.metaKey) && !event.shiftKey &&
+      !event.altKey && !event.getModifierState?.('AltGraph');
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      closeInlineEdit(context);
+    } else if (shortcut && key === 'a') {
+      event.preventDefault();
+      document.getSelection()?.selectAllChildren(context.surface.element);
+    } else if (workspaceShortcut(event) || (shortcut && (key === 'x' || key === 'v'))) {
+      event.preventDefault();
+      toast(context.error);
+    }
+    return;
+  }
   const vertical = event.key === 'ArrowUp' || event.key === 'ArrowDown';
   if (!vertical || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey)
     context.surface.verticalX = null;
   if (event.isComposing || context.composing) return;
+  if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
+      (event.key === 'PageUp' || event.key === 'PageDown')) {
+    event.preventDefault();
+    event.stopPropagation();
+    if (!event.repeat) void reorderDocumentUnit(event.key === 'PageUp', context);
+    return;
+  }
+  if(event.key==='Tab'&&event.shiftKey&&!event.ctrlKey&&!event.metaKey&&!event.altKey){
+    rememberPdfKeyboardReturn();
+    surfaceElements.scroller.focus({preventScroll:true});
+    if(document.activeElement===surfaceElements.scroller)event.preventDefault();
+    return;
+  }
   if (handlePdfRangeKey(event, context)) return;
   const key = event.key.toLowerCase();
   const command = (event.ctrlKey || event.metaKey) && !event.altKey;
-  const workspaceCommand = command && ['s', 'enter', 'z', 'y'].includes(key);
-  if (context.pendingAdjacentDelete && !context.inFlight && (key === 'escape' || command && key === 'z')) {
+  const workspaceCommand = workspaceShortcut(event);
+  if (context.pendingAdjacentDelete && !context.inFlight && key === 'escape') {
     event.preventDefault();
-    clearTimeout(context.timer); context.timer = null;
-    context.pendingAdjacentDelete = null;
-    updateControls();
+    cancelPdfCommand(context);
+    return;
+  }
+  if (workspaceCommand === 'undo' && canCancelPdfCommand(context)) {
+    event.preventDefault();
+    if (context === inlineEditContext) void commands.run('undo');
     return;
   }
   if (queueAdjacentPdfDelete(event, context)) return;
@@ -3054,80 +4161,12 @@ function inlineKeydown(event, context) {
   const style = shortcut ? inlineStyleShortcuts.get(key) : undefined;
   if (style) {
     event.preventDefault();
-    const { surface } = context, selection = surface.selection;
-    if (!selection || selection.anchor === selection.head) return toast('Select the PDF text to format.');
-    if (hasInlineDrafts()) return toast('Let the current PDF edit finish before formatting.');
-    const start = Math.min(selection.anchor, selection.head), end = Math.max(selection.anchor, selection.head);
-    if (surface.caretBoundaries && (!surface.caretBoundaries.has(start) || !surface.caretBoundaries.has(end))) {
-      return toast('Select complete characters to format.');
-    }
-    void flushInlineEdit(context, { start, end, style });
+    formatPdfSelection(context,style);
     return;
   }
-  if (event.key === 'Enter' && (context.pendingSplit || context.pendingJoin || context.pendingContinuation) &&
-    !event.ctrlKey && !event.metaKey && !event.altKey) {
-    event.preventDefault(); return toast('Apply the pending structural edit before adding another break.');
-  }
-  if (event.key === 'Enter' && event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
+  if(event.key==='Enter'&&!event.ctrlKey&&!event.metaKey&&!event.altKey){
     event.preventDefault();
-    const { surface } = context, { selection, value } = surface;
-    if (!selection) return;
-    if (!context.entry.listItem && (inlineTransaction || hasInlineDrafts())) {
-      return toast('Wait for the current PDF edit to finish.');
-    }
-    let start = Math.min(selection.anchor, selection.head), end = Math.max(selection.anchor, selection.head);
-    if (!context.entry.listItem && value.slice(start, end).trim()) return toast('Place the caret inside the passage.');
-    while (start > 0 && value[start - 1] === ' ') start--;
-    while (value[end] === ' ') end++;
-    const before = value.slice(0, start).split('\n').at(-1), after = value.slice(end).split('\n')[0];
-    if (!before.trim() || !after.trim()) return toast('A line break needs text on both sides.');
-    capturePdfDraftSelection(context, selection);
-    surface.select(end, surface.rowAt(end), start);
-    if (!context.entry.listItem) context.pendingSoftBreak = true;
-    surface.insert('\n');
-    return;
-  }
-  if (event.key === 'Enter' && context.pendingSoftBreak && !event.ctrlKey && !event.metaKey && !event.altKey) {
-    event.preventDefault(); return toast('Apply the pending line break before adding a paragraph.');
-  }
-  if (event.key === 'Enter' && context.entry.listItem && !event.ctrlKey && !event.metaKey && !event.altKey) {
-    event.preventDefault();
-    if (!context.entry.ordinaryBullet && !context.entry.numberedTail) return toast('Use the source editor to change this list structure.');
-    const selection = context.surface.selection;
-    if (!selection || selection.anchor !== selection.head ||
-      (context.surface.caretBoundaries && !context.surface.caretBoundaries.has(selection.head))) {
-      return toast('Put the caret inside the bullet text.');
-    }
-    if (inlineTransaction || hasInlineDrafts())
-      return toast('Wait for the current PDF edit to finish.');
-    if (selection.head === context.entry.text.length) {
-      beginInlineContinuation(context, selection);
-      return;
-    }
-    if (!context.entry.ordinaryBullet) return toast('Put the caret at the end of the last numbered item.');
-    const { surface } = context, text = surface.value;
-    if (!text.slice(0, selection.head).trim() || !text.slice(selection.head).trim())
-      return toast('Place the caret between text within the bullet item.');
-    context.pendingSplit = { at: selection.head };
-    surface.insert('\n');
-    queueInlineEdit(context);
-    return;
-  }
-  if (event.key === 'Enter' && !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey) {
-    const { surface, entry } = context, selection = surface.selection;
-    event.preventDefault();
-    if (!fresh() || hasInlineDrafts()) return toast('Wait for the current PDF edit to finish.');
-    if (!selection) return;
-    const atEnd = selection.anchor === entry.text.length && selection.head === entry.text.length;
-    if (entry.headingAfter !== undefined) {
-      if (!atEnd) return toast('Place the caret at the end of the heading to start a paragraph.');
-      beginInlineContinuation(context, selection);
-      return;
-    }
-    const split = planPlainParagraphChange(entry, selection, { key: 'Enter' });
-    if (split) draftPlainParagraphSplit(context, selection, split);
-    else if (atEnd) beginInlineContinuation(context, selection);
-    else toast('Choose a split with text on both sides of the paragraph.');
+    applyPdfBreak(context,event.shiftKey);
     return;
   }
   if ((event.key === 'Backspace' || event.key === 'Delete') && context.entry.listItem &&
@@ -3137,14 +4176,9 @@ function inlineKeydown(event, context) {
     if (selection?.anchor === boundary && selection.head === boundary) {
       event.preventDefault();
       if (inlineTransaction || hasInlineDrafts()) return toast('Wait for the current PDF edit to finish.');
-      const join = adjacentBulletJoin(state.view.inlineIndex, context.entry, forward);
+      const join=planPdfBulletJoin(context,forward);
       if (!join) return toast(forward ? 'The next bullet cannot be joined here.' : 'The preceding bullet cannot be joined here.');
-      if (!$('auto').checked) {
-        context.pendingJoin = join;
-        updateControls();
-        return toast('Choose Compile or Save to join these bullets.');
-      }
-      void flushInlineEdit(context, null, { join });
+      applyPdfBulletJoin(context,join);
       return;
     }
   }
@@ -3154,25 +4188,16 @@ function inlineKeydown(event, context) {
       planPlainParagraphDelete(entry, selection, { key: event.key, word: event.ctrlKey });
     if (deletion) { deletePlainPdfText(event, context, selection, deletion); return; }
   }
-  if (event.key === 'Tab' && !event.ctrlKey && !event.metaKey && !event.altKey) {
+  if(event.key==='Tab'&&!event.shiftKey&&!event.ctrlKey&&!event.metaKey&&!event.altKey){
     event.preventDefault();
-    if (!event.shiftKey) {
-      capturePdfDraftSelection(context);
-      context.surface.insert('\t');
-    }
+    insertPdfTab(context);
     return;
   }
-  if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
-    event.preventDefault(); void compile(); return;
+  if (workspaceCommand === 'compile' || workspaceCommand === 'save') {
+    event.preventDefault(); void commands.run(workspaceCommand); return;
   }
-  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
-    event.preventDefault(); void saveProject(); return;
-  }
-  if (shortcut && key === 'z' && context.pendingJoin && context.surface.value === context.entry.text) {
-    event.preventDefault(); context.pendingJoin = null; updateControls(); return;
-  }
-  if ((event.ctrlKey || event.metaKey) && ['z', 'y'].includes(event.key.toLowerCase()) && !hasInlineDrafts()) {
-    event.preventDefault(); void undo(event.key.toLowerCase() === 'y' || event.shiftKey); return;
+  if ((workspaceCommand === 'undo' || workspaceCommand === 'redo') && !hasInlineDrafts()) {
+    event.preventDefault(); void commands.run(workspaceCommand); return;
   }
   if (event.key === 'Escape' && !context.inFlight) {
     event.preventDefault(); closeInlineEdit(context); return;
@@ -3219,6 +4244,10 @@ function inlineKeydown(event, context) {
 
 function queueInlineEdit(context) {
   if (!inlineSessions.has(context)) return;
+  if (context.surface.unmapped || context.saving) {
+    updateControls();
+    return;
+  }
   if (context.previewRecovery && !restoreDraftFromPreview(context)) { updateControls(); return }
   context.error = ''; updateControls();
   clearTimeout(context.timer);
@@ -3312,14 +4341,39 @@ function restoreDraftFromPreview(context) {
   context.previewRecovery = null;
   return true;
 }
+function retainUnmappedDraft(context) {
+  clearTimeout(context.timer);
+  context.timer = null;
+  context.error = 'The PDF changed. Copy this draft, then press Escape to dismiss it.';
+  const { surface } = context;
+  // The old page canvas has been removed. Keep the actual text visible for
+  // copying, and let any composition already in progress finish on its host.
+  surface.unmapped = true;
+  surface.element.setAttribute('aria-readonly', 'true');
+  if (!context.composing) {
+    surface.element.contentEditable = 'false';
+  }
+  surface.refresh();
+}
+
 function rebindInlineContext(context, start, text) {
-  const next = state.view.inlineIndex?.bySource.get(context.entry.file)?.get(start);
-  if (!next || next.text !== text) {
-    context.error = 'The edited passage moved outside its mapped page. Your draft is still available.';
+  if (context.surface.unmapped) {
     return;
   }
-  const { surface } = context, page = state.view.pages.find(p => p.number === next.page);
   const previous = context.entry;
+  const next = state.view.inlineIndex?.bySource.get(previous.file)?.get(start);
+  // The input host was created with the original passage's editing permissions.
+  // Reflow can split a sibling paragraph across pages or remove its mapping.
+  if (!next || next.text !== text || isPdfSelectionOnly(next) !== isPdfSelectionOnly(previous)) {
+    if (!context.composing && !inlineDirty(context)) {
+      closeInlineEdit(context);
+      return;
+    }
+    retainUnmappedDraft(context);
+    return;
+  }
+  const { surface } = context;
+  const page = state.view.pages.find(p => p.number === next.page);
   context.entry = next;
   if (context.historyBefore?.entry === previous) {
     const selection = context.historyBefore.selection;
@@ -3360,16 +4414,35 @@ function rebindInlineContext(context, start, text) {
     }
   }
   const activeRow = surface.adoptPage(page, next, state.view.scale, surfaceElements.scroller, { composing: context.composing });
-  if (activeRow) revealInlineRow(page, activeRow.line);
+  if (activeRow) {
+    const destination = next.multiPage ? state.view.pages.find(p => p.number === activeRow.line.page) : page;
+    if (destination && destination !== page) {
+      surface.position(destination, next, state.view.scale, surfaceElements.scroller);
+    }
+    revealInlineRow(destination ?? page, activeRow.line);
+  }
 }
 
-async function flushInlineEdit(context, format = null, { automatic = false, splitAt = null, join = null } = {}) {
-  clearTimeout(context.timer);
-  context.timer = null;
+async function flushInlineEdit(context,format=null,{automatic=false,splitAt=null,join=null,owns=()=>true}={}){
+  if(!owns())return false;
   // Serialize source transactions. All active surfaces remain editable while
   // older drafts are being compiled and independently verified.
-  while (inlineTransaction) await inlineTransaction;
+  const epoch = state.buildEpoch;
+  while (inlineTransaction) {
+    const samePassage = context.inFlight;
+    const accepted = await inlineTransaction;
+    if (!owns() || state.buildEpoch !== epoch || (!accepted && (samePassage || !automatic))) {
+      return false;
+    }
+  }
+  if(!owns())return false;
+  clearTimeout(context.timer);
+  context.timer=null;
   if (!inlineSessions.has(context)) return true;
+  if (context.surface.unmapped) {
+    toast(context.error);
+    return false;
+  }
   if (context.composing || context.previewRecovery) return false;
   if (context.pendingAdjacentDelete) return commitAdjacentPdfDelete(context, automatic);
   const entry = context.entry, draft = context.surface.value;
@@ -3425,6 +4498,11 @@ async function flushInlineEdit(context, format = null, { automatic = false, spli
   if ((format || structure) && text !== entry.text) return false;
   if (!format && !structure && text === entry.text) return true;
   if (automatic && !$('auto').checked) return false;
+  if (isPdfSelectionOnly(entry) || state.view?.inlineIndex?.bySource.get(entry.file)?.get(entry.start) !== entry) {
+    context.error = draftRecoveryMatchFailure;
+    updateControls();
+    return false;
+  }
   if (!fresh() || state.sources[entry.file] !== entry.expected_source) {
     context.error = 'The source changed. Your draft is still on the page.'; updateControls(); return false;
   }
@@ -3517,6 +4595,7 @@ async function flushInlineEdit(context, format = null, { automatic = false, spli
         'Texloom could not verify this edit. Your draft is still on the page.';
       return false;
     }
+    context.error = '';
     context.historyBefore = null;
     if (context.pendingPlainDelete === pendingDelete) context.pendingPlainDelete = null;
     if (context.pendingReplacement === pendingReplacement) context.pendingReplacement = null;
@@ -3529,8 +4608,12 @@ async function flushInlineEdit(context, format = null, { automatic = false, spli
       const old = other.entry;
       if ((structure || multilineReplacement) && other === context) continue;
       if (join && (old === join.first || old === join.second)) {
-        if (other.surface.value === old.text && !other.composing) closeInlineEdit(other);
-        else { joinedDraft = true; other.error = 'The bullet join completed. Your additional draft is still on the page.' }
+        if (other.surface.value === old.text && !other.composing) {
+          closeInlineEdit(other);
+        } else {
+          joinedDraft = true;
+          retainUnmappedDraft(other);
+        }
         continue;
       }
       if (other === context && (policy.emptyPlainParagraph || !text.trim())) {
@@ -3584,21 +4667,35 @@ async function flushInlineEdit(context, format = null, { automatic = false, spli
     inlineTransaction = null; context.inFlight = false; updateControls();
     if (!inlineSessions.has(context)) return;
     const latest = context.surface.value;
-    const mapped=state.view?.inlineIndex?.bySource.get(context.entry.file)?.get(context.entry.start)===context.entry;
-    if(inlineDirty(context)&&(!context.error||latest!==draft&&mapped&&fresh()))queueInlineEdit(context);
-    else if (!context.error && document.activeElement !== context.surface.element) closeInlineEdit(context);
+    const mapped = state.view?.inlineIndex?.bySource.get(context.entry.file)?.get(context.entry.start) === context.entry;
+    if (context.composing) return;
+    if (inlineDirty(context)) {
+      if (state.buildEpoch === epoch && (!context.error || (latest !== draft && mapped && fresh()))) {
+        queueInlineEdit(context);
+      }
+    } else if (!context.error && document.activeElement !== context.surface.element) {
+      closeInlineEdit(context);
+    }
   });
+  updateControls();
   return inlineTransaction;
 }
 
-async function finishInlineEdit({ verify = false, keepFocus = false } = {}) {
+async function finishInlineEdit({ verify = false, keepFocus = false, current = () => true } = {}) {
+  if (!current()) return false;
   if (!verify && hasInlineDrafts() && !$('auto').checked) {
     toast('Choose Compile or Save to apply the pending PDF edits.');
     return false;
   }
   for (const context of inlineSessions) {
     while (inlineSessions.has(context)) {
-      if (!await flushInlineEdit(context, null, { automatic: !verify })) return false;
+      if (!current()) return false;
+      if (!await flushInlineEdit(context, null, { automatic: !verify, owns: current })) return false;
+      if (!current()) return false;
+      if (!inlineSessions.has(context)) break;
+      if (context.composing) {
+        return false;
+      }
       if (context.surface.value === context.entry.text) {
         if (!keepFocus || document.activeElement !== context.surface.element) closeInlineEdit(context);
         break;
@@ -3608,13 +4705,46 @@ async function finishInlineEdit({ verify = false, keepFocus = false } = {}) {
   return true;
 }
 
+function canChooseMode() {
+  return !!state.client && !closingTabs && !homeLauncher.onHome && !state.opening && !state.saving &&
+    !state.mutating && !state.composing && ![...inlineSessions].some(context => context.composing);
+}
+let pdfModeRequest=null;
+async function choosePdfMode(mode){
+  pdfModeRequest?.abort();
+  const active = projectSessions.ownsActivation();
+  if(mode===state.mode||!canChooseMode()||document.querySelector('dialog[open]'))return;
+  const origin=$(mode+'-mode'),client=state.client,generation=homeLauncher.generation;
+  const from=state.mode;
+  origin.focus({preventScroll:true});
+  if(document.activeElement!==origin)return;
+  const attempt=new AbortController(),{signal}=attempt,cancel=()=>attempt.abort();
+  pdfModeRequest=attempt;
+  origin.addEventListener('blur',cancel,{once:true,signal});
+  document.addEventListener('pointerdown',cancel,{capture:true,signal});
+  document.addEventListener('keydown',cancel,{capture:true,signal});
+  document.addEventListener('wheel',cancel,{capture:true,passive:true,signal});
+  window.addEventListener('blur',cancel,{signal});
+  const owns=()=>active()&&canChooseMode()&&!signal.aborted&&pdfModeRequest===attempt&&state.client===client&&
+    homeLauncher.generation===generation&&!homeLauncher.onHome&&!state.opening&&!closingTabs&&
+    state.mode===from&&document.activeElement===origin&&!document.querySelector('dialog[open]');
+  try{
+    if(await finishInlineEdit({current: owns})&&owns())setMode(mode);
+  }catch(error){if(owns())toast(message(error))}
+  finally{cancel();if(pdfModeRequest===attempt)pdfModeRequest=null}
+}
+
 function setMode(value) {
   const changed = state.mode !== value;
   state.mode = value;
-  if (changed) { clearPdfTextRange(); canvas.clear() }
+  if (changed) { pdfSourceJump?.abort(); pdfKeyboardEntry?.abort(); keyboardPdfReturn = null; clearPdfTextRange(); canvas.clear() }
   $('pages').classList.toggle('read-mode', value === 'read');
   $('pages').classList.toggle('inline-mode', value === 'inline');
-  if (value === 'select') sourceHighlight.update(state.objectSelection); else sourceHighlight.clear();
+  if (changed) pdfEditMenu.hide(false);
+  $('pdf-edit-actions').classList.toggle('hidden', value !== 'inline');
+  surfaceElements.scroller.setAttribute('aria-keyshortcuts', value === 'inline' ?
+    'Control+G F6 Enter Shift+F10 Control+Shift+Enter' : value === 'read' ? 'Control+G F6' : 'Control+G F6 Enter');
+  if (value === 'select') sourceHighlight.update(canvas.selection); else sourceHighlight.clear();
   for (const mode of ['select', 'inline', 'read']) {
     $(mode + '-mode').classList.toggle('active', value === mode);
     $(mode + '-mode').setAttribute('aria-pressed', String(value === mode));
@@ -3652,9 +4782,20 @@ editor.onDidChangeModelContent(event => {
 });
 // Monaco's context-menu and accessibility undo paths reach the model methods.
 // Route those through the same native history as keyboard and toolbar actions.
-model.undo = () => undo(); model.redo = () => undo(true);
-editor.addAction({ id: 'texloom.undo', label: 'Undo', precondition: 'texloomCanUndo', contextMenuGroupId: '1_modification', contextMenuOrder: 1, run: () => undo() });
-editor.addAction({ id: 'texloom.redo', label: 'Redo', precondition: 'texloomCanRedo', contextMenuGroupId: '1_modification', contextMenuOrder: 2, run: () => undo(true) });
+model.undo = () => commands.run('undo');
+model.redo = () => commands.run('redo');
+editor.addAction({ id: 'texloom.undo', label: 'Undo', precondition: 'texloomCanUndo', contextMenuGroupId: '1_modification', contextMenuOrder: 1, run: model.undo });
+editor.addAction({ id: 'texloom.redo', label: 'Redo', precondition: 'texloomCanRedo', contextMenuGroupId: '1_modification', contextMenuOrder: 2, run: model.redo });
+for (const earlier of [true, false]) {
+  editor.addAction({
+    id: earlier ? 'texloom.moveEarlier' : 'texloom.moveLater',
+    label: earlier ? 'Move paragraph or list item earlier' : 'Move paragraph or list item later',
+    precondition: 'texloomCanReorder',
+    contextMenuGroupId: '1_modification', contextMenuOrder: earlier ? 3 : 4,
+    keybindings: [monaco.KeyMod.Alt | (earlier ? monaco.KeyCode.PageUp : monaco.KeyCode.PageDown)],
+    run: () => reorderDocumentUnit(earlier)
+  });
+}
 editor.onDidCompositionStart(() => {
   if (!state.composing) {
     state.typingGroup++;
@@ -3681,24 +4822,35 @@ editor.onDidChangeCursorSelection(event => {
   if (event.reason === 3) state.lastHistory = 0;
   sendSelection([event.selection, ...event.secondarySelections]);
 });
-editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => saveProject());
-editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => compile());
-editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyZ, () => undo());
-editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyZ, () => undo(true));
-editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyY, () => undo(true));
+editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => commands.run('save'));
+editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Enter, () => commands.run('compile'));
+editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyZ, model.undo);
+editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyMod.Shift | monaco.KeyCode.KeyZ, model.redo);
+editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyY, model.redo);
 $('edit-form').onsubmit = async event => {
   event.preventDefault(); const context = state.dialog; if (context?.switching) return;
-  const text = $('edit-text').value, plain = $('plain').checked; $('edit-dialog').close();
+  if (!currentTextEditor(context)) {
+    if (context) toast('The selection changed. Reopen the editor from the current PDF.');
+    return;
+  }
+  const text = $('edit-text').value, plain = $('plain').checked;
+  const returnFrameFocus = isPositionedSelectionFrame(context.origin, context.selection);
+  closeTextEditor(true, true);
   if (context?.kind === 'paragraph') return appendParagraph(context, text);
   if (context?.kind === 'text-object') {
-    if (context.identity !== sessionIdentity(state)) return toast('The source changed. Reopen the text editor.');
-    if (context.literalMode) return textOperation(context.selection, { literalEdits: literalChanges(context), spacingEdits: spacingChanges(context) });
-    return textOperation(context.selection, { content: text, plain });
+    if (context.literalMode) return textOperation(context.selection, { literalEdits: literalChanges(context), spacingEdits: spacingChanges(context), returnFrameFocus });
+    return textOperation(context.selection, { content: text, plain, returnFrameFocus });
   }
 
 };
-$('cancel-edit').onclick = () => $('edit-dialog').close();
-$('edit-dialog').addEventListener('close', () => clearDialogPosition($('edit-dialog')));
+$('cancel-edit').onclick = () => closeTextEditor();
+$('edit-dialog').addEventListener('cancel', event => {
+  event.preventDefault();
+  closeTextEditor();
+});
+$('edit-dialog').addEventListener('close', () => {
+  if (!$('edit-dialog').open && state.dialog) closeTextEditor(false);
+});
 window.addEventListener('resize', positionTextEditor);
 if (globalThis.ResizeObserver) new ResizeObserver(positionTextEditor).observe($('edit-dialog'));
 $('plain').onchange = () => {
@@ -3706,18 +4858,34 @@ $('plain').onchange = () => {
   $('edit-help').textContent = plain ? 'Special LaTeX characters are inserted as visible text. Check the PDF for the typeset result.' : 'Edit the LaTeX fragment, including its formatting commands.';
 };
 $('edit-latex').onclick = async () => {
-  const context = state.dialog; if (!context?.literalMode) return; $('edit-latex').disabled = true;
+  const context=state.dialog,dialog=$('edit-dialog'),button=$('edit-latex');
+  const current=()=>dialog.open&&state.dialog===context;
+  if(!currentTextEditor(context)||!context?.literalMode||context.switching)return;
+  button.setAttribute('aria-disabled','true');
   context.switching = true; for (const run of editInputs(context)) run.input.disabled = true;
   try {
     const content = await invoke('preview_text_edit', { content: context.selection.content, document: state.sources[state.project.main], edits: literalChanges(context), spacingEdits: spacingChanges(context) });
-    if (context !== state.dialog || context.identity !== sessionIdentity(state)) throw new StaleCandidate();
+    if(!current())return;
+    if(!currentTextEditor(context))throw new StaleCandidate();
+    const transfer=document.activeElement===button;
     context.literalMode = false; $('edit-text').value = content; $('edit-text').classList.remove('hidden'); $('literal-fields').classList.add('hidden'); $('spacing-fields').classList.add('hidden'); $('edit-latex').classList.add('hidden');
     $('protected-fields').classList.add('hidden'); applyTextInputAppearance($('edit-text'), { plain: false });
     positionTextEditor();
-    $('plain-label').classList.remove('hidden'); $('plain').checked = false; $('plain').disabled = true; $('edit-help').textContent = 'LaTeX mode: edit commands carefully. Changes are compiled before acceptance.'; $('edit-text').focus();
-  } catch (error) { toast(message(error)) } finally { context.switching = false; for (const run of editInputs(context)) run.input.disabled = false; $('edit-latex').disabled = false }
+    $('plain-label').classList.remove('hidden');$('plain').checked=false;$('plain').disabled=true;$('edit-help').textContent='LaTeX mode: edit commands carefully. Changes are compiled before acceptance.';
+    if(transfer)$('edit-text').focus({preventScroll:true});
+  }catch(error){if(current())toast(message(error))}
+  finally{
+    context.switching=false;
+    if(current()){
+      for(const run of editInputs(context))run.input.disabled=false;
+      button.removeAttribute('aria-disabled');
+    }
+  }
 };
-$('compile').onclick = () => compile(); $('save').onclick = saveProject; $('save-copy').onclick = saveProjectCopy; $('recover-save').onclick = showSaveRecovery; $('undo').onclick = () => undo(); $('redo').onclick = () => undo(true); $('show-pdf').onclick = showCurrentSourceInPDF;
+for (const name of ['compile', 'save', 'undo', 'redo']) $(name).onclick = () => commands.run(name);
+$('save-copy').onclick = saveProjectCopy;
+$('recover-save').onclick = showSaveRecovery;
+$('show-pdf').onclick = () => commands.run('showPdf');
 $('cancel-compile').onclick = cancelCompile;
 $('open').onclick = async () => { try { const path = await open({ multiple: false, filters: [{ name: 'LaTeX document', extensions: ['tex'] }] }); if (typeof path === 'string') await openProject(path) } catch (error) { toast(message(error)) } };
 $("export").onclick = async () => {
@@ -3849,25 +5017,27 @@ $('auto').onchange = () => {
   } else if (state.compiled !== state.revision) void compile('auto');
   updateControls();
 };
-$('add-text').onclick = () => {
-  if (!fresh()) return;
-  state.dialog = { kind: 'paragraph', identity: sessionIdentity(state) };
+function openParagraphEditor() {
+  if (state.dialog || document.querySelector('dialog[open]')) return;
+  state.dialog = { kind: 'paragraph', identity: sessionIdentity(state), ...editDialogOwner($('preview-scroll')) };
   showEditor('Add paragraph at end of document', '', true, true);
   $('plain-label').classList.add('hidden');
   $('edit-help').textContent = 'Enter one paragraph of plain text.';
+}
+for (const name of ['before', 'after', 'edit', 'source', 'detach', 'reset']) {
+  $('object-' + name).onclick = () => canvas.command(name);
+}
+$('object-add-lines').onchange=event=>{
+  if(event.currentTarget.checked)toast('Click another text line on this page to add it to the selection.');
 };
-$('object-before').onclick = () => canvas.reorderNearby(true);
-$('object-after').onclick = () => canvas.reorderNearby(false);
-$('object-edit').onclick = () => editText();
-$('object-source').onclick = () => showSource(state.objectSelection);
-$('object-detach').onclick = () => textOperation(state.objectSelection, { detach: true });
-$('object-reset').onclick = () => { const selection = state.objectSelection; if (selection?.kind === 'object') moveText(selection, -selection.dx, -selection.dy) };
 $('object-apply').onclick = () => {
-  const selection = state.objectSelection; if (!selection) return;
-  moveText(selection, Number($('object-dx').value) * PT_PER_MM - (selection.dx || 0), Number($('object-dy').value) * PT_PER_MM - (selection.dy || 0))
+  const selection = canvas.selection;
+  if (!selection) return;
+  canvas.command('move', selection, Number($('object-dx').value) * PT_PER_MM - (selection.dx || 0),
+    Number($('object-dy').value) * PT_PER_MM - (selection.dy || 0));
 };
 for (const mode of ['select', 'inline', 'read']) {
-  $(mode + '-mode').onclick = async () => { if (await finishInlineEdit()) setMode(mode) };
+  $(mode+'-mode').onclick=()=>choosePdfMode(mode);
 }
 for (const id of ['compile', 'undo', 'redo', 'zoom-in', 'zoom-out', 'fit']) {
   $(id).addEventListener('mousedown', event => {
@@ -3884,7 +5054,9 @@ function relayoutWorkspacePDF() {
   }
   // A width change moves the page shell. Keep the draft at its existing PDF coordinates.
   for (const { surface, entry } of inlineSessions) {
-    if (surface.page) surface.position(surface.page, entry, view.scale, surfaceElements.scroller);
+    if (surface.page && !surface.unmapped) {
+      surface.position(surface.page, entry, view.scale, surfaceElements.scroller);
+    }
   }
 }
 const paneDivider = $('pane-divider'), workspacePanes = $('workspace-panes');
@@ -3936,6 +5108,30 @@ paneDivider.onkeydown = event => {
   event.preventDefault(); applySourceShare(value);
 };
 paneDivider.ondblclick = () => applySourceShare(defaultSourceShare);
+
+const paneWidthDialog = $('pane-width-dialog'), sourceWidthControl = $('source-width');
+sourceWidthControl.min = String(minSourceShare);
+sourceWidthControl.max = String(maxSourceShare);
+function showSourceWidthValue() {
+  const value = sourceWidthControl.value + '%';
+  $('source-width-value').textContent = value;
+  sourceWidthControl.setAttribute('aria-valuetext', value);
+}
+$('pane-widths').onclick = event => {
+  if (homeLauncher.onHome || paneDrag || document.querySelector('dialog[open]')) return;
+  sourceWidthControl.value = String(sourceShare);
+  showSourceWidthValue();
+  event.currentTarget.focus({ preventScroll: true });
+  paneWidthDialog.showModal();
+};
+sourceWidthControl.oninput = showSourceWidthValue;
+$('pane-width-cancel').onclick = () => paneWidthDialog.close();
+$('pane-width-form').onsubmit = event => {
+  event.preventDefault();
+  if (!paneWidthDialog.open) return;
+  if (!homeLauncher.onHome) applySourceShare(sourceWidthControl.valueAsNumber);
+  paneWidthDialog.close();
+};
 $('toggle-files').onmousedown = event => {
   if (event.button === 0 && document.activeElement === inlineEditContext?.surface.element) event.preventDefault();
 };
@@ -3993,7 +5189,24 @@ async function stopTabPreview(session) {
   await session.client.cancel();
   await job.done;
 }
-async function closeProjectTab(id, { duringClose = false, decision = null } = {}) {
+function captureCurrentEdits() {
+  return captureCloseEdits(state, () => {
+    const contexts = [...inlineSessions];
+    if (inlineTransaction || inlineCutPending || contexts.some(context => context.composing)) return null;
+    return contexts.filter(inlineDirty);
+  });
+}
+
+function lockProjectForClose(locked) {
+  // Ordinary Save permits more typing. A native close releases the document,
+  // so stop new input for the final flush and close request only.
+  state.saving = locked;
+  surfaceElements.scroller.inert = locked;
+  editorReadOnly();
+  updateControls();
+}
+
+async function closeProjectTab(id, { duringClose = false, approved = null } = {}) {
   if (closingProjectTab || (closingTabs && !duringClose)) return false;
   const session = projectSessions.items.get(id);
   if (!session) return false;
@@ -4003,7 +5216,7 @@ async function closeProjectTab(id, { duringClose = false, decision = null } = {}
     const active = projectSessions.active?.project.id;
     const returnTo = !duringClose && active !== id ? active : null;
     const returnHome = !duringClose && homeLauncher.onHome;
-    try { return await closeSelectedProjectTab(id, duringClose, decision, returnTo) }
+    try { return await closeSelectedProjectTab(id, duringClose, approved, returnTo) }
     finally {
       if (returnTo && projectSessions.active?.project.id === id && projectSessions.items.has(returnTo)) {
         await switchProjectTab(returnTo);
@@ -4011,31 +5224,40 @@ async function closeProjectTab(id, { duringClose = false, decision = null } = {}
       if (returnHome && !homeLauncher.onHome) void homeLauncher.show();
     }
   } catch (error) { toast(message(error)); return false }
-  finally { closingProjectTab = false }
+  finally {
+    closingProjectTab = false;
+    updateControls();
+  }
 }
 
-async function closeSelectedProjectTab(id, duringClose, decision, returnTo) {
+async function closeSelectedProjectTab(id, duringClose, approved, returnTo) {
   if (projectSessions.active?.project.id !== id && !await switchProjectTab(id, { duringClose, schedule: false })) return false;
-  if (!canParkProject(state) || inlineTransaction || [...inlineSessions].some(context => context.composing)) {
+  const owns = projectSessions.ownsActivation();
+  let current = approved ?? captureCurrentEdits();
+  if (!canParkProject(state) || !current()) {
     toast('Finish the current edit before closing the project.'); return false
   }
-  if (dirty() || hasInlineDrafts()) {
-    const action = decision ?? await chooseUnsavedAction();
+  if (!approved && (dirty() || hasInlineDrafts())) {
+    const action = await chooseUnsavedAction();
+    if (!owns() || !current() || !canParkProject(state)) return false;
     if (action === 'save') {
-      await saveProject();
-      if (dirty() || hasInlineDrafts()) return false;
+      const saved = await saveProject();
+      if (!saved || !owns() || dirty() || hasInlineDrafts()) return false;
+      current = captureCurrentEdits();
     } else if (action !== 'discard') return false;
   }
   const client = state.client, project = state.project;
-  if (project?.id !== id) return false;
-  state.saving = true; editorReadOnly(); updateControls();
+  if (!owns() || project?.id !== id || !canParkProject(state) || !current()) return false;
+  lockProjectForClose(true);
   try {
     await client.flush();
+    if (!owns() || !current()) throw Error('The edits changed before closing. Review them and try again.');
     const reply = await invoke('close_document', { projectId: id, revision: client.snapshot.revision, discardRecovery: true });
     if (reply?.warning) toast(reply.warning);
   } catch (error) { toast(message(error)); return false }
-  finally { state.saving = false; editorReadOnly(); updateControls() }
+  finally { lockProjectForClose(false) }
   const oldView = state.view, oldPDF = state.pdf;
+  const focus=captureProjectTransitionFocus({last:projectSessions.items.size===1});
   for (const context of inlineSessions) closeInlineEdit(context);
   parkCurrentProject(); projectSessions.forget(id);
   const next = projectSessions.items.has(returnTo) ? returnTo : [...projectSessions.items.keys()].at(-1);
@@ -4046,11 +5268,23 @@ async function closeSelectedProjectTab(id, duringClose, decision, returnTo) {
     Object.assign(state, {
       project: null, client: null, sources: {}, saved: {}, savedProfile: null, file: '', engine: 'auto',
       revision: 0, compiled: -1, result: null, pdf: null, view: null, recovery: null, restoredDirty: false, compileApproved: false, compileFeedback: null,
-      canUndo: false, canRedo: false
+      canUndo: false, canRedo: false, mode: 'inline', pending: false, cancelRequested: false, zoom: 0
     });
+    resetEmptyPreview();
+    renderDiagnostics([]);
+    renderSaveRecoveries();
+    setupHelp.update(null);
+    $('pdf-query').value = '';
+    $('project-name').textContent = 'Document studio';
+    $('save-copy').classList.add('hidden');
+    $('log').textContent = '';
+    $('banner').textContent = '';
+    $('banner').classList.add('hidden');
+    setCompilerOutput(false);
     syncEditor(); status(); updateControls(); void homeLauncher.show();
   }
-  oldView?.dispose();
+  settleProjectTransitionFocus(focus);
+  try { oldView?.dispose() } catch (error) { toast(message(error)) }
   if (oldPDF) try { await oldPDF.destroy() } catch (error) { toast(message(error)) }
   return true;
 }
@@ -4065,20 +5299,25 @@ async function closeAllProjectTabs(mainId) {
     // Gather choices before releasing any project. Cancel leaves every tab open.
     for (const id of [mainId, ...[...projectSessions.items.keys()].filter(id => id !== mainId)]) {
       if (!await switchProjectTab(id, { duringClose: true, schedule: false })) return;
+      const current = captureCurrentEdits();
+      if (!current()) return toast('Finish the current edit before closing the project.');
       const decision = dirty() || hasInlineDrafts() ? await chooseUnsavedAction() : 'discard';
       if (decision !== 'save' && decision !== 'discard') return;
-      decisions.set(id, decision);
+      if (!current()) return toast('The edits changed. Review them before closing.');
+      decisions.set(id, { decision, current });
     }
     // Run all requested saves before discarding any other tab.
-    for (const [id, decision] of decisions) {
-      if (decision !== 'save') continue;
+    for (const [id, choice] of decisions) {
+      if (choice.decision !== 'save') continue;
       if (!await switchProjectTab(id, { duringClose: true, schedule: false })) return;
       await stopTabPreview(projectSessions.active);
-      await saveProject();
-      if (dirty() || hasInlineDrafts()) return;
+      if (!choice.current()) return toast('The edits changed. Review them before saving.');
+      const saved = await saveProject();
+      if (!saved || dirty() || hasInlineDrafts()) return;
+      choice.current = captureCurrentEdits();
     }
-    for (const id of decisions.keys()) {
-      if (!await closeProjectTab(id, { duringClose: true, decision: 'discard' })) return;
+    for (const [id, choice] of decisions) {
+      if (!await closeProjectTab(id, { duringClose: true, approved: choice.current })) return;
     }
     ready = true;
   } finally {
@@ -4087,7 +5326,7 @@ async function closeAllProjectTabs(mainId) {
       if (onHome) void homeLauncher.show();
     }
     closingTabs = false;
-    editorReadOnly();
+    editorReadOnly(); updateControls();
     if (!ready) resumeProjectCompile();
   }
   await getCurrentWindow().close();
@@ -4104,10 +5343,25 @@ function chooseUnsavedAction() {
 }
 const closeController = new CloseController({
   getState: () => state, isDirty: () => dirty() || hasInlineDrafts(), confirm, invoke, notify: toast,
+  ownsActivation: () => projectSessions.ownsActivation(),
+  captureEdits: captureCurrentEdits,
+  beforeClose: async () => {
+    await stopTabPreview(projectSessions.active);
+    if (state.busy || inlineTransaction) throw Error('Finish the current operation before closing.');
+  },
+  onClosed: () => {
+    clearTimeout(state.compileTimer);
+    state.client?.disconnect();
+    endWorkspaceInput();
+    canvas.destroy();
+    projectTabs.dispose();
+    pdfSearch.reset();
+    pdfNavigation.dispose();
+  },
   chooseUnsavedAction: draftRecoveryEnabled ? null : chooseUnsavedAction, saveProject,
   closeWindow: () => getCurrentWindow().close(),
-  lock: () => { state.saving = true; editorReadOnly(); updateControls() },
-  unlock: () => { state.saving = false; editorReadOnly(); updateControls() }
+  lock: () => lockProjectForClose(true),
+  unlock: () => lockProjectForClose(false)
 });
 getCurrentWindow().onCloseRequested(event => {
   if (closingProjectTab) { event.preventDefault(); return }
@@ -4129,38 +5383,133 @@ getCurrentWindow().onCloseRequested(event => {
   }
   return closeController.handle(event);
 });
-// Tab navigation is available even when the editor owns keyboard focus.
-window.addEventListener('keydown', event => {
-  if (event.defaultPrevented || event.isComposing || !event.ctrlKey || event.altKey || event.metaKey || event.shiftKey ||
-    document.querySelectorAll('dialog[open]').length) return;
-  if (event.key === 'w' || event.key === 'W') {
-    const id = projectSessions.active?.project.id;
-    if (!id || homeLauncher.onHome) return;
-    event.preventDefault(); event.stopPropagation(); void closeProjectTab(id);
+async function focusVisiblePdfCaret(scroller){
+  if(!fresh()||!state.view)return toast('Compile the current source before typing in the PDF.');
+  const view=state.view,identity=sessionIdentity(state),scale=view.scale;
+  const {scrollTop,scrollLeft}=scroller;
+  pdfKeyboardEntry?.abort();
+  const attempt=new AbortController(),{signal}=attempt;
+  pdfKeyboardEntry=attempt;
+  const cancel=()=>attempt.abort();
+  scroller.addEventListener('blur',cancel,{once:true,signal});
+  document.addEventListener('pointerdown',cancel,{capture:true,signal});
+  document.addEventListener('wheel',cancel,{capture:true,passive:true,signal});
+  document.addEventListener('keydown',cancel,{capture:true,signal});
+  window.addEventListener('blur',cancel,{signal});
+  const current=()=>!signal.aborted&&!closingTabs&&!homeLauncher.onHome&&state.mode==='inline'&&
+    state.view===view&&view.scale===scale&&sessionIdentity(state)===identity&&fresh()&&
+    document.activeElement===scroller&&scroller.scrollTop===scrollTop&&scroller.scrollLeft===scrollLeft;
+  const viewport=scroller.getBoundingClientRect();
+  const insideViewport=({left,right,top,bottom})=>left<viewport.right&&right>viewport.left&&
+    top<viewport.bottom&&bottom>viewport.top;
+  try{
+    const saved=keyboardPdfReturn;
+    keyboardPdfReturn=null;
+    if(saved?.selection.view===view&&saved.identity===identity){
+      const point=saved.selection.range?.head??saved.selection.caret;
+      const page=view.pages[(point.row?.line.page??point.entry.page)-1];
+      const hit=point.row&&page?.inlineLineHits?.get(point.row.line.originalLine||point.row.line);
+      if(hit?.isConnected&&insideViewport(hit.getBoundingClientRect())&&current()){
+        restorePdfSelection(saved.selection);
+        if(document.activeElement!==scroller)return;
+      }
+    }
+    const parked = inlineEditContext;
+    if (parked && parked.lastSelection && inlineSessions.has(parked)) {
+      const { entry, surface, lastSelection: selection } = parked;
+      if (!isPdfSelectionOnly(entry) && view.inlineIndex?.bySource.get(entry.file)?.get(entry.start) === entry) {
+        const row = surface.rowAt(selection.head, entry.rows);
+        const page = row && view.pages[(row.line.page ?? entry.page) - 1];
+        const hit = row && page?.inlineLineHits?.get(row.line.originalLine || row.line);
+        if (hit?.isConnected && surface.element.isConnected && insideViewport(hit.getBoundingClientRect()) &&
+          current() && selection.anchor <= surface.value.length && selection.head <= surface.value.length) {
+          if (surface.page !== page) surface.position(page, entry, view.scale, scroller);
+          surface.select(selection.head, surface.rowAt(selection.head), selection.anchor,
+            surface.verticalX, surface.affinityAt(selection.head));
+          surface.drawSelection();
+          if (document.activeElement === surface.element) return;
+        }
+      }
+    }
+    for(const page of pagesInVerticalRange(view.pages,viewport.top,viewport.bottom)){
+      if(!insideViewport(page.shell.getBoundingClientRect()))continue;
+      if(view.lazy){
+        try{
+          await view.ensurePage(page.number);
+          if(!current())return;
+          await view.loadDirectionalPage?.(page.number);
+        }catch{if(!current())return;continue}
+      }
+      if(!current())return;
+      for(const line of page.lines){
+        const hit=page.inlineLineHits?.get(line),mapped=view.inlineIndex?.byLine.get(line);
+        if(!hit?.isConnected||!insideViewport(hit.getBoundingClientRect())||
+          !mapped||isPdfSelectionOnly(mapped.entry))continue;
+        const {entry,row}=mapped;
+        const point={entry,row,offset:row.start};
+        if(focusMappedPdfPoint(point,{reveal:false}))return;
+        const first=rangePointAtRow(entry,row,row.line.x);
+        if(first&&focusMappedPdfPoint(first,{reveal:false}))return;
+      }
+    }
+    if(current())toast('No editable PDF text is visible here. Scroll to a mapped passage or use the source editor.');
+  }finally{
+    attempt.abort();
+    if(pdfKeyboardEntry===attempt)pdfKeyboardEntry=null;
+  }
+}
+window.addEventListener('keydown',event=>{
+  if(event.key!=='F6'||event.defaultPrevented||event.isComposing||event.ctrlKey||event.metaKey||
+    event.altKey||event.shiftKey||!state.project||homeLauncher.onHome||closingTabs||state.composing||
+    inlineEditContext?.composing||document.querySelector('dialog[open]'))return;
+  const scroller=surfaceElements.scroller;
+  if($('pdf-preview').contains(document.activeElement)){
+    rememberPdfKeyboardReturn();
+    event.preventDefault();
+    editor.focus();
+  }else if(editor.hasTextFocus()){
+    event.preventDefault();
+    scroller.focus({preventScroll:true});
+  }
+},true);
+surfaceElements.scroller.addEventListener('keydown',event=>{
+  if(event.defaultPrevented||event.isComposing||event.ctrlKey||event.metaKey||event.altKey||event.shiftKey||
+    homeLauncher.onHome||closingTabs)return;
+  const scroller=surfaceElements.scroller,{target,key}=event;
+  if(target===scroller&&key==='Enter'&&state.mode!=='read'){
+    event.preventDefault();
+    if(state.mode==='select')canvas.focusVisibleSelectionLine(scroller);
+    else void focusVisiblePdfCaret(scroller);
     return;
   }
-  if (event.key !== 'PageUp' && event.key !== 'PageDown') return;
-  const ids = [...projectSessions.items.keys()];
-  if (!ids.length) return;
-  event.preventDefault(); event.stopPropagation();
-  const current = homeLauncher.onHome ? -1 : ids.indexOf(projectSessions.active?.project.id);
-  const step = event.key === 'PageDown' ? 1 : -1;
-  const index = current < 0 ? (step > 0 ? 0 : ids.length - 1) : (current + step + ids.length) % ids.length;
-  void switchProjectTab(ids[index]);
-}, true);
-document.addEventListener('keydown', event => {
-  if (homeLauncher.onHome || editor.hasTextFocus() || document.querySelectorAll('dialog[open]').length || event.target.closest('input,textarea,select,[contenteditable]')) return;
-  if (event.ctrlKey || event.metaKey) {
-    if (event.key.toLowerCase() === 's') { event.preventDefault(); saveProject() }
-    else if (event.key === 'Enter') { event.preventDefault(); compile() }
-    else if (event.key.toLowerCase() === 'z') { event.preventDefault(); undo(event.shiftKey) }
-    else if (event.key.toLowerCase() === 'y') { event.preventDefault(); undo(true) }
+  if(state.mode!=='select')return;
+  if(key==='Escape'&&target?.matches?.('.line-hit,.text-object-frame')){
+    event.preventDefault();
+    canvas.clear();
+    scroller.focus({preventScroll:true});
+  }else if((key==='ArrowUp'||key==='ArrowDown')&&target?.matches?.('.line-hit')&&
+    canvas.focusAdjacentSelectionLine(target,key==='ArrowUp'?-1:1)){
+    event.preventDefault();
   }
 });
+document.addEventListener('keydown', event => {
+  const command = workspaceShortcut(event);
+  if (!command || homeLauncher.onHome || editor.hasTextFocus() || document.querySelector('dialog[open]') ||
+      event.target.closest?.('input,textarea,select,[contenteditable]')) return;
+  event.preventDefault();
+  void commands.run(command);
+});
 $('recovery-choice').onchange = renderRecoveryFiles;
-$('layout-controls').onclick = openLayoutControls;
-$('controls-close').onclick = () => { $('controls-dialog').close(); layoutContext = null };
-$('controls-dialog').addEventListener('close', () => { if (!$('controls-dialog').open) layoutContext = null });
+$('layout-controls').onclick = () => commands.run('layout');
+$('controls-close').onclick=()=>$('controls-dialog').close();
+$('controls-dialog').addEventListener('close',()=>{
+  if($('controls-dialog').open)return;
+  const context=layoutContext;layoutContext=null;
+  if(!context||document.activeElement!==document.body||state.client!==context.client||
+      homeLauncher.onHome||homeLauncher.generation!==context.generation)return;
+  if(!context.origin.disabled&&context.origin.isConnected)context.origin.focus({preventScroll:true});
+  else editor.focus();
+});
 $('controls-style-apply').onclick = () => applyLayoutControl(layoutContext, { control: null, selection: layoutContext?.selection, key: 'style', value: $('controls-style').value });
 $('recovery-finish').onclick = () => applySaveRecovery(true);
 $('recovery-rollback').onclick = () => applySaveRecovery(false);

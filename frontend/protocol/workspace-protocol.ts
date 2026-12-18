@@ -102,7 +102,12 @@ export function acceptWorkspaceReply<C extends keyof WorkspaceRequests>(name: C,
       require(nonempty(r.path) && !paths.has(r.path) && nonempty(r.name) && nonempty(r.main) && engine(r.engine) && integer(r.opened)); paths.add(r.path);
     }
   } else if (name === 'import_project_archive' || name === 'convert_encoding' || name === 'create_project') { record(value, ['path']); require(nonempty(value.path)); }
-  else if (name === 'import_image') { record(value, ['asset', 'sha256']); require(text(value.asset) && /^images\/image-[0-9a-f]{32}\.(png|jpe?g|pdf)$/u.test(value.asset) && hash(value.sha256)); }
+  else if (name === 'import_image') {
+    record(value, ['asset', 'sha256']);
+    require(text(value.asset) && hash(value.sha256));
+    const owned = /^images\/texloom-([0-9a-f]{64})\.(png|jpe?g|pdf)$/u.exec(value.asset);
+    require(owned ? owned[1] === value.sha256 : /^images\/image-[0-9a-f]{32}\.(png|jpe?g|pdf)$/u.test(value.asset));
+  }
   else if (name === 'review_encoding') {
     record(value, ['root', 'fingerprint', 'files']); require(nonempty(value.root) && hash(value.fingerprint) && Array.isArray(value.files));
     const files = new Set();

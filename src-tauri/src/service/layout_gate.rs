@@ -219,6 +219,9 @@ enum Policy {
     InsertImage { asset: String },
     ResizeRasterImage,
     RemoveImageReference,
+    FigureCaption(String),
+    FigureOrder,
+    TableContent { before: Vec<String>, after: Vec<String>, caption: Option<String> },
     Move {
         marker: String,
         dx: f64,
@@ -238,6 +241,7 @@ enum Policy {
         original_order: Vec<String>,
         new_order: Vec<usize>,
         starts_after_heading: bool,
+        list_items: bool,
         before_probe: Sources,
         after_probe: Sources,
     },
@@ -375,11 +379,18 @@ fn adapter_approval(request: super::AdapterRequest) -> Result<(Sources, Policy)>
     let removes_image = request.key == "remove_image_reference";
     let styles_text = request.key == "style";
     let inserted_asset = (request.key == "insert_image").then(|| request.value.clone());
+    let caption = (request.key == "figure_caption").then(|| request.value.trim().to_owned());
     let (plan, effect) = super::adapters::plan_with_policy(request)?;
     let policy = if effect == ParameterEffect::ParagraphSpacing {
         Policy::ParagraphSpacing
     } else if effect == ParameterEffect::LocalRasterResize {
         Policy::ResizeRasterImage
+    } else if effect == ParameterEffect::FigureCaption {
+        Policy::FigureCaption(caption.ok_or("Missing figure caption")?)
+    } else if effect == ParameterEffect::FigureOrder {
+        Policy::FigureOrder
+    } else if let ParameterEffect::TableContent { before, after, caption } = effect {
+        Policy::TableContent { before, after, caption }
     } else if removes_image {
         Policy::RemoveImageReference
     } else if let Some(asset) = inserted_asset {
@@ -630,6 +641,7 @@ impl Plan {
                         intent: Box::new(plan.intent),
                         original_order: plan.original_order, new_order: plan.new_order,
                         starts_after_heading: plan.starts_after_heading,
+                        list_items: plan.list_items,
                         before_probe: plan.before_probe, after_probe: plan.after_probe,
                     })
                 } else if matches!(request.action.as_str(), "replace_source" | "append_paragraph" | "move_source" | "edit_plain_flow" | "split_bullet_item" | "join_bullet_items" | "insert_inline_soft_break" | "delete_plain_range" | "replace_plain_range" | "split_plain_paragraph" | "insert_inline_continuation") {
@@ -1287,8 +1299,95 @@ struct LayoutContentEvidence {
     images: BTreeMap<(i64, i64), usize>,
     other_graphics: BTreeMap<i32, usize>,
     text: [u8; 32],
+    reading_text: String,
     links: [u8; 32],
     outline: Option<String>,
+}
+
+fn append_reading_text(output: &mut String, text: &str) {
+    for ch in text.chars().filter(|ch| !ch.is_whitespace()) {
+        match ch {
+            'ﬀ' => output.push_str("ff"),
+            'ﬁ' => output.push_str("fi"),
+            'ﬂ' => output.push_str("fl"),
+            'ﬃ' => output.push_str("ffi"),
+            'ﬄ' => output.push_str("ffl"),
+            _ => output.push(ch),
+        }
+    }
+}
+
+fn verify_figure_change(before: &LayoutContentEvidence, after: &LayoutContentEvidence, caption: Option<&str>) -> Result<()> {
+    if before.images.is_empty() || before.images != after.images || before.other_graphics != after.other_graphics ||
+        before.links != after.links || before.outline.is_none() || before.outline != after.outline ||
+        before.raster == after.raster
+    {
+        return Err("The figure change could not be isolated from other content or had no visible effect.".into());
+    }
+    if let Some(value) = caption {
+        let mut expected = String::new();
+        append_reading_text(&mut expected, value);
+        if expected.is_empty() || before.reading_text == after.reading_text ||
+            !after.reading_text.contains(expected.as_str())
+        {
+            return Err("The requested caption could not be confirmed in the typeset text.".into());
+        }
+    } else {
+        // Source planning swaps two intact blocks. Numbering and caption
+        // order may change but the visible character inventory must survive.
+        let inventory = |text: &str| {
+            let mut counts = BTreeMap::new();
+            for ch in text.chars() {
+                *counts.entry(ch).or_insert(0usize) += 1;
+            }
+            counts
+        };
+        if inventory(&before.reading_text) != inventory(&after.reading_text) {
+            return Err("The move would change text outside the supported figure order.".into());
+        }
+    }
+    Ok(())
+}
+
+fn verify_table_change(
+    before: &LayoutContentEvidence,
+    after: &LayoutContentEvidence,
+    original: &[String],
+    candidate: &[String],
+    caption: Option<&str>,
+) -> Result<()> {
+    if before.images != after.images || before.links != after.links ||
+        before.outline.is_none() || before.outline != after.outline {
+        return Err("The table change would affect images, navigation or links.".into());
+    }
+    let normalize = |text: &str| {
+        let mut result = String::new();
+        append_reading_text(&mut result, text);
+        result
+    };
+    if let Some(caption) = caption {
+        if before.raster == after.raster || !after.reading_text.contains(&normalize(caption)) {
+            return Err("The typeset table caption could not be confirmed.".into());
+        }
+        return Ok(());
+    }
+    // Inserting a blank final row need not move any ink. Other changes
+    // must have the exact character delta derived from the parsed cells.
+    if original.len() == candidate.len() && original != candidate && before.raster == after.raster {
+        return Err("The requested table edit did not affect the rendered page.".into());
+    }
+    let mut delta = BTreeMap::new();
+    let mut count = |text: &str, sign: i64| {
+        for ch in text.chars() { *delta.entry(ch).or_insert(0i64) += sign; }
+    };
+    count(&before.reading_text, 1);
+    count(&after.reading_text, -1);
+    for value in original { count(&normalize(value), -1); }
+    for value in candidate { count(&normalize(value), 1); }
+    if delta.values().any(|n| *n != 0) {
+        return Err("The visible text change does not match the table cells.".into());
+    }
+    Ok(())
 }
 
 fn removes_one_image(before: &BTreeMap<(i64, i64), usize>, after: &BTreeMap<(i64, i64), usize>) -> bool {
@@ -1319,6 +1418,11 @@ impl Backend {
                     .join(Uuid::new_v4().simple().to_string()),
             )
         })());
+        self.runtime_record = super::runtime_record::Recorder::opt_in(
+            &self.root,
+            &resources,
+            matches!(&self.verifier, Some(Ok(_))),
+        );
         self
     }
     pub(super) fn layout_build(&self, id: &str) -> Result<Arc<Build>> {
@@ -1376,6 +1480,10 @@ impl Backend {
         Plan::prepare(build, session, proposed, operation)
     }
     fn layout_content_evidence(&self, build: &Build, cancel: &Cancellation) -> Result<LayoutContentEvidence> {
+        self.collect_layout_content(build, cancel, false)
+    }
+
+    fn collect_layout_content(&self, build: &Build, cancel: &Cancellation, retain_text: bool) -> Result<LayoutContentEvidence> {
         use sha2::{Digest, Sha256};
         build.receipt.verify()?;
         let sha = &build.receipt.outputs.get(".out/preview.pdf").ok_or("PDF receipt is missing")?.sha256;
@@ -1384,6 +1492,7 @@ impl Backend {
             .as_ref().map_err(Clone::clone)?;
         let (mut images, mut other_graphics) = (BTreeMap::new(), BTreeMap::new());
         let (mut text, mut links) = (Sha256::new(), Sha256::new());
+        let mut reading_text = String::new();
         let mut raster = Vec::new();
         let (mut start, mut total, mut outline) = (0, None, None);
         loop {
@@ -1397,6 +1506,12 @@ impl Backend {
             total = Some(window.page_total);
             raster.extend(window.view.rasters.into_iter().map(|page| page.pixels));
             for glyph in window.view.glyphs {
+                if retain_text {
+                    append_reading_text(&mut reading_text, &glyph.text);
+                    if reading_text.len() > 16 * 1024 * 1024 {
+                        return Err("Typeset text exceeds the layout inspection budget.".into());
+                    }
+                }
                 text.update((glyph.text.len() as u64).to_le_bytes());
                 text.update(glyph.text);
             }
@@ -1422,7 +1537,7 @@ impl Backend {
             if start == window.page_total {
                 return Ok(LayoutContentEvidence {
                     images, other_graphics, text: text.finalize().into(), links: links.finalize().into(),
-                    raster, outline,
+                    raster, outline, reading_text,
                 });
             }
         }
@@ -2067,6 +2182,20 @@ impl Backend {
                     &lease.cancel,
                 )?;
             }
+            Policy::TableContent { before, after, caption } => {
+                let original = self.collect_layout_content(&plan.baseline, &lease.cancel, true)?;
+                let candidate = self.collect_layout_content(&build, &lease.cancel, true)?;
+                verify_table_change(&original, &candidate, before, after, caption.as_deref())?;
+            }
+            Policy::FigureCaption(_) | Policy::FigureOrder => {
+                let before = self.collect_layout_content(&plan.baseline, &lease.cancel, true)?;
+                let after = self.collect_layout_content(&build, &lease.cancel, true)?;
+                let caption = match &plan.policy {
+                    Policy::FigureCaption(text) => Some(text.as_str()),
+                    _ => None,
+                };
+                verify_figure_change(&before, &after, caption)?;
+            }
             Policy::InsertRasterImage { .. } | Policy::ResizeRasterImage | Policy::RemoveImageReference => {
                 let before = self.layout_content_evidence(&plan.baseline, &lease.cancel)?;
                 let after = self.layout_content_evidence(&build, &lease.cancel)?;
@@ -2094,7 +2223,7 @@ impl Backend {
                     return Err(refusal.into());
                 }
             }
-            Policy::Reorder { original_order, new_order, starts_after_heading, before_probe, after_probe, .. } => {
+            Policy::Reorder { original_order, new_order, starts_after_heading, list_items, before_probe, after_probe, .. } => {
                 let before = self.equivalent_text_probe(request, before_probe, &plan.baseline, lease)?;
                 let after = self.equivalent_text_probe(request, after_probe, &build, lease)?;
                 let mut original_glyphs = None;
@@ -2102,8 +2231,14 @@ impl Backend {
                 let first_after = new_order[0];
                 let exchanges_heading_slot = *starts_after_heading && first_after != 0;
                 let compare_marker = |(index, marker): (usize, &String)| -> Result<_> {
-                    let old = self.inspect_layout(&before, Some(marker), &lease.cancel)?;
-                    let next = self.inspect_layout(&after, Some(marker), &lease.cancel)?;
+                    let mut old = self.inspect_layout(&before, Some(marker), &lease.cancel)?;
+                    let mut next = self.inspect_layout(&after, Some(marker), &lease.cancel)?;
+                    if *list_items {
+                        // Numbers and bullets belong to their slots. Keep them in the
+                        // protected sequence when the item bodies exchange places.
+                        exclude_list_label(&mut old.view.glyphs)?;
+                        exclude_list_label(&mut next.view.glyphs)?;
+                    }
                     let changes_heading_slot = exchanges_heading_slot && (index == 0 || index == first_after);
                     let indent_shift = verify_reorder_identity(&old.view, &next.view, changes_heading_slot)?;
                     let old_bounds = reorder_bounds(&old.view)?;

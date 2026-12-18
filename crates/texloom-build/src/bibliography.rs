@@ -301,16 +301,7 @@ pub fn execute(
             cancel,
             Some(Duration::from_secs(60)),
         )?;
-        let paths = output
-            .text
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .collect::<Vec<_>>();
-        if paths.len() != 1 {
-            return Err("The bibliography style lookup was ambiguous".into());
-        }
-        let path = PathBuf::from(paths[0])
+        let path = bibliography_style_path(&output.text)?
             .canonicalize()
             .map_err(|e| e.to_string())?;
         if !snapshot::toolchain_roots(&receipt.compiler.path)
@@ -405,6 +396,19 @@ pub fn execute(
     }
     receipt.generated_inputs.insert(".out/preview.bbl".into());
     Ok(format!("\n--- {} ---\n{}", recipe.tool, result.text))
+}
+
+fn bibliography_style_path(output: &str) -> Result<&Path> {
+    // MiKTeX can report pending maintenance on stderr alongside its result.
+    let mut lines = output.lines().map(str::trim).filter(|line| {
+        !line.is_empty()
+            && !line.starts_with("kpsewhich: major issue:")
+            && !line.starts_with("kpsewhich: minor issue:")
+    });
+    match (lines.next(), lines.next()) {
+        (Some(path), None) => Ok(Path::new(path)),
+        _ => Err("The bibliography style lookup was ambiguous".into()),
+    }
 }
 
 #[cfg(test)]

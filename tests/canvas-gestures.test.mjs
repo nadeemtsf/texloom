@@ -9,13 +9,15 @@ class Element{
  addEventListener(name,fn){this.events.set(name,fn)}
  removeEventListener(name,fn){if(this.events.get(name)===fn)this.events.delete(name)}
  setAttribute(){}
+ closest(){return null}
+ matches(){return false}
  setPointerCapture(id){this.capture=id}
- focus(options){this.focused=options}
+ focus(options){this.focused=options;document.activeElement=this}
  getContext(){return {drawImage(){}}}
  remove(){this.removed=true}
 }
 function setup({scale=1,mode='select',revision=0}={}){
- const generated=[];globalThis.document={addEventListener(){},removeEventListener(){},querySelectorAll:()=>[],createElement:()=>{const e=new Element();generated.push(e);return e}};
+ const generated=[];globalThis.document={addEventListener(){},removeEventListener(){},querySelector:()=>null,querySelectorAll:()=>[],createElement:()=>{const e=new Element();generated.push(e);return e}};
  const state={mode,revision,compiled:0,result:{build_id:'current'},sources:{'main.tex':'Text'}};
  const operations=[],notifications=[],eventWindow=new Element();
  const c=new CanvasController({getSession:()=>state,resolve:async()=>{},move:async(...args)=>operations.push(args),edit(){},selected(){},notify:t=>notifications.push(t),eventWindow});
@@ -69,6 +71,8 @@ test('disposing a controller releases its window listener and active gesture',()
 });
 test('switching windows removes a marquee without resolving or replacing the selection',()=>{
  const t=setup(),shell=new Element();let resolutions=0;
+ const scroller=new Element();
+ shell.closest=selector=>selector==='#preview-scroll'?scroller:null;
  shell.getBoundingClientRect=()=>({left:0,top:0});shell.append=()=>{};
  t.c.resolve=async()=>{resolutions++};
  t.c.marquee({...t.event,target:{closest:()=>null}},shell,[],1);
@@ -189,8 +193,9 @@ test('a native double-click selects a word only after two unmodified stationary 
  assert.equal(edits.some(args=>args[3].word),false);
  assert.deepEqual(moves,[[50,65]]);
  t.state.mode='select';
+ hit.focus();
  hit.ondblclick(down);
- assert.deepEqual(objectEdits,[[[line],2,true]]);
+ assert.deepEqual(objectEdits,[[[line],2,true,hit]]);
 });
 
 test('a removed PDF page cancels its held text selection',()=>{
@@ -216,6 +221,86 @@ test('selecting the verified movable object restores keyboard focus after a PDF 
  assert.equal(t.c.selection.id,object.id);assert.deepEqual(t.frame.focused,{preventScroll:true});
 });
 
+for (const interruption of ['none', 'refocus', 'rebind', 'epoch', 'revision', 'client', 'mode']) {
+  test('keyboard selection checks the original focus and PDF after mapping: ' + interruption, async () => {
+    const {c, state, frame, notifications} = setup();
+    const origin = new Element();
+    origin.focus();
+    state.client = {};
+    state.buildEpoch = 3;
+    const page = {number: 1, lines: [], shell: new Element()};
+    page.shell.querySelectorAll = () => [];
+    const line = {id: 'entry', page: 1, x: 20, baseline: 60, width: 30, height: 10};
+    const view = c.view;
+    view.pages = [page];
+    let edits = 0;
+    c.edit = () => { edits++; };
+    c.drawFrame = () => c.selection ? frame : null;
+    const deferred = Promise.withResolvers();
+    let owns;
+    c.resolve = request => {
+      owns = request.owns;
+      state.busy = true;
+      return deferred.promise;
+    };
+    const pending = c.selectHits([line], 1, true, origin);
+    // The native selection proof owns the busy state until it finishes.
+    assert.equal(owns(), true);
+    if (interruption === 'refocus') {
+      origin.events.get('blur')();
+      origin.focus();
+    } else if (interruption === 'rebind') {
+      c.bind(null);
+      c.bind(view);
+    } else if (interruption === 'epoch') state.buildEpoch++;
+    else if (interruption === 'revision') state.compiled = ++state.revision;
+    else if (interruption === 'client') state.client = {};
+    else if (interruption === 'mode') state.mode = 'read';
+    if (['refocus','rebind'].includes(interruption)) assert.equal(owns(), false);
+    state.busy = false;
+    deferred.resolve({file: 'main.tex', expected_source: 'Text', kind: 'paragraph',
+      proof: {schema: 1, build_id: 'current', page: 1, lines: [line], runs: []}});
+    await pending;
+    assert.equal(c.mappingPage, null);
+    assert.equal(edits, interruption === 'none' ? 1 : 0);
+    if (interruption === 'none') {
+      assert.equal(c.selection.unitKind, 'paragraph');
+      assert.equal(document.activeElement, frame);
+    } else {
+      assert.equal(c.selection, null);
+      assert.equal(document.activeElement, origin);
+      assert.equal(notifications.length, 1);
+    }
+    c.destroy();
+  });
+}
+
+test('zoom keeps a verified object only in its own view and never across a tab switch', () => {
+  const {c, state} = setup();
+  const shell = new Element();
+  shell.querySelectorAll = () => [];
+  const page = {number: 1, lines: [], shell};
+  const bounds = {page: 1, instances: 1, pages: new Set([1])};
+  const object = {id: 'object-a', content: 'First'};
+  const view = {pages: [page], scale: 1, result: {...state.result, objects: [object]},
+    objects: new Map([[object.id, bounds]])};
+  c.bind(view);
+  const before = c.selectObject(object.id);
+  c.beginZoom();
+  view.scale = 1.5;
+  c.bind(view);
+  assert.equal(c.selection.id, object.id);
+  assert.notEqual(c.selection, before);
+  assert.equal(c.can('edit', before), false);
+  c.bind({...view});
+  assert.equal(c.selection, null);
+  c.selectObject(object.id);
+  c.bind(null);
+  c.bind(view);
+  assert.equal(c.selection, null);
+  c.destroy();
+});
+
 test('another pointer cannot move, release or cancel the active drag',async()=>{
   const t=setup();t.c.drag(t.event,t.frame,t.selection);
   t.frame.events.get('pointermove')({pointerId:8,clientX:100,clientY:100});
@@ -227,6 +312,8 @@ test('another pointer cannot move, release or cancel the active drag',async()=>{
 
 test('marquee lost capture removes its listeners and cannot resolve a later release',()=>{
   const t=setup(),shell=new Element();let resolved=0;shell.getBoundingClientRect=()=>({left:0,top:0});shell.append=()=>{};
+  const scroller=new Element();
+  shell.closest=selector=>selector==='#preview-scroll'?scroller:null;
   t.c.resolve=async()=>{resolved++};t.c.marquee({...t.event,target:{closest:()=>null}},shell,[],1);
   shell.events.get('pointermove')({pointerId:7,clientX:80,clientY:90});
   shell.events.get('lostpointercapture')({pointerId:7});assert.equal(shell.events.size,0);

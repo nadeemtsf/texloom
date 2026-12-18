@@ -35,12 +35,16 @@ export class DocumentClient {
     base: number; context: CompileContext; committable: boolean;
     compiled?: { buildId: string; requestId: number };
   }>();
-  private readonly changed: (snapshot: Snapshot) => void;
-  private readonly failed: (error: Error) => void;
+  private changed: (snapshot: Snapshot) => void;
+  private failed: (error: Error) => void;
   private unresolvedSourceIntent: string | null = null;
   constructor(private readonly invoke: NativeInvoke, readonly projectId: string, snapshot: unknown, options: Options = {}) {
     assertSnapshot(snapshot); this.snapshot = snapshot;
     this.changed = options.changed ?? (() => {}); this.failed = options.failed ?? (() => {});
+  }
+  disconnect(): void {
+    this.changed = () => {};
+    this.failed = () => {};
   }
   private enqueue<C extends Command>(name: C, args: Args<C>, fatal = true, mutating = true): Promise<HistorySnapshot> {
     if (name !== 'document_selection') this.queuedSelection = null;

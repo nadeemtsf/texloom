@@ -148,7 +148,22 @@ impl<'a> EditorProjection<'a> {
         Ok(())
     }
 }
-fn line_ending_at(source: &str, position: usize) -> &'static str {
+pub(crate) fn terminator_width(source: &str) -> usize {
+    if source.starts_with("\r\n") {
+        2
+    } else if source.starts_with(['\r', '\n']) {
+        1
+    } else {
+        0
+    }
+}
+
+pub(crate) fn source_line_end(tail: &str) -> usize {
+    tail.find(['\r', '\n'])
+        .map_or(tail.len(), |at| at + terminator_width(&tail[at..]))
+}
+
+pub(crate) fn line_ending_at(source: &str, position: usize) -> &'static str {
     // Prefer the current line's terminator. At EOF borrow the previous line.
     let suffix = source.get(position..).unwrap_or_default();
     for (i, c) in suffix.char_indices() {
