@@ -2,6 +2,8 @@ use super::*;
 use serde_json::json;
 use texloom_build::snapshot::Receipt;
 
+mod picture_workflow;
+
 fn external_engine(engine: &str) -> Command {
     let mut command = Command::new(find_program(engine).unwrap());
     #[cfg(windows)]

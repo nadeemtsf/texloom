@@ -13,6 +13,10 @@ use texloom_build::{
     verification::{self, Inspection, Operation, Rect},
 };
 type Sources = BTreeMap<String, String>;
+pub(super) mod pictures;
+pub use pictures::{PicturePage, PictureRequest, PictureRaster, PictureRasterRequest};
+#[cfg(feature = "typegen")]
+pub use pictures::PictureTarget;
 
 const MAX_INLINE_GLYPHS: usize = 8_192;
 
@@ -218,6 +222,7 @@ enum Policy {
     InsertRasterImage { asset: String },
     InsertImage { asset: String },
     ResizeRasterImage,
+    Picture(Box<pictures::PictureProof>),
     RemoveImageReference,
     FigureCaption(String),
     FigureOrder,
@@ -376,6 +381,10 @@ fn matching_probe_artifact(baseline: &Build, probe: &Build, sources: &Sources, m
 }
 
 fn adapter_approval(request: super::AdapterRequest) -> Result<(Sources, Policy)> {
+    if request.key == "picture" {
+        let (plan, proof) = pictures::plan(request)?;
+        return Ok((plan.sources, Policy::Picture(Box::new(proof))));
+    }
     let removes_image = request.key == "remove_image_reference";
     let styles_text = request.key == "style";
     let inserted_asset = (request.key == "insert_image").then(|| request.value.clone());
@@ -1295,6 +1304,7 @@ fn verify_reorder_order(order: impl IntoIterator<Item = (usize, f64, f64)>) -> R
 }
 
 struct LayoutContentEvidence {
+    picture_locations: Vec<(usize, Rect, bool)>,
     raster: Vec<verification::RasterDigest>,
     images: BTreeMap<(i64, i64), usize>,
     other_graphics: BTreeMap<i32, usize>,
@@ -1491,6 +1501,7 @@ impl Backend {
         let verifier = self.verifier.as_ref().ok_or("Layout verification is unavailable in this build")?
             .as_ref().map_err(Clone::clone)?;
         let (mut images, mut other_graphics) = (BTreeMap::new(), BTreeMap::new());
+        let mut picture_locations = Vec::new();
         let (mut text, mut links) = (Sha256::new(), Sha256::new());
         let mut reading_text = String::new();
         let mut raster = Vec::new();
@@ -1528,15 +1539,21 @@ impl Backend {
                         return Err("A rendered image has unverifiable dimensions.".into());
                     }
                     let size = ((width * 10.0).round() as i64, (height * 10.0).round() as i64);
+                    picture_locations.push((start + graphic.page, graphic.bounds, false));
                     *images.entry(size).or_default() += 1;
                 } else {
+                    // pdfTeX may wrap a clipped raster in a Form XObject. It
+                    // stays ordinary non-image paint for every other policy.
+                    if graphic.kind == 5 {
+                        picture_locations.push((start + graphic.page, graphic.bounds, true));
+                    }
                     *other_graphics.entry(graphic.kind).or_default() += 1;
                 }
             }
             start += window.view.pages.len();
             if start == window.page_total {
                 return Ok(LayoutContentEvidence {
-                    images, other_graphics, text: text.finalize().into(), links: links.finalize().into(),
+                    images, picture_locations, other_graphics, text: text.finalize().into(), links: links.finalize().into(),
                     raster, outline, reading_text,
                 });
             }
@@ -2134,6 +2151,10 @@ impl Backend {
         let mut private_builds = Vec::new();
         let mut inline_probe = None;
         match &plan.policy {
+            Policy::Picture(proof) => {
+                let probes = self.verify_picture_edit(proof, &plan.baseline, &build, request, lease)?;
+                private_builds.extend(probes);
+            }
             Policy::Semantic => {
                 // Other parameter edits permit reflow. The exact
                 // source plan is rederived natively; no displacement claim is

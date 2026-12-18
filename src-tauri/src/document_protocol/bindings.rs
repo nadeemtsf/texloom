@@ -3,6 +3,7 @@ use super::*;
 use crate::build_protocol::*;
 use crate::workspace_protocol::*;
 use crate::service::{InlineGlyph, InlineGlyphPage, InlineGlyphRequest};
+use crate::service::{PicturePage, PictureRequest, PictureTarget, PictureRaster, PictureRasterRequest};
 use crate::service::{Project,ProjectProfile,RecentProject,ImportedProject,ImportedImage,EncodingIssue,EncodingReview,EncodingChoice,AdapterRequest,AdapterControl,AdapterParameter,AdapterPlan,ObjectEditRequest,ObjectPlan,LiteralEditRequest,LiteralRunView,SpacingEditRequest,SpacingView,TextEditModel,VisualOperation,InlineFormat,InlineOrigin,InlineFlowView,InlineProjectRequest,InlineRangeView};
 use crate::service::{
     CloseReply, DocumentSnapshot, EditorSelection, PreparedReply, RecoveryReply, RecoveryStatus,
@@ -66,6 +67,7 @@ pub fn declarations() -> String {
         Project,ProjectProfile,RecentProject,ImportedProject,ImportedImage,EncodingIssue,EncodingReview,EncodingChoice,
         AdapterRequest,AdapterControl,AdapterParameter,AdapterPlan,ObjectEditRequest,ObjectPlan,LiteralEditRequest,LiteralRunView,SpacingEditRequest,SpacingView,TextEditModel,VisualOperation,InlineFormat,InlineOrigin,InlineFlowView,InlineProjectRequest,InlineRangeView,
         InlineGlyph, InlineGlyphPage, InlineGlyphRequest,
+        PictureTarget, PicturePage, PictureRequest, PictureRaster, PictureRasterRequest,
         EmptyRequest,OpenProjectRequest,PathRequest,CreateProjectRequest,ProjectRequest,DraftRequest,SourceControlsRequest,AdapterCommandRequest,ObjectCommandRequest,TextModelRequest,TextPreviewRequest,EncodingPreviewRequest,ConvertEncodingRequest,CopyProjectRequest,SaveRecoveryRequest,DiscardSaveRequest,ProjectFileRequest,CloseProjectRequest,PrepareVisualRequest
     );
     text.push_str("export interface DocumentRequests {\n");
@@ -138,6 +140,8 @@ pub fn declarations() -> String {
         copy_document:CopyProjectRequest=>String,project_recoveries:ProjectRequest=>Vec<texloom_build::persistence::PendingSave>,recover_document:SaveRecoveryRequest=>Project,discard_document_recovery:DiscardSaveRequest=>Vec<texloom_build::persistence::PendingSave>,
         typing_drafts:EmptyRequest=>texloom_build::recovery::Inventory,open_typing_draft:DraftRequest=>Project,discard_typing_draft:DraftRequest=>texloom_build::recovery::Inventory,close_document:CloseProjectRequest=>CloseReply,mark_clean_exit:EmptyRequest=>(),
         document_snapshot:ProjectRequest=>DocumentSnapshot,document_prepare:PrepareVisualRequest=>PreparedReply,
+        picture_targets:PictureRequest=>PicturePage,
+        picture_raster:PictureRasterRequest=>PictureRaster,
         inline_flows:InlineProjectRequest=>Vec<InlineFlowView>,inline_glyphs:InlineGlyphRequest=>InlineGlyphPage,describe_adapters:SourceControlsRequest=>Vec<AdapterControl>,plan_adapter:AdapterCommandRequest=>AdapterPlan,plan_text_object:ObjectCommandRequest=>ObjectPlan,describe_text_edit:TextModelRequest=>TextEditModel,preview_text_edit:TextPreviewRequest=>String,
     );
     text.push_str("}\n");

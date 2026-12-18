@@ -23,6 +23,9 @@ pub use project_workflows::{ProjectProfile,RecentProject,ImportedProject,Encodin
 pub use adapters::{AdapterControl, AdapterParameter, AdapterPlan, AdapterRequest};
 pub use adapters::{describe as describe_adapters, describe_project as describe_project_adapters, plan as plan_adapter};
 pub use layout_gate::{InlineGlyphPage, InlineGlyphRequest, VisualOperation};
+pub use layout_gate::{PicturePage, PictureRequest, PictureRaster, PictureRasterRequest};
+#[cfg(feature = "typegen")]
+pub use layout_gate::PictureTarget;
 #[cfg(feature = "typegen")]
 pub use layout_gate::InlineGlyph;
 pub use document::{

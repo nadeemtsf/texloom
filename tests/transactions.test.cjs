@@ -41,6 +41,7 @@ async function setup({tracing=false,presentation=false,includedSources={}}={}){
  const {PreliminaryPDFSurface,renderPreliminaryPDF}=await import('../web/core/preliminary-pdf.js');
  const {acceptUnverifiedPreview}=await import('../web/core/build-protocol.js');
  const {ProjectControls,renderProjectRecents}=await import('../web/core/project-controls.js');
+ const {PictureEditor}=await import('../web/core/picture-editor.js');
  const {HomeLauncher}=await import('../web/core/home-launcher.js');
  const {canParkProject,ProjectSessions,workspaceShortcut}=await import('../web/core/project-sessions.js');
  const {PDFSearch}=await import('../web/core/pdf-search.js');
@@ -71,6 +72,7 @@ async function setup({tracing=false,presentation=false,includedSources={}}={}){
    position(){}adoptPage(){}drawSelection(){}clearSelection(){}refresh(){}dispose(){}offsetAt(row,x){return row.offsets[inlineText.caretOffset(row.stops,x)]}select(i){this.element.range=[i,i]}insert(s){const el=this.element,pos=el.range[0];el.value=el.value.slice(0,pos)+s+el.value.slice(el.range[1]);this.select(pos+s.length);el.oninput({})}},
   ...transactions,...selectionProof,...inlineText,...rangeBindings,...bidiGeometry,inlineSelectionMark,bindPDFScrolling,PDFEditMenu,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,validateSelectionProbe:(...args)=>control.prove?control.prove(...args):selectionProof.validateSelectionProbe(...args),DocumentClient,editorText,sameSources,VisualCommitRefused,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,renderProjectRecents,HomeLauncher,canParkProject,ProjectSessions,PDFSearch,PDFPageActions,SetupHelp,installPerformanceDiagnostics,performanceOutcome,initialSnapshot:native.snapshot(),inside:()=>true,PDFPageView:class{},EventBus:class{},SimpleLinkService:class{},self:{},EditorWorker:class{},pdfWorkerURL:'test-worker',
   captureCloseEdits,workspaceShortcut,intersects,normalizedRectangle,
+  PictureEditor,
   monaco:{languages:{register(){},setMonarchTokensProvider(){},setLanguageConfiguration(){}},editor:{defineTheme(){},createModel:()=>model,create:()=>editor,EndOfLineSequence:{LF:0}},KeyMod:{CtrlCmd:1,Shift:2},KeyCode:{KeyS:1,Enter:2,KeyZ:3,KeyY:4}},
   pdfjs:{GlobalWorkerOptions:{}},navigator:{clipboard:{}},structuredClone,AbortController,crypto:require('node:crypto').webcrypto,
   document:{get activeElement(){return this.focused},set activeElement(node){if(node){node.matches??=()=>false;node.closest??=()=>null}this.focused=node},getElementById:element,createElement:()=>element('generated-'+Math.random()),getSelection:()=>null,querySelector:()=>null,querySelectorAll:()=>[],addEventListener(){},removeEventListener(){}},window:{addEventListener(){},removeEventListener(){}},

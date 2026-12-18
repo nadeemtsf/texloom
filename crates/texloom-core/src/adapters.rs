@@ -3,6 +3,7 @@ use super::{argument, command, comment_end, skip_literal, skip_space, Result};
 use crate::{document::Sources, inline_flow, spacing};
 use std::{collections::BTreeSet, ops::Range};
 mod figures;
+pub mod pictures;
 mod tables;
 
 #[derive(Clone, Debug)]
@@ -356,8 +357,9 @@ pub fn describe_project(sources: &Sources, main: &str, file: &str) -> Result<Vec
 // Deletion has a narrower source scope than resizing. Removing a standalone
 // local raster reference must never remove surrounding text or TeX options.
 fn is_removable_image(source: &str, range: Range<usize>) -> bool {
-    let prefix = source[..range.start].rsplit('\n').next().unwrap_or_default();
-    let suffix = source[range.end..].split('\n').next().unwrap_or_default().trim();
+    let (outer, _) = pictures::envelope(source, &range);
+    let prefix = source[..outer.start].rsplit('\n').next().unwrap_or_default();
+    let suffix = source[outer.end..].split('\n').next().unwrap_or_default().trim();
     let command = &source[range.clone()];
     if !prefix.trim_start_matches([' ', '\t', '\u{feff}']).is_empty()
         || (!suffix.is_empty() && !suffix.starts_with('%'))
@@ -449,7 +451,8 @@ fn apply_control(source: &str, mut controls: Vec<Parsed>, id: usize, key: &str, 
             return Err("Choose a standalone local PNG or JPEG reference to remove.".into());
         }
         let mut result = source.to_owned();
-        result.replace_range(parsed.command, "");
+        let (outer, _) = pictures::envelope(source, &parsed.command);
+        result.replace_range(outer, "");
         return Ok((result, ParameterEffect::Layout));
     }
     let index = parsed

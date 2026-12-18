@@ -105,6 +105,16 @@ To move a paragraph or list item, put the caret inside it and press **Alt+Page U
 
 ## Images and tables
 
+Select a PNG or JPEG on a freshly compiled page in an editing mode. Click the picture, right-click it, or tab to it and press **Enter** or **Shift+F10**. The picture panel identifies the source line. Only the selected occurrence has handles.
+
+Drag a corner to resize. **Lock proportions** starts on. Clear it to set width and height separately. Alternatively, enter dimensions in cm, mm, inches or PDF points (bp), or set a percentage of the size on the compiled page. **Original proportions** uses the image's aspect ratio after cropping.
+
+With the picture focused, use **+** or **−** to resize, **R** to rotate left, **C** to edit crop margins or **P** to replace this occurrence. The panel also offers quarter turns, crop reset and alignment. Crop margins are measured in PDF points from the original, unrotated edges. A replacement uses the same project image storage as **Import image**. Other references retain their original paths. The preview shows the adjustment while TeX determines exact alignment, line wrapping and float placement on **Apply**.
+
+**Escape** or **Cancel** discards pending adjustments. **Apply** typesets and checks the edit before recording one Undo step. Save to publish any required replacement file. The original image stays intact.
+
+Use literal, project-relative image paths on their own lines in the main file. The supported layouts are standalone pictures and simple figures with one picture and an optional plain caption and label. Alignment requires a separate paragraph or a simple figure. When a macro, unsupported option, overlapping image or uncertain page match prevents verification, use the source editor.
+
 **Import image** stages a copy for the current project. The inserted path identifies its contents. Save writes the required image before the source that refers to it. An unsaved project copy or ZIP can include the referenced staged bytes. Undo and **Remove image reference** retain the image file because other documents or macros may still use it. Restore a changed or missing published image before saving again.
 
 Use **Layout controls** to edit a supported caption or move a simple figure next to a compatible figure. A caption can turn a standalone image or table into a float. LaTeX determines where floats appear.

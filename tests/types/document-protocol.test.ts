@@ -77,5 +77,11 @@ void incompleteRefusal;
 
 
 void invokeWorkspace(invoke, 'inline_glyphs', {buildId:'build',page:1});
+void invokeWorkspace(invoke, 'picture_targets', {buildId:'build',project:{main:'main.tex',sources:{'main.tex':'text'}}});
+void invokeWorkspace(invoke, 'picture_raster', {buildId:'build',asset:'image.png'});
+// @ts-expect-error A raster must belong to a build.
+void invokeWorkspace(invoke, 'picture_raster', {asset:'image.png'});
+// @ts-expect-error Selection queries require the exact source snapshot.
+void invokeWorkspace(invoke, 'picture_targets', {buildId:'build'});
 // @ts-expect-error Glyph requests take a physical page number.
 void invokeWorkspace(invoke, 'inline_glyphs', {buildId:'build',page:'1'});

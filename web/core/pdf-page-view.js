@@ -5,6 +5,11 @@ const CSS_UNITS=96/72;
 const READING_PAGE_BATCH=8;
 export const PDF_ZOOM_DELAY=400;
 
+export function selectionReasonForPage(page,viewport){
+  return viewport.rotation!==0||page.view?.[0]!==0||page.view?.[1]!==0||page.userUnit!==1?
+    'Visual selection for rotated, cropped or scaled PDF pages is not verified. Read text and source editing remain available.':null;
+}
+
 /** Page shells are laid out top to bottom, including unpainted pages. */
 export function pagesInVerticalRange(pages,top,bottom){
   let low=0,high=pages.length;
@@ -100,6 +105,7 @@ export async function preparePagedPDF(pdfjs,pdf,result,{
         optionalContentConfigPromise:pdf.getOptionalContentConfig?.({intent:'display'})});
       pageView.setPdfPage(page);
       const item={number:n,shell,pageView,lines:[],runs:[],paintedVersion:-1,paintedDpr:0,
+        pictureCoordinates:selectionReasonForPage(page,base)===null,
         selectionReason:readingOnly?'Use Type in PDF to edit mapped text in a long document. Object movement is limited to 20 pages.':null};
       pages.push(item);pageSizes.set(n,{width:base.width,height:base.height});syncSize(item);fragment.append(shell);
       if(geometry)await geometry(page,base,item,view);

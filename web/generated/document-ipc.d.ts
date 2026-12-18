@@ -182,6 +182,16 @@ export type InlineGlyphPage = { build_id: string, page: number, glyphs: Array<In
 
 export type InlineGlyphRequest = { buildId: string, page: number, };
 
+export type PictureTarget = { page: number, control: number, line: number, asset: string, figure: boolean, sizing: string, can_align: boolean, alignment: string, rotation: number, trim: [number, number, number, number], natural_width: number | null, natural_height: number | null, x: number, y: number, width: number, height: number, };
+
+export type PicturePage = { build_id: string, pictures: Array<PictureTarget>, };
+
+export type PictureRequest = { buildId: string, project: InlineProjectRequest, };
+
+export type PictureRaster = { build_id: string, asset: string, width: number, height: number, data: string, };
+
+export type PictureRasterRequest = { buildId: string, asset: string, };
+
 export type EmptyRequest = Record<string, never>;
 
 export type OpenProjectRequest = { path: string | null, };
@@ -301,6 +311,8 @@ export interface WorkspaceRequests {
   mark_clean_exit: EmptyRequest;
   document_snapshot: ProjectRequest;
   document_prepare: PrepareVisualRequest;
+  picture_targets: PictureRequest;
+  picture_raster: PictureRasterRequest;
   inline_flows: InlineProjectRequest;
   inline_glyphs: InlineGlyphRequest;
   describe_adapters: SourceControlsRequest;
@@ -333,6 +345,8 @@ export interface WorkspaceReplies {
   mark_clean_exit: null;
   document_snapshot: { revision: number, sources: { [key in string]?: string }, main: string, engine: string, can_undo: boolean, can_redo: boolean, selection: EditorSelection | null, recovery: RecoveryStatus, };
   document_prepare: { token: string, revision: number, };
+  picture_targets: { build_id: string, pictures: Array<PictureTarget>, };
+  picture_raster: { build_id: string, asset: string, width: number, height: number, data: string, };
   inline_flows: Array<{ file: string, primary: InlineRangeView, paragraphs: Array<InlineRangeView>, }>;
   inline_glyphs: { build_id: string, page: number, glyphs: Array<InlineGlyph>, };
   describe_adapters: Array<{ id: number, kind: string, label: string, line: number, parameters: Array<AdapterParameter>, reason: string | null, removable_image?: boolean, }>;

@@ -1,12 +1,9 @@
 import {extractTextGeometry,union} from './geometry.js';
 import {loadPDFDocument} from './pdf-document.js';
 import {prepareLongPDF} from './long-pdf.js';
-import {preparePagedPDF} from './pdf-page-view.js';
+import {preparePagedPDF,selectionReasonForPage} from './pdf-page-view.js';
 
-export function selectionReasonForPage(page,viewport){
-  return viewport.rotation!==0||page.view[0]!==0||page.view[1]!==0||page.userUnit!==1?
-    'Visual selection for rotated, cropped or scaled PDF pages is not verified. Read text and source editing remain available.':null;
-}
+export {selectionReasonForPage} from './pdf-page-view.js';
 
 /** Prepare a complete PDF view offscreen. Publishing it is a separate operation. */
 export async function preparePDFView(pdfjs,result,{

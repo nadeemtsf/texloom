@@ -78,7 +78,7 @@ fn figure(
         let (name, after) = command(source, at);
         match name {
             "\\centering" if image.is_none() => at = after,
-            "\\includegraphics" if image.is_none() => {
+            "\\includegraphics" | "\\noindent" if image.is_none() => {
                 let &(id, finish) = images.get(&at)?;
                 image = Some(id);
                 at = finish;
@@ -115,7 +115,10 @@ fn collect(source: &str, controls: &[Parsed]) -> Option<Vec<Figure>> {
     let images: BTreeMap<_, _> = controls
         .iter()
         .filter(|p| p.control.removable_image)
-        .map(|p| (p.command.start, (p.control.id, p.command.end)))
+        .map(|p| {
+            let (outer, _) = super::pictures::envelope(source, &p.command);
+            (outer.start, (p.control.id, outer.end))
+        })
         .collect();
     if images.is_empty() {
         return None;
@@ -178,7 +181,7 @@ fn collect(source: &str, controls: &[Parsed]) -> Option<Vec<Figure>> {
                         }
                         at = next;
                     }
-                    "\\includegraphics" if stack.is_empty() => {
+                    "\\includegraphics" | "\\noindent" if stack.is_empty() => {
                         if let Some(&(image, finish)) = images.get(&start) {
                             let range = line_bounds(source, start..finish)?;
                             figures.push(Figure {
