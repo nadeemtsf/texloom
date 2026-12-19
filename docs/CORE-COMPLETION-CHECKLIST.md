@@ -38,7 +38,7 @@ Already reported by the owner: signature selection/group movement/name replaceme
 
 ## Research work, separate from core feature completion
 
-- [ ] Stabilize the core first, then seal a fixed source/binary/environment version and independently reviewed fixture/oracle/label manifests.
+- [ ] Stabilize the core, then freeze the source, binary, environment and reviewed fixture, oracle, label and source-contract manifests. The preparer may also perform the review.
 - [ ] Run the predeclared final evaluation on fresh synthetic cases: repetition, ambiguity, multilingual targets, engines, unsupported structures, compile failures and unintended source/render changes.
 - [ ] Run feasible paired baselines/ablations with identical labelled requests, preserving failures and separating operation families.
 - [ ] Analyze incorrect/correct acceptances, valid refusals, source/render preservation and latency with the correct denominators and uncertainty. Regression counts are not accuracy trials.
