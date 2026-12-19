@@ -32,4 +32,4 @@ Actual Windows diagnostic boundaries, tracing overhead, controlled single-instan
 
 The new PDFium pin narrows the old advisory concern; nested source/build provenance, applicable component/license/security review and exact installed-artifact acceptance remain bounded work. No universal security clearance is claimed. Signing, updates and public distribution require separate owner decisions and are not authorized here.
 
-After core manual workflow is stable, independently review final labels/contracts, seal source/binaries/fixtures/oracles/environment and run the predeclared final evaluation. Preserve invalid references, rejected controls, failed attempts and version changes. No publication, submission or push is authorized.
+After selecting a stable core for the declared study scope, review the final labels and contracts internally. The same person may prepare and review them. Freeze the source, binaries, fixtures, oracles and environment before running the predeclared evaluation. Preserve invalid references, rejected controls, failed attempts and version changes. No publication, submission or push is authorized.

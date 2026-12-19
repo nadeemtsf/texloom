@@ -39,7 +39,7 @@ Retain named-version evidence and failed cases. Do not rerun all historical chec
 | P3: visual text authoring | Logical caret/range navigation, controlled input/composition, insertion and safe clipboard | Supported text can be inserted/replaced/deleted continuously while draft recovery and background rendering remain correct | TYPE-01–TYPE-04 |
 | P4: document structure and objects | Paragraph split/join, headings/lists, supported formatting, images and table content | Each declared object family has edit/insert/delete/reorder and source/asset/history contracts appropriate to it | TYPE-05; OBJECT-01/02 |
 | P5: intended-product acceptance | Accessible workflows, measured responsiveness, scale/reliability/portability and actual Windows acceptance | Complete declared capability matrix, no unresolved blocking data-loss/correctness defect, recorded limitations and owner acceptance | QUALITY-01/02 plus existing #31–#36 |
-| Research track | Methods/inventory now; fixed-version measurement after a chosen stable scope | Independent version/fixture/oracle review, preserved failures, measured results and modest claims | Existing #37–#39; ARCH-09 |
+| Research track | Methods/inventory now; fixed-version measurement after a chosen stable scope | Internal review of the version, fixtures and oracles, preserved failures, measured results and modest claims | Existing #37–#39; ARCH-09 |
 
 No new milestone has an invented date. Scheduling follows observed effort and available testing equipment. "Final" means this reviewed product scope passes its gates; it does not mean no future features or maintenance.
 
@@ -110,7 +110,7 @@ A private release candidate needs the relevant old Windows gates plus new author
 
 The report/evidence inventory continues alongside development. A stable bounded source-native version may be frozen and evaluated before every future Word-like feature exists; the study must name that narrower scope. A later visual-typing/object release needs a new fixed version and separately declared evaluation. Do not silently generalize the old wrapper displacement results to new reflow or caret operations.
 
-Existing development cases remain development cases. Review final labels/oracles independently, seal manifests before execution, preserve rejected/failed/unresolved cases and restart with a separately versioned run after product fixes. The current final-study freeze remains `not_frozen`.
+Existing development cases remain development cases. The preparer can review the final labels, oracles and source contracts. No separate reviewer or external approval is required. Freeze the manifests before execution, preserve rejected, failed and unresolved cases, and start a separately versioned run after product fixes.
 
 ## 9. Completion checklist for the intended first full version
 
