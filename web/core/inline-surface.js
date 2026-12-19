@@ -388,7 +388,7 @@ export class InlineSurface {
   position(page,entry,scale,scroller) {
     const node=this.element;
     const rows=entry.rowsByPage?.get(page.number)??entry.rows;
-    const lines=rows.map(row=>row.line);
+    const lines=rows.map(row=>row.nativeBounds ?? row.line);
     const first=lines[0],last=lines.at(-1),rect=page.shell.getBoundingClientRect(),viewport=scroller.getBoundingClientRect();
     const left=Math.min(...lines.map(l=>l.x)),natural=first.height*1.2;
     const soft=rows.filter(r=>entry.text[r.end]===' ').map(r=>r.line.x+r.line.width);

@@ -181,16 +181,39 @@ function clipLineStart(line,offset,measure){
 export const hasRtlScript=text=>/[\p{Script=Hebrew}\p{Script=Arabic}]/u.test(text);
 const mixedLine=line=>!isRTLLine(line)&&hasRtlScript(line.text||'');
 const glyphBag=text=>Array.from(normalizedDisplay(text).normalize('NFD').replace(/\s+/gu,'')).sort().join('');
+const hebrewLetter = /^(?=\p{Letter}$)\p{Script=Hebrew}$/u;
+const hebrewMark = /^(?=\p{Mark}$)\p{Script_Extensions=Hebrew}$/u;
+const graphemeJoiner = '\u034f';
+const hasHebrewMarks = text => Array.from(text.normalize('NFD')).some(character => hebrewMark.test(character));
+const hebrewGlyphBag = text => Array.from(glyphBag(text)).filter(character => !hebrewMark.test(character)).join('');
 
-export function findBidiCandidates(view,groups){
+export function findBidiCandidates(view, groups) {
+  const byPage = directionalCandidates(view, groups);
+  if (!groups.some(({ primary, paragraphs }) =>
+    (paragraphs.length ? paragraphs : [primary]).some(flow => hasHebrewMarks(flow.text)))) return byPage;
+  // Use one shortlist for marked Hebrew so an ambiguous extracted row
+  // cannot become eligible through the ordinary path.
+  for (const [page, candidates] of directionalCandidates(view, groups, true)) {
+    byPage.set(page, (byPage.get(page) ?? []).concat(candidates));
+  }
+  return byPage;
+}
+
+function directionalCandidates(view, groups, markedHebrew = false) {
+  const keyFor = markedHebrew ? hebrewGlyphBag : glyphBag;
   const lineByBag=new Map(),seenLines=new Set();
   for(const page of view.pages||[]){
     if(page.inlineReason||page.selectionReason&&!view.lazy)continue;
     for(const line of page.lines){
       if(line.ambiguousMarks||line.text.length+(line.bidiMarks?.length??0)>320||!hasRtlScript(line.text))continue;
-      const key=glyphBag(line.text+(line.bidiMarks??''));
+      const text = line.text + (line.bidiMarks ?? '');
+      if (markedHebrew && !Array.from(text).some(character => hebrewLetter.test(character))) continue;
+      // PDF.js can insert joiners or omit separately positioned marks.
+      // Only the shortlist uses base letters. Native glyph proof keeps
+      // every authored mark and verifies its letter and position.
+      const key = keyFor(markedHebrew ? text.replaceAll(graphemeJoiner, '') : text);
       if(seenLines.has(key))lineByBag.delete(key);
-      else if(mixedLine(line))lineByBag.set(key,line);
+      else if(markedHebrew || mixedLine(line))lineByBag.set(key,line);
       seenLines.add(key);
     }
   }
@@ -198,11 +221,12 @@ export function findBidiCandidates(view,groups){
   for(const [order,{file,primary,paragraphs}] of groups.entries()){
     for(const flow of paragraphs.length?paragraphs:[primary]){
       if(flow.text.length>320||!hasRtlScript(flow.text)||/[\r\n\t]/u.test(flow.text))continue;
-      const key=glyphBag(flow.text);
+      const key=keyFor(flow.text);
       if(!lineByBag.has(key))continue;
       if(seenSources.has(key)){sourcesByBag.delete(key);continue}
       seenSources.add(key);
       if(flow.list_item||flow.numbered_heading!==undefined||flow.partial_start||flow.literal_text!==undefined)continue;
+      if (markedHebrew !== hasHebrewMarks(flow.text)) continue;
       sourcesByBag.set(key,{file,flow,order});
     }
   }
@@ -213,6 +237,39 @@ export function findBidiCandidates(view,groups){
     byPage.get(line.page).push({...source,line});
   }
   return byPage;
+}
+
+function glyphCenterOnLine({ x, y, width, height }, line, margin = 1) {
+  const centerX = x + width / 2, centerY = y + height / 2;
+  return centerX >= line.x - margin && centerX <= line.x + line.width + margin &&
+    centerY >= line.y - 1 && centerY <= line.y + line.height + 1;
+}
+
+function sameGlyphBox(a, b) {
+  return a.x === b.x && a.y === b.y && a.width === b.width && a.height === b.height;
+}
+
+function shapedHebrewGlyphs(line, text, glyphs, pageLines) {
+  if (!pageLines?.includes(line) || !hasHebrewMarks(text) || text.includes(graphemeJoiner) ||
+      !line.text.includes(graphemeJoiner)) return null;
+
+  // A shaped PDF.js text item can understate its advance. Extend by at
+  // most one line height and refuse glyphs another visible row can own.
+  const row = glyphs.filter(glyph => glyphCenterOnLine(glyph, line, line.height));
+  if (!row.length || row.length > 320 ||
+      !row.some(glyph => hebrewLetter.test(glyph.text[0]) && glyphCenterOnLine(glyph, line)) ||
+      row.some(glyph => pageLines.some(other => other !== line && glyphCenterOnLine(glyph, other)))) return null;
+
+  const joiners = row.filter(glyph => glyph.text === graphemeJoiner);
+  if (joiners.length > line.text.split(graphemeJoiner).length - 1) return null;
+  const visible = row.filter(glyph => glyph.text !== graphemeJoiner);
+  for (const joiner of joiners) {
+    const coincident = visible.filter(glyph => sameGlyphBox(glyph, joiner));
+    if (joiners.some(other => other !== joiner && sameGlyphBox(other, joiner)) ||
+        coincident.filter(glyph => hebrewLetter.test(glyph.text[0])).length !== 1 ||
+        !coincident.some(glyph => glyph.text && Array.from(glyph.text).every(mark => hebrewMark.test(mark)))) return null;
+  }
+  return visible;
 }
 
 // Only unwrap commands already projected by the native flow parser. A
@@ -267,7 +324,7 @@ function bidiFontSpans(text,runs,clusters,underlines){
   return spans;
 }
 
-function editableBidiLayout(document,flow,line,layout){
+function editableBidiLayout(document,flow,line,layout,useNativeAdvance=false){
   const first=line.runs?.[0];
   const underlines=bidiFormatting(flow);
   if(!underlines||!first?.font||!Number.isFinite(line.baseline)||
@@ -287,25 +344,43 @@ function editableBidiLayout(document,flow,line,layout){
   const [original]=measureBidiOrders(document,flow.text,{font,bases:[base],spans});
   if(original?.length!==clusters.length)return null;
   const advance=original.at(-1).right;
-  const ratio=line.width/advance;
+  const center = glyph => (glyph.left + glyph.right) / 2;
+  const measuredStart = center(original[0]), nativeStart = center(clusters[0]);
+  const ratio = useNativeAdvance
+    ? (center(clusters.at(-1)) - nativeStart) / (center(original.at(-1)) - measuredStart)
+    : line.width / advance;
   if(!Number.isFinite(ratio)||ratio<0.8||ratio>1.25)return null;
-  const left=line.x,right=left+line.width;
+  const left = useNativeAdvance ? nativeStart - measuredStart * ratio : line.x;
+  const right = useNativeAdvance ? left + advance * ratio : line.x + line.width;
   if(original.some((glyph,i)=>glyph.start!==clusters[i].start||glyph.direction!==clusters[i].direction||
       Math.abs((glyph.left+glyph.right)*ratio/2+left-(clusters[i].left+clusters[i].right)/2)>1.5))return null;
   return {base,font,ratio,left,right,spans};
 }
 
-export function bindBidiPage(index,sources,document,candidates,glyphs){
+export function bindBidiPage(index,sources,document,candidates,glyphs,pageLines){
   const mapped=[];
   for(const {file,flow,order,line} of candidates){
     const [start,end]=flow.range;
     if(index.byLine.has(line)||index.entries.some(entry=>entry.file===file&&entry.start<end&&start<entry.end))continue;
-    const glyphsOnLine=glyphs.filter(({x,y,width,height})=>x+width/2>=line.x-1&&x+width/2<=line.x+line.width+1&&
-      y+height/2>=line.y-1&&y+height/2<=line.y+line.height+1);
-    const layout=bindBidiGlyphLayout(measureBidiOrders(document,flow.text),glyphsOnLine);
+    const orders = measureBidiOrders(document,flow.text);
+    const glyphsOnLine = glyphs.filter(glyph => glyphCenterOnLine(glyph, line));
+    let layout = bindBidiGlyphLayout(orders, glyphsOnLine);
+    let recovered = false;
+    if (!layout) {
+      const rowGlyphs = shapedHebrewGlyphs(line, flow.text, glyphs, pageLines);
+      if (rowGlyphs) {
+        layout = bindBidiGlyphLayout(orders, rowGlyphs);
+        recovered = !!layout;
+      }
+    }
     if(!layout)continue;
-    const bidiLayout=editableBidiLayout(document,flow,line,layout);
+    const bidiLayout=editableBidiLayout(document,flow,line,layout,recovered);
     const row={line,start:0,end:flow.text.length,clusters:layout.clusters,base:bidiLayout?.base??layout.base};
+    if (recovered) {
+      const left = Math.min(line.x, layout.clusters[0].left);
+      const right = Math.max(line.x + line.width, layout.clusters.at(-1).right);
+      row.nativeBounds = { ...line, x: left, width: right - left };
+    }
     const entry={file,kind:'source',start,end,content:flow.expected,expected_source:sources[file],
       text:flow.text,rows:[row],page:line.page,readOnly:!bidiLayout,bidiLayout,order};
     const item={entry,row};
