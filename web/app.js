@@ -1562,7 +1562,8 @@ async function prepareResult(result, workerStartup, sources = state.sources, pol
           const load = pending.then(async () => {
             if (disposed) return [];
             const { glyphs } = await invoke('inline_glyphs', { buildId: result.build_id, page: number });
-            return disposed ? [] : bindBidiPage(view.inlineIndex, sources, document, candidates, glyphs);
+            return disposed ? [] : bindBidiPage(view.inlineIndex, sources, document, candidates, glyphs,
+              view.pages[number - 1]?.lines);
           }).catch(() => []);
           pending = load;
           return load;

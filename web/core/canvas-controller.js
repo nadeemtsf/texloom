@@ -78,7 +78,11 @@ export class CanvasController {
         if(this.binding!==binding || this.pageHandlers.get(page.shell)?.page !== page)return;
         for(const line of lines){
           const item=view.inlineIndex.byLine.get(line);
-          if(item)page.inlineLineHits?.get(line)?.setAttribute('data-inline-source',item.entry.file);
+          const hit = page.inlineLineHits?.get(line);
+          if (item && hit) {
+            hit.setAttribute('data-inline-source', item.entry.file);
+            if (item.row.nativeBounds) this.position(hit, item.row.nativeBounds, view.scale);
+          }
         }
       });
     };
@@ -134,7 +138,7 @@ export class CanvasController {
         const editable=view.inlineIndex?.byLine.get(line);
         if(editable)hit.setAttribute('data-inline-source',editable.entry.file);
         page.inlineLineHits.set(line,hit);
-        this.position(hit,line,view.scale);shell.append(hit);
+        this.position(hit,editable?.row.nativeBounds ?? line,view.scale);shell.append(hit);
         let plainClicks=0,rangePointer=false;
         const unmodified=e=>!e.ctrlKey&&!e.metaKey&&!e.shiftKey&&!e.altKey;
         hit.onpointercancel=()=>{rangePointer=false};
@@ -360,7 +364,7 @@ export class CanvasController {
     if(focused?.matches?.('.line-hit')){
       const page=this.pageHandlers.get(focused.parentElement)?.page;
       const line=page?.lines.find(item=>page.inlineLineHits?.get(item)===focused);
-      if(line)this.position(focused,line,view.scale);
+      if(line)this.position(focused,view.inlineIndex?.byLine.get(line)?.row.nativeBounds ?? line,view.scale);
     }else if(focused?.matches?.('.text-object-hit')){
       const bounds=view.objects.get(focused.dataset.object);
       if(bounds&&view.pages[bounds.page-1]?.shell===focused.parentElement)
