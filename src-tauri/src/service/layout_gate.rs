@@ -10,7 +10,7 @@ use texloom_build::{
     inspection_worker::{CheckedInspection, Worker},
     scheduler::{Cancellation, Lease},
     snapshot::Fingerprint,
-    verification::{self, Inspection, Operation, Rect},
+    verification::{self, rtl_codepoint, rtl_letter, rtl_mark, Inspection, Operation, Rect},
 };
 type Sources = BTreeMap<String, String>;
 pub(super) mod pictures;
@@ -785,21 +785,6 @@ struct InlineOriginEvidence {
     visual_left: Rect,
     list_label: Option<Rect>,
     overlapping: Vec<Rect>,
-}
-
-fn rtl_codepoint(ch: char) -> bool {
-    matches!(ch, '\u{0590}'..='\u{08ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{feff}')
-}
-
-fn rtl_letter(ch: char) -> bool {
-    ch.is_alphabetic() && rtl_codepoint(ch) && !rtl_mark(ch)
-}
-
-fn rtl_mark(ch: char) -> bool {
-    matches!(ch,
-        '\u{034f}' | '\u{0591}'..='\u{05bd}' | '\u{05bf}' | '\u{05c1}'..='\u{05c2}'
-        | '\u{05c4}'..='\u{05c5}' | '\u{05c7}' | '\u{0610}'..='\u{061a}'
-        | '\u{064b}'..='\u{065f}' | '\u{0670}')
 }
 
 // PDFium glyph order can start at the right of a Hebrew or Arabic row.

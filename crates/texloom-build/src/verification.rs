@@ -17,6 +17,21 @@ pub fn is_supported_bullet_label(value: char) -> bool {
 }
 
 pub type Result<T> = std::result::Result<T, &'static str>;
+
+pub fn rtl_codepoint(ch: char) -> bool {
+    matches!(ch, '\u{0590}'..='\u{08ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{feff}')
+}
+
+pub fn rtl_letter(ch: char) -> bool {
+    ch.is_alphabetic() && rtl_codepoint(ch) && !rtl_mark(ch)
+}
+
+pub fn rtl_mark(ch: char) -> bool {
+    matches!(ch,
+        '\u{034f}' | '\u{0591}'..='\u{05bd}' | '\u{05bf}' | '\u{05c1}'..='\u{05c2}'
+        | '\u{05c4}'..='\u{05c5}' | '\u{05c7}' | '\u{0610}'..='\u{061a}'
+        | '\u{064b}'..='\u{065f}' | '\u{0670}')
+}
 const EPSILON: f64 = 0.000001;
 const NEIGHBOR_TOLERANCE: f64 = 0.02;
 const TARGET_TOLERANCE: f64 = 0.25;

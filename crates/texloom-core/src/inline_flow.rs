@@ -499,7 +499,7 @@ fn retained_underline_boxes(
         .collect())
 }
 
-fn underline_probe_literal(content: &str, opens_selected_box: bool) -> String {
+fn underline_probe_literal(content: &str, rtl_content: &str, opens_selected_box: bool) -> String {
     // xdvipdfmx's relative literal injects a translation and its inverse.
     // Raw code avoids coordinate rounding in the surrounding drawing state.
     let ordinary = format!("\\TexloomLiteral{{{content}}}");
@@ -514,8 +514,15 @@ fn underline_probe_literal(content: &str, opens_selected_box: bool) -> String {
     } else {
         ordinary
     };
+    // XeTeX emits specials in reverse order in an RTL list. Swap the two
+    // marker tokens there so the painted rule remains inside its text target.
+    // Compare the direction flag without expanding an undefined conditional.
+    let xetex = format!(
+        "\\expandafter\\ifx\\csname if@RTL\\expandafter\\endcsname\\csname iftrue\\endcsname\
+         \\special{{pdf:code {rtl_content}}}\\else\\special{{pdf:code {content}}}\\fi"
+    );
     // The empty group delimits \fi without consuming following source spaces.
-    format!("\\ifdefined\\XeTeXversion\\special{{pdf:code {content}}}\\else{non_xetex}\\fi{{}}")
+    format!("\\ifdefined\\XeTeXversion{xetex}\\else{non_xetex}\\fi{{}}")
 }
 
 fn mark_inline_underline_boxes(
@@ -529,8 +536,8 @@ fn mark_inline_underline_boxes(
         return Err("Invalid underline proof range or marker.".into());
     }
     let mut marked = source.to_owned();
-    let end = underline_probe_literal("EMC", false);
-    marked.insert_str(range.end, &end);
+    let target = format!("/Texloom_{id} BMC");
+    marked.insert_str(range.end, &underline_probe_literal("EMC", &target, false));
     nested.sort_by_key(|(range, _)| std::cmp::Reverse(range.start));
     let mut next = range.end;
     for (rule, marker) in nested {
@@ -538,12 +545,13 @@ fn mark_inline_underline_boxes(
             || source.get(rule.clone()).is_none_or(str::is_empty) {
             return Err("The underline source range changed.".into());
         }
-        marked.insert_str(rule.end, &end);
-        let opening = underline_probe_literal(&format!("/{marker} BMC"), true);
+        let marker = format!("/{marker} BMC");
+        marked.insert_str(rule.end, &underline_probe_literal("EMC", &marker, false));
+        let opening = underline_probe_literal(&marker, "EMC", true);
         marked.insert_str(rule.start, &opening);
         next = rule.start;
     }
-    let outer = underline_probe_literal(&format!("/Texloom_{id} BMC"), false);
+    let outer = underline_probe_literal(&target, "EMC", false);
     let opening = if list_item { outer } else { format!("\\leavevmode {outer}") };
     marked.insert_str(range.start, &opening);
     Ok(marked)
@@ -2127,7 +2135,11 @@ mod tests {
         assert!(marked.contains(r"\pdfliteral direct{/TexloomUnderline_id BMC}"));
         assert!(marked.contains(r"\special{pdf:code /Texloom_id BMC}"));
         assert!(marked.contains(r"\special{pdf:code /TexloomUnderline_id BMC}"));
-        assert!(marked.contains(r"\fi\fi\fi{}\underline{café}\ifdefined\XeTeXversion\special{pdf:code EMC}"));
+        assert!(marked.contains(concat!(
+            r"\fi\fi\fi{}\underline{café}\ifdefined\XeTeXversion",
+            r"\expandafter\ifx\csname if@RTL\expandafter\endcsname\csname iftrue\endcsname",
+            r"\special{pdf:code /TexloomUnderline_id BMC}\else\special{pdf:code EMC}"
+        )));
         assert!(mark_inline_underline_probe(source, flow.range.clone(), "bad id", None, false).is_err());
 
         let flow = &inline_flows(&styled)[0];
