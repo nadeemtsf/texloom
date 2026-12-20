@@ -1039,6 +1039,51 @@ fn inline_origin_rejects_overlapping_unrelated_occurrences() {
     assert!(InlineOriginEvidence::from_window(&glyphs, 4).unwrap().verify(&origin).unwrap_err().contains("overlaps"));
 }
 
+#[test]
+fn marked_arabic_inline_origin_requires_a_unique_nearby_base() {
+    let glyph = |text: &str, x, y, width, height| verification::Glyph {
+        text: text.into(),
+        page: 0,
+        target: true,
+        bounds: verification::Rect { x, y, width, height },
+    };
+    // PDFium emits the fatha first. Its box does not overlap the visual-left
+    // Arabic base enough to identify the row without the mark's owner.
+    let mark = glyph("َ", 440.83, 128.58, 1.66, 1.13);
+    let owner = glyph("م", 439.38, 130.61, 4.25, 2.73);
+    let left = glyph("د", 381.30, 129.19, 2.90, 4.15);
+    let targets = [
+        mark,
+        owner.clone(),
+        glyph("A", 412.71, 127.52, 6.66, 7.24),
+        glyph("1", 394.40, 127.49, 2.63, 7.27),
+        left.clone(),
+    ];
+    let origin = visual::InlineOrigin {
+        page: 5,
+        x: left.bounds.x - 3.9,
+        y: 131.0,
+        literal_punctuation: None,
+        delete_end_page: None,
+    };
+    let evidence = InlineOriginEvidence::from_window(&targets, 4).unwrap();
+    assert_eq!(evidence.visual_left.x, left.bounds.x);
+    assert!(evidence.verify(&origin).is_ok());
+    assert!(evidence.verify(&visual::InlineOrigin { x: origin.x - 0.2, ..origin.clone() }).is_err());
+
+    let mut distant = targets.clone();
+    distant[1].bounds.y += 20.0;
+    assert!(InlineOriginEvidence::from_window(&distant, 4).is_none());
+    let mut competing = targets.to_vec();
+    competing.push(owner);
+    assert!(InlineOriginEvidence::from_window(&competing, 4).is_none());
+
+    let mut overlapping = targets.to_vec();
+    overlapping.push(verification::Glyph { target: false, ..left });
+    let evidence = InlineOriginEvidence::from_window(&overlapping, 4).unwrap();
+    assert!(evidence.verify(&origin).unwrap_err().contains("overlaps"));
+}
+
 
 #[test]
 #[ignore = "requires installed pdfLaTeX, XeLaTeX, LuaLaTeX and the pinned Windows verifier"]

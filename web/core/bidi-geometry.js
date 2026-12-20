@@ -15,6 +15,29 @@ export function normalizedDisplay(text){
   }).normalize('NFC');
 }
 
+// XeTeX can typeset numbers following Latin words as separate runs in an
+// RTL paragraph. Isolate those runs in the browser without adding characters.
+export function bidiNumberSpans(text,spans=[{end:text.length}]){
+  const numbers=Array.from(text.matchAll(/\p{Script=Latin}\p{Mark}*[ \u00a0]+([0-9]+)/gu),match=>{
+    const end=match.index+match[0].length;
+    return {start:end-match[1].length,end};
+  });
+  if(!numbers.length||spans.some(({end})=>numbers.some(number=>number.start<end&&end<number.end)))return null;
+  const result=[];
+  let start=0,numberIndex=0;
+  for(const span of spans){
+    while(start<span.end){
+      const number=numbers[numberIndex];
+      if(number&&start>=number.end){numberIndex++;continue}
+      const isolate=!!number&&start>=number.start;
+      const end=Math.min(span.end,number?(isolate?number.end:number.start):span.end);
+      result.push({...span,end,isolate});
+      start=end;
+    }
+  }
+  return result;
+}
+
 function visualOrder(parent,parts,range,text,base,includeSpaces){
   parent.dir=base;
   const origin=parent.getBoundingClientRect().left;
@@ -58,11 +81,12 @@ export function measureBidiOrders(document,text,{font='20px Arial',bases=['ltr',
     contain:'layout',whiteSpace:'pre',width:'max-content',font,unicodeBidi:'isolate'});
   const range=document.createRange(),parts=[];
   let offset=0;
-  for(const {end,family} of spans??[{end:text.length}]){
+  for(const {end,family,isolate} of spans??[{end:text.length}]){
     const node=document.createTextNode(text.slice(offset,end));
-    if(family){
+    if(family||isolate){
       const span=document.createElement('span');
-      span.style.fontFamily=family;
+      if(family)span.style.fontFamily=family;
+      if(isolate){span.dir='ltr';span.style.unicodeBidi='isolate'}
       span.append(node);
       parent.append(span);
     }else parent.append(node);
@@ -133,12 +157,16 @@ export function bindBidiGlyphLayout(orders,glyphs){
   if(!glyphs.length||glyphs.length>320)return null;
   const positioned=positionedClusters(glyphs);
   if(!positioned?.length)return null;
-  let identity=null,bound=null,base=null;
+  let identity=null,bound=null,base=null,isolatedNumbers=false;
   for(const order of orders){
     if(order.length!==positioned.length||order.some(({text},i)=>text!==positioned[i].text))continue;
     const key=order.map(({start,end,direction})=>start+':'+end+':'+direction).join(',');
     if(identity!==null&&key!==identity)return null;
-    base=identity===null?order.base??null:base===order.base?base:null;
+    const alternate=!!order.isolatedNumbers;
+    // An equivalent fallback does not change a working browser order.
+    if(identity!==null&&!isolatedNumbers&&alternate)continue;
+    base=identity===null||isolatedNumbers!==alternate?order.base??null:base===order.base?base:null;
+    isolatedNumbers=alternate;
     identity=key;
     bound=order.map(({start,end,direction},i)=>({...positioned[i],start,end,direction}));
   }
@@ -153,7 +181,7 @@ export function bindBidiGlyphLayout(orders,glyphs){
       before.right=after.left=mid;
     }
   }
-  return {clusters:bound,base};
+  return isolatedNumbers?{clusters:bound,base,isolatedNumbers}:{clusters:bound,base};
 }
 
 export function bindBidiGlyphs(orders,glyphs){

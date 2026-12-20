@@ -1,5 +1,5 @@
 import {buildPlainProjection} from './inline-plain-source.js';
-import {bindBidiGlyphLayout,measureBidiOrders,normalizedDisplay,rtlAdvances} from './bidi-geometry.js';
+import {bidiNumberSpans,bindBidiGlyphLayout,measureBidiOrders,normalizedDisplay,rtlAdvances} from './bidi-geometry.js';
 
 // Map the text that TeX actually painted to UTF-16 positions in the native
 // source projection. Each offset is a caret boundary, including soft wraps.
@@ -303,15 +303,31 @@ function bidiFormatting(flow){
   return underlines;
 }
 
-function bidiFontSpans(text,runs,clusters,underlines){
+function bidiFontSpans(text,line,clusters,underlines,recovered){
+  const {runs}=line;
+  const center=({left,right})=>(left+right)/2;
+  const recoveredEnds=new Map();
+  if(recovered){
+    for(const run of runs){
+      if(!run.text.includes(graphemeJoiner))continue;
+      const end=Math.min(run.x+run.width+line.height,...runs
+        .filter(other=>other.x>run.x).map(other=>other.x));
+      const visible=clusters.filter(glyph=>run.x<=center(glyph)&&center(glyph)<end);
+      // A shaped item can underreport its advance. Extend only up to the
+      // next item and only when the full independently bound run agrees.
+      if(glyphBag(visible.map(glyph=>glyph.text).join(''))===
+          glyphBag(run.text.replaceAll(graphemeJoiner,'')))recoveredEnds.set(run,end);
+    }
+  }
   const spans=[];
   let font=null;
   const logical=new Map(clusters.map(cluster=>[cluster.start,cluster]));
   for(const {segment,index} of graphemeSegmenter.segment(text)){
     const glyph=logical.get(index);
     if(glyph){
-      const x=(glyph.left+glyph.right)/2;
-      const fonts=new Set(runs.filter(run=>run.x<=x&&x<=run.x+run.width).map(run=>run.font));
+      const x=center(glyph);
+      const fonts=new Set(runs.filter(run=>run.x<=x&&
+        (x<=run.x+run.width||x<(recoveredEnds.get(run)??run.x))).map(run=>run.font));
       if(fonts.size!==1)return null;
       font=fonts.values().next().value;
     }else if(!/^\s+$/u.test(segment))return null;
@@ -338,8 +354,12 @@ function editableBidiLayout(document,flow,line,layout,useNativeAdvance=false){
   const font=first.size+'px '+JSON.stringify(first.font)+', Arial, serif';
   let spans=null;
   if(underlines.length||line.runs.some(run=>run.font!==first.font)){
-    spans=bidiFontSpans(flow.text,line.runs,clusters,underlines);
+    spans=bidiFontSpans(flow.text,line,clusters,underlines,useNativeAdvance);
     if(!spans?.length)return null;
+  }
+  if(layout.isolatedNumbers){
+    spans=bidiNumberSpans(flow.text,spans??undefined);
+    if(!spans)return null;
   }
   const [original]=measureBidiOrders(document,flow.text,{font,bases:[base],spans});
   if(original?.length!==clusters.length)return null;
@@ -363,6 +383,13 @@ export function bindBidiPage(index,sources,document,candidates,glyphs,pageLines)
     const [start,end]=flow.range;
     if(index.byLine.has(line)||index.entries.some(entry=>entry.file===file&&entry.start<end&&start<entry.end))continue;
     const orders = measureBidiOrders(document,flow.text);
+    const isolatedSpans = bidiNumberSpans(flow.text);
+    if(isolatedSpans){
+      for(const alternate of measureBidiOrders(document,flow.text,{bases:['rtl'],spans:isolatedSpans})){
+        alternate.isolatedNumbers=true;
+        orders.push(alternate);
+      }
+    }
     const glyphsOnLine = glyphs.filter(glyph => glyphCenterOnLine(glyph, line));
     let layout = bindBidiGlyphLayout(orders, glyphsOnLine);
     let recovered = false;

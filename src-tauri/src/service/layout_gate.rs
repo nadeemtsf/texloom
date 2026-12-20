@@ -787,14 +787,28 @@ struct InlineOriginEvidence {
     overlapping: Vec<Rect>,
 }
 
+fn rtl_codepoint(ch: char) -> bool {
+    matches!(ch, '\u{0590}'..='\u{08ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{feff}')
+}
+
+fn rtl_letter(ch: char) -> bool {
+    ch.is_alphabetic() && rtl_codepoint(ch) && !rtl_mark(ch)
+}
+
+fn rtl_mark(ch: char) -> bool {
+    matches!(ch,
+        '\u{034f}' | '\u{0591}'..='\u{05bd}' | '\u{05bf}' | '\u{05c1}'..='\u{05c2}'
+        | '\u{05c4}'..='\u{05c5}' | '\u{05c7}' | '\u{0610}'..='\u{061a}'
+        | '\u{064b}'..='\u{065f}' | '\u{0670}')
+}
+
 // PDFium glyph order can start at the right of a Hebrew or Arabic row.
 // The frontend's PDF rectangle starts at the visual left. Infer the anchor
 // from the independently marked row and keep the overlap check at that anchor.
 fn rtl_origin<'a>(
     glyphs: &'a [verification::Glyph], first: &verification::Glyph,
 ) -> Option<&'a verification::Glyph> {
-    let rtl = |ch: char| matches!(ch, '\u{0590}'..='\u{08ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{feff}');
-    if !first.text.chars().any(|ch| ch.is_alphabetic() && rtl(ch)) {
+    if !first.text.chars().any(rtl_letter) {
         return None;
     }
     let same_row = |glyph: &&verification::Glyph| {
@@ -804,7 +818,7 @@ fn rtl_origin<'a>(
         glyph.target && glyph.page == first.page && overlap > a.height.min(b.height) * 0.5
     };
     if glyphs.iter().filter(same_row).flat_map(|glyph| glyph.text.chars())
-        .any(|ch| ch.is_numeric() || (ch.is_alphabetic() && !rtl(ch)))
+        .any(|ch| ch.is_numeric() || (ch.is_alphabetic() && !rtl_codepoint(ch)))
     {
         return None;
     }
@@ -813,7 +827,23 @@ fn rtl_origin<'a>(
 
 impl InlineOriginEvidence {
     fn from_window(glyphs: &[verification::Glyph], window_start: usize) -> Option<Self> {
-        let first = glyphs.iter().find(|glyph| glyph.target)?;
+        let mut first = glyphs.iter().find(|glyph| glyph.target)?;
+        // PDFium may emit a vowel mark before its base. Its ink can be
+        // entirely above the text row, so it cannot define row overlap.
+        if !first.text.is_empty() && first.text.chars().all(rtl_mark) {
+            let mark = first.bounds;
+            let x = mark.x + mark.width / 2.0;
+            let y = mark.y + mark.height / 2.0;
+            let mut owners = glyphs.iter().filter(|glyph| {
+                let base = glyph.bounds;
+                glyph.target && glyph.page == first.page && glyph.text.chars().any(rtl_letter)
+                    && base.height > 0.0 && base.x <= x && x <= base.x + base.width
+                    && base.y - base.height <= y && y <= base.y + 2.0 * base.height
+            });
+            let owner = owners.next()?;
+            if owners.next().is_some() { return None; }
+            first = owner;
+        }
         let a = rtl_origin(glyphs, first).unwrap_or(first).bounds;
         let visual_left = glyphs.iter().filter(|glyph| {
             let b = glyph.bounds;
