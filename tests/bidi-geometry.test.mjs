@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {bindBidiGlyphs,bidiCaretAtOffset,bidiCaretAtX,bidiSelectionSegments,moveBidiCaret} from '../web/core/bidi-geometry.js';
+import {bidiNumberSpans,bindBidiGlyphLayout,bindBidiGlyphs,bidiCaretAtOffset,bidiCaretAtX,bidiSelectionSegments,moveBidiCaret} from '../web/core/bidi-geometry.js';
 import {acceptWorkspaceReply} from '../web/core/workspace-protocol.js';
 
 const visual=[
@@ -33,6 +33,45 @@ test('unexplained, duplicated or ambiguous positions cannot produce a caret map'
   const changed=glyphs.map(item=>({...item}));
   changed[1].text='א';
   assert.equal(bindBidiGlyphs([visual],changed),null);
+});
+
+test('each eligible number stays in one isolate without changing authored offsets or styles',()=>{
+  const text='א A 123 B\u00a045 ב';
+  const first=text.indexOf('123');
+  const second=text.indexOf('45');
+  const spans=bidiNumberSpans(text,[{end:first,family:'one'},{end:text.length,family:'two',underline:true}]);
+  assert.deepEqual(spans,[
+    {end:first,family:'one',isolate:false},
+    {end:first+3,family:'two',underline:true,isolate:true},
+    {end:second,family:'two',underline:true,isolate:false},
+    {end:second+2,family:'two',underline:true,isolate:true},
+    {end:text.length,family:'two',underline:true,isolate:false},
+  ]);
+  const parts=spans.map(({end},index)=>text.slice(index?spans[index-1].end:0,end));
+  assert.equal(parts.join(''),text);
+  assert.deepEqual(parts.filter((_,index)=>spans[index].isolate),['123','45']);
+  assert.equal(bidiNumberSpans(text,[{end:first+1,family:'one'},{end:text.length,family:'two'}]),null);
+  assert.equal(bidiNumberSpans('א 123 ב'),null);
+});
+
+test('an isolated digit order requires full native identity and still refuses conflicting offsets',()=>{
+  const text='א A 11 ב';
+  const makeOrder=(offsets,isolatedNumbers)=>Object.assign(offsets.map(start=>({
+    text:text[start],start,end:start+1,direction:start===0||start===7?'rtl':'ltr',
+  })),{base:'rtl',isolatedNumbers});
+  const standard=makeOrder([7,2,4,5,0],false);
+  const isolated=makeOrder([7,4,5,2,0],true);
+  const native=isolated.map(({text},index)=>({text,x:10+index*10,width:8}));
+  assert.equal(bindBidiGlyphLayout([standard],native),null);
+  const layout=bindBidiGlyphLayout([standard,isolated],native);
+  assert.equal(layout?.isolatedNumbers,true);
+  assert.deepEqual(layout?.clusters.map(({start})=>start),[7,4,5,2,0]);
+  assert.equal(bindBidiGlyphLayout([standard,isolated,makeOrder([7,5,4,2,0],true)],native),null);
+
+  const ordinaryEquivalent=Object.assign([...isolated],{base:'ltr'});
+  const preferred=bindBidiGlyphLayout([isolated,ordinaryEquivalent],native);
+  assert.equal(preferred?.base,'ltr');
+  assert.equal(preferred?.isolatedNumbers,undefined);
 });
 
 test('separate Hebrew marks bind to one authored grapheme and ambiguous ink is refused', ()=>{

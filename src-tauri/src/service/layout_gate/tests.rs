@@ -1039,6 +1039,51 @@ fn inline_origin_rejects_overlapping_unrelated_occurrences() {
     assert!(InlineOriginEvidence::from_window(&glyphs, 4).unwrap().verify(&origin).unwrap_err().contains("overlaps"));
 }
 
+#[test]
+fn marked_arabic_inline_origin_requires_a_unique_nearby_base() {
+    let glyph = |text: &str, x, y, width, height| verification::Glyph {
+        text: text.into(),
+        page: 0,
+        target: true,
+        bounds: verification::Rect { x, y, width, height },
+    };
+    // PDFium emits the fatha first. Its box does not overlap the visual-left
+    // Arabic base enough to identify the row without the mark's owner.
+    let mark = glyph("َ", 440.83, 128.58, 1.66, 1.13);
+    let owner = glyph("م", 439.38, 130.61, 4.25, 2.73);
+    let left = glyph("د", 381.30, 129.19, 2.90, 4.15);
+    let targets = [
+        mark,
+        owner.clone(),
+        glyph("A", 412.71, 127.52, 6.66, 7.24),
+        glyph("1", 394.40, 127.49, 2.63, 7.27),
+        left.clone(),
+    ];
+    let origin = visual::InlineOrigin {
+        page: 5,
+        x: left.bounds.x - 3.9,
+        y: 131.0,
+        literal_punctuation: None,
+        delete_end_page: None,
+    };
+    let evidence = InlineOriginEvidence::from_window(&targets, 4).unwrap();
+    assert_eq!(evidence.visual_left.x, left.bounds.x);
+    assert!(evidence.verify(&origin).is_ok());
+    assert!(evidence.verify(&visual::InlineOrigin { x: origin.x - 0.2, ..origin.clone() }).is_err());
+
+    let mut distant = targets.clone();
+    distant[1].bounds.y += 20.0;
+    assert!(InlineOriginEvidence::from_window(&distant, 4).is_none());
+    let mut competing = targets.to_vec();
+    competing.push(owner);
+    assert!(InlineOriginEvidence::from_window(&competing, 4).is_none());
+
+    let mut overlapping = targets.to_vec();
+    overlapping.push(verification::Glyph { target: false, ..left });
+    let evidence = InlineOriginEvidence::from_window(&overlapping, 4).unwrap();
+    assert!(evidence.verify(&origin).unwrap_err().contains("overlaps"));
+}
+
 
 #[test]
 #[ignore = "requires installed pdfLaTeX, XeLaTeX, LuaLaTeX and the pinned Windows verifier"]
@@ -2063,6 +2108,69 @@ fn inline_underline_real_engine_workflow() {
     }
 }
 
+
+#[test]
+#[ignore = "requires installed XeLaTeX and the pinned Windows verifier"]
+fn inline_underline_shaped_arabic_real_engine_workflow() {
+    const WORD: &str = "كَلِمَة";
+    const PASSAGE: &str = "قبل كَلِمَة ABC 123 بعد";
+    const SOURCE: &str = concat!(
+        "\\documentclass{article}\n\\usepackage{fontspec,polyglossia}\n",
+        "\\setdefaultlanguage{arabic}\n\\setmainfont{Arial}\n",
+        "\\newfontfamily\\arabicfont[Script=Arabic]{Arial}\n",
+        "\\pagestyle{empty}\n\\begin{document}\n",
+        "قبل كَلِمَة ABC 123 بعد\n\\end{document}\n",
+    );
+    let styled = SOURCE.replace(WORD, &format!(r"\underline{{{WORD}}}"));
+    let mut fixture = Fixture::new(SOURCE);
+    prepare_test_verifier(&mut fixture);
+    let backend = &fixture.backend;
+    let path = fixture.root.join("project/main.tex");
+    let project = backend.open_project_with_profile(
+        Some(path.to_string_lossy().into_owned()),
+        Some(ProjectProfile { schema: 1, main: "main.tex".into(), engine: "xelatex".into() }),
+    ).unwrap();
+    let id = &project.id;
+    let mut baseline = backend.compile_document(id, 0, None, None, 1).unwrap();
+    assert!(baseline.ok && baseline.verification_eligible, "{}", baseline.log);
+    for (base, expected) in [(0, styled.as_str()), (1, SOURCE)] {
+        let snapshot = backend.document_snapshot(id).unwrap();
+        let flow = visual::inline_flows(&snapshot.sources["main.tex"]).unwrap().into_iter()
+            .find(|flow| flow.text == PASSAGE).unwrap();
+        let start = flow.text[..flow.text.find(WORD).unwrap()].encode_utf16().count();
+        let end = start + WORD.encode_utf16().count();
+        let page = backend.inline_glyphs(InlineGlyphRequest {
+            build_id: baseline.build_id.clone(),
+            page: 1,
+        }).unwrap();
+        let first = page.glyphs.iter().filter(|glyph| glyph.text.chars().any(rtl_letter))
+            .min_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+        let request: ObjectEditRequest = serde_json::from_value(json!({
+            "sources":snapshot.sources, "main":"main.tex", "file":"main.tex",
+            "action":"edit_plain_flow", "id":"marked-arabic-underline",
+            "selection":flow.range, "expected":flow.expected, "plain":true,
+            "inline_format":{"style":"underline","start":start,"end":end},
+            "inline_origin":{"page":1,"x":first.x,"y":first.y+first.height/2.0},
+        })).unwrap();
+        let planned = visual::plan_direct_text(&request).unwrap();
+        assert_eq!(planned.sources, sources(expected));
+        let pending = backend.document_prepare_visual(
+            id, base, planned.sources, &baseline.build_id, Some(text_or_format_operation(request)),
+        ).unwrap();
+        let result = backend.compile_document(id, base, Some(&pending.token), None, base + 2)
+            .unwrap_or_else(|error| panic!("Arabic underline at revision {base}: {error}"));
+        assert!(result.ok && result.verification_eligible, "{}", result.log);
+        let committed = backend.document_commit(id, &pending.token, &result.build_id).unwrap();
+        assert_eq!(committed.revision, base + 1);
+        assert_eq!(committed.sources, sources(expected));
+        assert_eq!(fs::read_to_string(&path).unwrap(), SOURCE);
+        baseline = result;
+    }
+    let restored = backend.document_history(id, 2, false).unwrap();
+    assert_eq!(restored.sources, sources(&styled));
+    backend.save_document(id, restored.revision).unwrap();
+    assert_eq!(fs::read_to_string(&path).unwrap(), styled);
+}
 
 #[test]
 #[ignore = "requires installed pdfLaTeX and the pinned Windows verifier"]

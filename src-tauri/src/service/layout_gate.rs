@@ -10,7 +10,7 @@ use texloom_build::{
     inspection_worker::{CheckedInspection, Worker},
     scheduler::{Cancellation, Lease},
     snapshot::Fingerprint,
-    verification::{self, Inspection, Operation, Rect},
+    verification::{self, rtl_codepoint, rtl_letter, rtl_mark, Inspection, Operation, Rect},
 };
 type Sources = BTreeMap<String, String>;
 pub(super) mod pictures;
@@ -793,8 +793,7 @@ struct InlineOriginEvidence {
 fn rtl_origin<'a>(
     glyphs: &'a [verification::Glyph], first: &verification::Glyph,
 ) -> Option<&'a verification::Glyph> {
-    let rtl = |ch: char| matches!(ch, '\u{0590}'..='\u{08ff}' | '\u{fb1d}'..='\u{fdff}' | '\u{fe70}'..='\u{feff}');
-    if !first.text.chars().any(|ch| ch.is_alphabetic() && rtl(ch)) {
+    if !first.text.chars().any(rtl_letter) {
         return None;
     }
     let same_row = |glyph: &&verification::Glyph| {
@@ -804,7 +803,7 @@ fn rtl_origin<'a>(
         glyph.target && glyph.page == first.page && overlap > a.height.min(b.height) * 0.5
     };
     if glyphs.iter().filter(same_row).flat_map(|glyph| glyph.text.chars())
-        .any(|ch| ch.is_numeric() || (ch.is_alphabetic() && !rtl(ch)))
+        .any(|ch| ch.is_numeric() || (ch.is_alphabetic() && !rtl_codepoint(ch)))
     {
         return None;
     }
@@ -813,7 +812,23 @@ fn rtl_origin<'a>(
 
 impl InlineOriginEvidence {
     fn from_window(glyphs: &[verification::Glyph], window_start: usize) -> Option<Self> {
-        let first = glyphs.iter().find(|glyph| glyph.target)?;
+        let mut first = glyphs.iter().find(|glyph| glyph.target)?;
+        // PDFium may emit a vowel mark before its base. Its ink can be
+        // entirely above the text row, so it cannot define row overlap.
+        if !first.text.is_empty() && first.text.chars().all(rtl_mark) {
+            let mark = first.bounds;
+            let x = mark.x + mark.width / 2.0;
+            let y = mark.y + mark.height / 2.0;
+            let mut owners = glyphs.iter().filter(|glyph| {
+                let base = glyph.bounds;
+                glyph.target && glyph.page == first.page && glyph.text.chars().any(rtl_letter)
+                    && base.height > 0.0 && base.x <= x && x <= base.x + base.width
+                    && base.y - base.height <= y && y <= base.y + 2.0 * base.height
+            });
+            let owner = owners.next()?;
+            if owners.next().is_some() { return None; }
+            first = owner;
+        }
         let a = rtl_origin(glyphs, first).unwrap_or(first).bounds;
         let visual_left = glyphs.iter().filter(|glyph| {
             let b = glyph.bounds;

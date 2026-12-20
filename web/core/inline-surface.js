@@ -164,10 +164,11 @@ export class InlineSurface {
       const run=rows[0].line.runs[0];
       block.style.fontFamily=JSON.stringify(run.font)+', Arial, serif';
       block.style.fontSize=relativeLength(run.size);
-      for(const {end,family,underline} of entry.bidiLayout.spans??[]){
+      for(const {end,family,underline,isolate} of entry.bidiLayout.spans??[]){
         const span=document.createElement('span');
-        span.style.fontFamily=family;
+        if(family)span.style.fontFamily=family;
         if(underline)span.style.textDecoration='underline';
+        if(isolate){span.dir='ltr';span.style.unicodeBidi='isolate'}
         span.textContent=entry.text.slice(cursor,end);
         block.append(span);
         cursor=end;

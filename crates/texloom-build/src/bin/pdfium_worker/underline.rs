@@ -3,6 +3,7 @@ use super::{
     character_box, character_origin, check, rectangle,
 };
 use std::collections::BTreeSet;
+use texloom_build::verification::{rtl_letter, rtl_mark};
 
 // A nested marker at the start of an item can include TeX's generated
 // label. Identify the prefix from the enclosing item's first glyphs.
@@ -48,6 +49,8 @@ pub fn list_label_chars(
 // and included-file fixtures stay within half a pixel of the 2x verifier.
 const ENDPOINT_TOLERANCE_BP: f64 = 0.25;
 const GEOMETRY_ROUNDING_BP: f64 = 0.02;
+// XeTeX's shaped ink can slightly overhang a matching glyph advance.
+const RTL_INK_ROUNDING_BP: f64 = 0.04;
 
 fn matrix(api: &Pdfium, object: Handle) -> Result<Matrix> {
     let mut matrix = Matrix::default();
@@ -88,6 +91,11 @@ pub struct Rule {
     pub object: Handle,
     bounds: [f64; 4],
     color: [u32; 3],
+}
+
+struct BaseGlyph {
+    origin: [f64; 2],
+    advance: [f64; 4],
 }
 
 impl Rule {
@@ -166,6 +174,20 @@ impl Rule {
         objects: &BTreeSet<usize>,
         list_label: &[i32],
     ) -> Result<()> {
+        if list_label.is_empty() {
+            let selected: Vec<_> = chars.iter().filter_map(|&index| {
+                let object = unsafe { (api.FPDFText_GetTextObject)(text, index) } as usize;
+                objects.contains(&object).then(|| {
+                    let code = unsafe { (api.FPDFText_GetUnicode)(text, index) };
+                    (index, object, char::from_u32(code).unwrap_or('\0'))
+                })
+            }).collect();
+            if selected.iter().any(|&(_, _, ch)| rtl_letter(ch))
+                && selected.iter().all(|&(_, _, ch)| rtl_letter(ch) || rtl_mark(ch))
+            {
+                return self.verify_rtl_text(api, text, chars, objects, &selected);
+            }
+        }
         let [left, _, right, top] = self.bounds;
         let mut baseline = None;
         let mut last = None;
@@ -231,5 +253,87 @@ impl Rule {
                 && (0.05..=2.5).contains(&gap),
             "Underline rule does not follow its marked glyphs",
         )
+    }
+
+    fn verify_rtl_text(
+        &self,
+        api: &Pdfium,
+        text: Handle,
+        chars: &[i32],
+        objects: &BTreeSet<usize>,
+        selected: &[(i32, usize, char)],
+    ) -> Result<()> {
+        let [left, _, right, top] = self.bounds;
+        let mut bases = Vec::new();
+        let mut marks = Vec::new();
+        let mut seen = BTreeSet::new();
+        let (mut bottom, mut top_ink) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &(index, object, ch) in selected {
+            if seen.insert(object) {
+                let object = object as Handle;
+                matrix(api, object)?;
+                check(
+                    unsafe { (api.FPDFTextObj_GetTextRenderMode)(object) } == 0
+                        && opaque_color(api, object, false)? == self.color,
+                    "Underline rule and its text have different paint",
+                )?;
+            }
+            let ink = character_box(api, text, index)?;
+            check(
+                ink[0] >= left - RTL_INK_ROUNDING_BP && ink[2] <= right + RTL_INK_ROUNDING_BP,
+                "Underline does not cover its marked RTL glyphs",
+            )?;
+            bottom = bottom.min(ink[1]);
+            top_ink = top_ink.max(ink[3]);
+            if rtl_mark(ch) {
+                marks.push(ink);
+                continue;
+            }
+            let origin = character_origin(api, text, index)?;
+            let mut loose = PageRect::default();
+            check(unsafe { (api.FPDFText_GetLooseCharBox)(text, index, &mut loose) } != 0,
+                "Missing underline glyph advance")?;
+            let advance = [loose.left, loose.bottom, loose.right, loose.top].map(f64::from);
+            rectangle(advance)?;
+            bases.push(BaseGlyph { origin, advance });
+            bottom = bottom.min(origin[1]);
+        }
+        // PDFium's logical character stream can interleave unrelated words
+        // between parts of one marked RTL run. Verify physical adjacency.
+        bases.sort_by(|a, b| a.origin[0].total_cmp(&b.origin[0]));
+        let first = bases.first().ok_or("Underline has no RTL base glyph")?;
+        let last = bases.last().unwrap();
+        let baseline = first.origin[1];
+        check(
+            seen == *objects
+                && (first.origin[0] - left).abs() <= ENDPOINT_TOLERANCE_BP
+                && (last.advance[2] - right).abs() <= ENDPOINT_TOLERANCE_BP
+                && bases.iter().all(|base| (base.origin[1] - baseline).abs() <= GEOMETRY_ROUNDING_BP)
+                && bases.windows(2).all(|pair| pair[0].origin[0] < pair[1].origin[0]
+                    && (pair[0].advance[2] - pair[1].origin[0]).abs() <= ENDPOINT_TOLERANCE_BP)
+                && (0.05..=2.5).contains(&(bottom - top)),
+            "Underline does not follow one contiguous RTL text run",
+        )?;
+        for mark in marks {
+            let x = (mark[0] + mark[2]) / 2.0;
+            let y = (mark[1] + mark[3]) / 2.0;
+            let owners = bases.iter().filter(|base| {
+                let [_, low, _, high] = base.advance;
+                let height = high - low;
+                base.origin[0] <= x && x <= base.advance[2]
+                    && low - height / 2.0 <= y && y <= high + height / 2.0
+            }).take(2).count();
+            check(owners == 1, "Underline mark has no unique RTL base glyph")?;
+        }
+        for &index in chars {
+            let object = unsafe { (api.FPDFText_GetTextObject)(text, index) } as usize;
+            if objects.contains(&object) { continue; }
+            let [x, y, r, t] = character_box(api, text, index)?;
+            check(
+                r <= left || x >= right || t <= bottom || y >= top_ink,
+                "Underline spans an unmarked glyph on the RTL row",
+            )?;
+        }
+        Ok(())
     }
 }
