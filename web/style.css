@@ -137,10 +137,13 @@ header{gap:7px;padding:0 12px}header #project-name{max-width:160px;overflow:hidd
 .project-tab{display:flex;flex-shrink:0;align-items:center;gap:2px}
 .project-tab button:first-child{max-width:14rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .project-tab-close{min-width:25px;padding-inline:4px}
-.project-tab button[data-unsaved="true"]::before{
+/* Saved tabs keep the marker's space. Otherwise the first typed character could
+   overflow the strip, add its scrollbar and push the page down. */
+.project-tab button[data-unsaved]::before{
   content:"";display:inline-block;width:.5em;height:.5em;border-radius:50%;
-  margin-inline-end:.45em;background:currentColor;vertical-align:.1em;
+  margin-inline-end:.45em;vertical-align:.1em;
 }
+.project-tab button[data-unsaved="true"]::before{background:currentColor}
 @media (forced-colors:active){
   .project-tab button[data-unsaved="true"]::before{forced-color-adjust:none;background:ButtonText}
 }
