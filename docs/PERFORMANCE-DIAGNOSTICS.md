@@ -44,6 +44,23 @@ Every candidate settled in one pass instead of two. Edits that change a heading,
 reference or page break still need more. The timings exclude typing, PDF.js
 preparation and display.
 
+## Compiling an edit and its proofs side by side
+
+A typed text edit with pdfLaTeX or XeLaTeX compiles its candidate and marked
+proof PDFs at the same time. The same runs as
+[above](#starting-typed-edits-from-settled-files) included a third arm that
+added this to the settled files.
+
+| Document | One process at a time, median (s) | Side by side, median (s) |
+| --- | ---: | ---: |
+| pdfLaTeX résumé | 4.83 | 2.70 |
+| pdfLaTeX letter | 4.07 | 2.30 |
+| XeLaTeX letter | 6.42 | 3.30 |
+
+Together with the settled files, approval took between 28% and 32% of its
+earlier time. Every arm approved every edit. Peak memory was not measured. Up to
+three TeX processes now run at once, each under the existing 2 GiB limit.
+
 ## Reusing the verified proof for the same passage
 
 After Texloom commits an inline edit, the accepted build retains its tagged

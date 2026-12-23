@@ -367,6 +367,16 @@ fn source_receipt(build: &Build, sources: &Sources, main: &str) -> Result<()> {
     }
     Ok(())
 }
+fn proof_request(request: &CompileRequest, sources: Sources) -> CompileRequest {
+    CompileRequest {
+        project_id: request.project_id.clone(),
+        main: request.main.clone(),
+        sources,
+        engine: request.engine.clone(),
+        revision: request.revision,
+        purpose: "verification".into(),
+    }
+}
 fn matching_inline_probe<'a>(
     baseline: &'a Build, marker: &str, sources: &Sources, main: &str,
 ) -> Option<&'a RetainedInlineProbe> {
@@ -432,6 +442,28 @@ impl Plan {
         self.settled.get_or_init(|| {
             self.baseline.eligible.then(|| Settled::capture(&self.baseline.receipt)).flatten()
         }).as_ref()
+    }
+    /// Marked sources that a typed edit is sure to compile. A retained proof of
+    /// the original passage is not compiled again.
+    fn concurrent_proofs(&self, main: &str) -> Vec<&Sources> {
+        let (marker, before, after, reusable) = match &self.policy {
+            Policy::Underline { marker, before_probe, after_probe, .. } =>
+                (marker, Some(before_probe), Some(after_probe), true),
+            Policy::DirectText { marker, before_probe, after_probe, delete_markers, origin: Some(_), .. } =>
+                (marker, before_probe.as_ref(), after_probe.as_ref(), delete_markers.is_none()),
+            _ => return Vec::new(),
+        };
+        // LuaLaTeX can rewrite its shared font cache while it runs, which would
+        // invalidate the inputs of another build. Leave small machines alone too.
+        let shares_cache = self.baseline.compiler.file_stem().and_then(|name| name.to_str())
+            .is_none_or(|name| name.to_ascii_lowercase().contains("lua"));
+        if shares_cache || std::thread::available_parallelism().map_or(1, usize::from) < 4 {
+            return Vec::new();
+        }
+        let retained = |sources: &Sources| {
+            reusable && matching_inline_probe(&self.baseline, marker, sources, main).is_some()
+        };
+        before.filter(|sources| !retained(sources)).into_iter().chain(after).collect()
     }
     pub(super) fn reorder_intent(&self) -> Option<&IntentPlan> {
         let Policy::Reorder { intent, .. } = &self.policy else {
@@ -1720,6 +1752,34 @@ impl Backend {
                 cancel,
             )
     }
+    /// Compile an edit side by side with the private proof builds its approval
+    /// needs. `private_layout_build` takes them, or builds any that is missing.
+    pub(super) fn compile_candidate(
+        &self,
+        plan: &Plan,
+        request: &CompileRequest,
+        lease: &Lease,
+    ) -> Result<CompileResult> {
+        let proofs = lease.cancel.child();
+        std::thread::scope(|scope| {
+            let jobs: Vec<_> = plan.concurrent_proofs(&request.main).into_iter().filter_map(|sources| {
+                let request = proof_request(request, sources.clone());
+                let (settled, proofs) = (plan.settled(), &proofs);
+                std::thread::Builder::new().spawn_scoped(scope, move || {
+                    self.compile_inner(&request, lease.id, proofs, settled, None)
+                }).ok()
+            }).collect();
+            let result = self.compile_inner(request, lease.id, &lease.cancel, plan.settled(), None);
+            if !result.as_ref().is_ok_and(|result| result.ok && result.verification_eligible) {
+                proofs.cancel();
+            }
+            for job in jobs {
+                // Approval repeats a missing proof and reports its error.
+                let _ = job.join();
+            }
+            result
+        })
+    }
     fn private_layout_build(
         &self,
         request: &CompileRequest,
@@ -1727,15 +1787,17 @@ impl Backend {
         settled: Option<&Settled>,
         lease: &Lease,
     ) -> Result<Arc<Build>> {
-        let request = CompileRequest {
-            project_id: request.project_id.clone(),
-            main: request.main.clone(),
-            sources,
-            engine: request.engine.clone(),
-            revision: request.revision,
-            purpose: "verification".into(),
-        };
-        let result = self.compile_inner(&request, lease, settled, None)?;
+        let finished: Vec<_> = self.builds.lock().map_err(fail)?.values()
+            .filter(|build| build.sequence == lease.id && build.purpose == "verification"
+                && build.project_id == request.project_id && build.eligible)
+            .cloned().collect();
+        if let Some(build) = finished.into_iter().find(|build| {
+            source_receipt(build, &sources, &request.main).is_ok() && build.receipt.verify().is_ok()
+        }) {
+            return Ok(build);
+        }
+        let request = proof_request(request, sources);
+        let result = self.compile_inner(&request, lease.id, &lease.cancel, settled, None)?;
         if !result.ok || !result.verification_eligible {
             return Err("The private layout probe did not compile cleanly".into());
         }
@@ -2378,7 +2440,7 @@ impl Backend {
                 };
                 let (before, next) = if let Some(sources) = after_probe {
                     // Share the job's cancellation and keep the before PDFs
-                    // pinned while the single compiler builds the after probe.
+                    // pinned while the after probe is fetched or built.
                     std::thread::scope(|scope| -> Result<_> {
                         let inspection = std::thread::Builder::new().spawn_scoped(scope, || {
                             let result = verify_before();
