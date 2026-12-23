@@ -4,6 +4,7 @@ import {readFile} from 'node:fs/promises';
 import vm from 'node:vm';
 import * as transactions from '../web/core/transactions.js';
 import {buildInlineIndex} from '../web/core/inline-text.js';
+import {inlineLineItemAt,inlineLineItems} from '../web/core/inline-fragments.js';
 import {DocumentClient,editorText,sameSources} from '../web/core/document-client.js';
 import {TypingRecoveryController} from '../web/core/typing-recovery.js';
 import {captureCloseEdits,CloseController} from '../web/core/close-controller.js';
@@ -242,7 +243,7 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
     saveViewState:()=>({}),restoreViewState(){},setPosition(position){handlers.lastPosition=position},focus(){}};
   let nativeSource=source;
   const autoTimers=new Map();let nextTimer=0;
-  const context={buildInlineIndex,draftRecoveryEnabled:false,...transactions,bindPDFScrolling,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,DocumentClient,editorText,sameSources,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,renderProjectRecents,HomeLauncher,canParkProject,ProjectSessions,PDFEditMenu,PDFSearch,PDFPageActions,SetupHelp,installPerformanceDiagnostics,performanceOutcome,AbortController,structuredClone,console,
+  const context={buildInlineIndex,inlineLineItemAt,inlineLineItems,draftRecoveryEnabled:false,...transactions,bindPDFScrolling,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,DocumentClient,editorText,sameSources,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,renderProjectRecents,HomeLauncher,canParkProject,ProjectSessions,PDFEditMenu,PDFSearch,PDFPageActions,SetupHelp,installPerformanceDiagnostics,performanceOutcome,AbortController,structuredClone,console,
     captureCloseEdits,workspaceShortcut,
     createCompileInvoke,startPDFWorker,PreliminaryPreview,PreliminaryPDFSurface,renderPreliminaryPDF,acceptUnverifiedPreview,
     capturePDFScrollAnchor:()=>null,parkPDFView:()=>({top:0,left:0}),returnPDFView(){},

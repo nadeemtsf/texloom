@@ -174,7 +174,11 @@ export type InlineRangeView = { range: [number, number], expected: string, text:
 /**
  * Normal display range, literal display start and authored command offset.
  */
-generated_anchors?: Array<[number, number, number, number]>, numbered_heading?: boolean, heading_after?: number, list_item?: boolean, ordinary_bullet?: boolean, numbered_tail?: boolean, };
+generated_anchors?: Array<[number, number, number, number]>, numbered_heading?: boolean, heading_after?: number, list_item?: boolean, ordinary_bullet?: boolean, numbered_tail?: boolean,
+/**
+ * Part of a line: a command argument, table cell or link label.
+ */
+fragment?: boolean, };
 
 export type InlineGlyph = { text: string, x: number, y: number, width: number, height: number, };
 

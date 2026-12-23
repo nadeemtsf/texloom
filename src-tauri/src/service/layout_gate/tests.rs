@@ -2,6 +2,7 @@ use super::*;
 use serde_json::json;
 use texloom_build::snapshot::Receipt;
 
+mod fragment_workflow;
 mod picture_workflow;
 
 fn external_engine(engine: &str) -> Command {
@@ -1700,7 +1701,7 @@ fn structured_inline_caret_shipped_real_engine_workflow() {
             // The source may express spaces differently, but the edit cannot introduce TeX commands.
             if revision != 2 { assert_eq!(planned.sources, sources(&expected)); }
             else {
-                assert!(planned.sources["main.tex"].contains(r"heading.\ \& \textbackslash{}"));
+                assert!(planned.sources["main.tex"].contains(r"heading. \& \textbackslash{}"));
                 expected = planned.sources["main.tex"].clone();
             }
             if revision == 1 && engine == "pdflatex" {

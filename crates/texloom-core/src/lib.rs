@@ -188,6 +188,11 @@ fn has_package(s: &str, package: &str) -> bool {
     false
 }
 
+/// Check the packages that a complete main document loads directly.
+pub fn uses_package(document: &str, package: &str) -> bool {
+    document_bounds(document).is_ok_and(|(end, _, _)| has_package(&document[..end], package))
+}
+
 /// Append a paragraph to the main document and return its exact source range.
 pub fn append_plain_paragraph(source: &str, text: &str) -> Result<(String, Range<usize>)> {
     let (edit, range) = append_paragraph_replacement(source, text)

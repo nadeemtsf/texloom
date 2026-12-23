@@ -8,6 +8,8 @@ use crate::{
 };
 use std::{collections::BTreeSet, ops::Range};
 
+mod fragments;
+
 const TAB: &str = r"\mbox{\ \ \ \ }";
 const EMPTY_LINE: &str = r"\mbox{}";
 
@@ -35,6 +37,8 @@ pub struct InlineFlow {
     bullet_item: bool,
     numbered_tail: bool,
     pub partial_start: bool,
+    /// Text within a command argument, table cell or other part of a line.
+    pub fragment: bool,
     pieces: Vec<Piece>,
     hard_lines: bool,
 }
@@ -166,6 +170,7 @@ pub fn literal_inline_flow(source: &str, flow: &InlineFlow) -> Option<InlineFlow
         bullet_item: flow.bullet_item,
         numbered_tail: flow.numbered_tail,
         partial_start: flow.partial_start,
+        fragment: flow.fragment,
         pieces,
         hard_lines: flow.hard_lines,
     })
@@ -185,119 +190,196 @@ fn parse(
     }
     let mut cursor = range.start;
     while cursor < range.end {
-        let rest = &source[cursor..range.end];
-        let ch = rest.chars().next()?;
-        if rest.starts_with("{}") {
-            cursor += 2;
-            continue;
-        }
-        let mut end = cursor + ch.len_utf8();
-        if ch == '\\' {
-            let (name, after) = command(source, cursor);
-            if after > range.end {
-                return None;
-            }
-            end = after;
-            let symbol = explicit_text_symbol(name);
-            let mut generated = false;
-            let text = match name {
-                "\\\\" => {
-                    end = line_break(&source[..range.end], after)?;
-                    "\n"
-                }
-                "\\textbf" | "\\textit" | "\\textsl" | "\\textsc" | "\\textsf" | "\\textrm"
-                | "\\texttt" | "\\emph" | "\\underline" | "\\textarabic" | "\\texthebrew"
-                    if polyglossia || !matches!(name, "\\textarabic" | "\\texthebrew") => {
-                    let (inner, after_arg) = argument(source, after).ok()?;
-                    if after_arg > range.end || source[after..inner.start].contains('%') {
-                        return None;
-                    }
-                    let first_piece = pieces.len();
-                    let ligatures = match name {
-                        "\\texttt" => false,
-                        "\\textsf" | "\\textrm" => true,
-                        _ => punctuation_ligatures,
-                    };
-                    parse(source, inner, definitions, pieces, ligatures, polyglossia, depth + 1)?;
-                    for piece in &mut pieces[first_piece..] {
-                        piece.style.get_or_insert(cursor);
-                    }
-                    cursor = after_arg;
-                    continue;
-                }
-                "\\mbox" if rest.starts_with(TAB) => {
-                    end = cursor + TAB.len();
-                    "\t"
-                }
-                "\\mbox" if rest.starts_with(EMPTY_LINE) => {
-                    end = cursor + EMPTY_LINE.len();
-                    ""
-                }
-                "\\%" => "%",
-                "\\&" => "&",
-                "\\$" => "$",
-                "\\#" => "#",
-                "\\_" => "_",
-                "\\{" => "{",
-                "\\}" => "}",
-                "\\ " => " ",
-                _ if symbol.is_some() && source[after..range.end].starts_with("{}") => {
-                    end += 2;
-                    symbol?
-                }
-                _ => {
-                    let (_, body) = definitions.iter().rev().find(|(key, _)| key == name)?;
-                    if body.is_empty()
-                        || body.trim() != body
-                        || body
-                            .chars()
-                            .any(|c| c.is_control() || "\\{}%&#_$~^".contains(c))
-                    {
-                        return None;
-                    }
-                    generated = true;
-                    end = range.end
-                        - source[after..range.end]
-                            .trim_start_matches([' ', '\t', '\r', '\n'])
-                            .len();
-                    body
-                }
-            };
-            if end > range.end {
-                return None;
-            }
-            push(pieces, cursor..end, text);
-            if generated {
-                pieces.last_mut()?.generated = true;
-            }
-        } else if ch == '~' {
-            push(pieces, cursor..end, NONBREAKING_SPACE);
-        } else if ch.is_ascii_whitespace() {
-            end = range.end
-                - rest
-                    .trim_start_matches(|c: char| c.is_ascii_whitespace())
-                    .len();
-            let text = if EditorProjection::line_count(&source[cursor..end]) > 2 {
-                "\n"
-            } else {
-                " "
-            };
-            push(pieces, cursor..end, text);
-        } else {
-            if ch.is_control() || "{}%&#_$~^".contains(ch) {
-                return None;
-            }
-            let ligature = punctuation_ligatures.then(|| punctuation_ligature(rest)).flatten();
-            if let Some((spelling, glyph)) = ligature {
-                end = cursor + spelling.len();
-                push(pieces, cursor..end, glyph);
-            } else {
-                push(pieces, cursor..end, ch);
-            }
-        }
-        cursor = end;
+        cursor = parse_token(source, cursor, range.end, definitions, pieces, punctuation_ligatures, polyglossia, depth)?;
     }
     Some(())
+}
+
+/// Read one displayed character, symbol, formatted span or local text macro.
+#[allow(clippy::too_many_arguments)]
+fn parse_token(
+    source: &str,
+    cursor: usize,
+    limit: usize,
+    definitions: &[(String, String)],
+    pieces: &mut Vec<Piece>,
+    punctuation_ligatures: bool,
+    polyglossia: bool,
+    depth: usize,
+) -> Option<usize> {
+    let rest = &source[cursor..limit];
+    let ch = rest.chars().next()?;
+    if rest.starts_with("{}") {
+        return Some(cursor + 2);
+    }
+    let mut end = cursor + ch.len_utf8();
+    if ch == '\\' {
+        let (name, after) = command(source, cursor);
+        if after > limit {
+            return None;
+        }
+        end = after;
+        let symbol = explicit_text_symbol(name);
+        let mut generated = false;
+        let text = match name {
+            "\\\\" => {
+                end = line_break(&source[..limit], after)?;
+                "\n"
+            }
+            "\\textbf" | "\\textit" | "\\textsl" | "\\textsc" | "\\textsf" | "\\textrm"
+            | "\\texttt" | "\\emph" | "\\underline" | "\\textarabic" | "\\texthebrew"
+                if polyglossia || !matches!(name, "\\textarabic" | "\\texthebrew") => {
+                let (inner, after_arg) = argument(source, after).ok()?;
+                if after_arg > limit || source[after..inner.start].contains('%') {
+                    return None;
+                }
+                let first_piece = pieces.len();
+                let ligatures = match name {
+                    "\\texttt" => false,
+                    "\\textsf" | "\\textrm" => true,
+                    _ => punctuation_ligatures,
+                };
+                parse(source, inner, definitions, pieces, ligatures, polyglossia, depth + 1)?;
+                for piece in &mut pieces[first_piece..] {
+                    piece.style.get_or_insert(cursor);
+                }
+                return Some(after_arg);
+            }
+            "\\mbox" if rest.starts_with(TAB) => {
+                end = cursor + TAB.len();
+                "\t"
+            }
+            "\\mbox" if rest.starts_with(EMPTY_LINE) => {
+                end = cursor + EMPTY_LINE.len();
+                ""
+            }
+            "\\%" => "%",
+            "\\&" => "&",
+            "\\$" => "$",
+            "\\#" => "#",
+            "\\_" => "_",
+            "\\{" => "{",
+            "\\}" => "}",
+            "\\ " => " ",
+            _ if symbol.is_some() && source[after..limit].starts_with("{}") => {
+                end += 2;
+                symbol?
+            }
+            _ if definitions.iter().all(|(key, _)| key != name)
+                && accented_text(source, name, after, limit).is_some() =>
+            {
+                let (text, next) = accented_text(source, name, after, limit)?;
+                end = next;
+                text
+            }
+            _ => {
+                let (_, body) = definitions.iter().rev().find(|(key, _)| key == name)?;
+                if body.is_empty()
+                    || body.trim() != body
+                    || body
+                        .chars()
+                        .any(|c| c.is_control() || "\\{}%&#_$~^".contains(c))
+                {
+                    return None;
+                }
+                generated = true;
+                end = limit
+                    - source[after..limit]
+                        .trim_start_matches([' ', '\t', '\r', '\n'])
+                        .len();
+                body
+            }
+        };
+        if end > limit {
+            return None;
+        }
+        push(pieces, cursor..end, text);
+        if generated {
+            pieces.last_mut()?.generated = true;
+        }
+    } else if ch == '~' {
+        push(pieces, cursor..end, NONBREAKING_SPACE);
+    } else if ch.is_ascii_whitespace() {
+        end = limit
+            - rest
+                .trim_start_matches(|c: char| c.is_ascii_whitespace())
+                .len();
+        let text = if EditorProjection::line_count(&source[cursor..end]) > 2 {
+            "\n"
+        } else {
+            " "
+        };
+        push(pieces, cursor..end, text);
+    } else {
+        if ch.is_control() || "{}%&#_$~^".contains(ch) {
+            return None;
+        }
+        let ligature = punctuation_ligatures.then(|| punctuation_ligature(rest)).flatten();
+        if let Some((spelling, glyph)) = ligature {
+            end = cursor + spelling.len();
+            push(pieces, cursor..end, glyph);
+        } else {
+            push(pieces, cursor..end, ch);
+        }
+    }
+    Some(end)
+}
+
+/// Compose the common Latin accent commands and letters into one character.
+fn accented_text(source: &str, name: &str, after: usize, limit: usize) -> Option<(&'static str, usize)> {
+    let source = &source[..limit];
+    let blanks = |from: usize| {
+        let tail = &source[from..];
+        let end = source.len() - tail.trim_start_matches([' ', '\t', '\r', '\n']).len();
+        // A blank line ends the paragraph even after a control word.
+        if EditorProjection::line_count(&source[from..end]) > 2 { from } else { end }
+    };
+    let letter = match name {
+        "\\ss" => "ß", "\\ae" => "æ", "\\AE" => "Æ", "\\oe" => "œ", "\\OE" => "Œ",
+        "\\o" => "ø", "\\O" => "Ø", "\\aa" => "å", "\\AA" => "Å", "\\l" => "ł", "\\L" => "Ł",
+        _ => "",
+    };
+    if !letter.is_empty() {
+        let end = if source[after..].starts_with("{}") { after + 2 } else { blanks(after) };
+        return Some((letter, end));
+    }
+    let table = match name {
+        "\\'" => "aáeéiíoóuúyýcćnńsśzźlĺrŕAÁEÉIÍOÓUÚYÝCĆNŃSŚZŹ",
+        "\\`" => "aàeèiìoòuùAÀEÈIÌOÒUÙ",
+        "\\^" => "aâeêiîoôuûcĉgĝhĥjĵsŝwŵyŷAÂEÊIÎOÔUÛ",
+        "\\\"" => "aäeëiïoöuüyÿAÄEËIÏOÖUÜYŸ",
+        "\\~" => "aãnñoõiĩuũAÃNÑOÕ",
+        "\\c" => "cçsştţCÇSŞTŢ",
+        "\\v" => "cčsšzžrřeěnňdďtťCČSŠZŽRŘEĚNŇ",
+        "\\H" => "oőuűOŐUŰ",
+        "\\u" => "aăgğAĂGĞ",
+        "\\r" => "aåuůAÅUŮ",
+        "\\k" => "aąeęAĄEĘ",
+        "\\." => "zżeėZŻIİ",
+        "\\=" => "aāeēiīoōuūAĀEĒIĪOŌUŪ",
+        _ => return None,
+    };
+    let at = blanks(after);
+    let (base, end) = if source[at..].starts_with('{') {
+        let (inner, end) = argument(source, at).ok()?;
+        (source[inner].trim(), end)
+    } else if source[at..].starts_with("\\i") {
+        let (dotless, end) = command(source, at);
+        (dotless, blanks(end))
+    } else {
+        let ch = source[at..].chars().next()?;
+        // The accent needs its own letter, not the next word of the text.
+        (&source[at..at + ch.len_utf8()], at + ch.len_utf8())
+    };
+    let base = match base { "\\i" => "i", "\\j" => "j", base => base };
+    let mut letters = table.char_indices();
+    while let Some((start, plain)) = letters.next() {
+        let (accented, ch) = letters.next()?;
+        if table[start..start + plain.len_utf8()] == *base {
+            return Some((&table[accented..accented + ch.len_utf8()], end));
+        }
+    }
+    None
 }
 
 fn brace_delta(line: &str) -> isize {
@@ -362,7 +444,7 @@ fn heading_flow(
         return None;
     }
     let heading = InlineHeading { command_start: span.start, after: insertion, numbered: !starred };
-    Some(InlineFlow { range, text, heading: Some(heading), list_item: false, bullet_item: false, numbered_tail: false, partial_start: false, pieces, hard_lines: false })
+    Some(InlineFlow { range, text, heading: Some(heading), list_item: false, bullet_item: false, numbered_tail: false, partial_start: false, fragment: false, pieces, hard_lines: false })
 }
 
 /// Start a plain paragraph or bullet after a confirmed source passage.
@@ -439,8 +521,67 @@ pub fn mark_list_item_probe(source: &str, range: Range<usize>, id: &str) -> Resu
         return Err("Invalid list item proof range or marker".into());
     }
     let mut marked = source.to_owned();
-    marked.insert_str(range.end, "\\TexloomLiteral{EMC}");
-    marked.insert_str(range.start, &format!("\\TexloomLiteral{{/Texloom_{id} BMC}}"));
+    let target = format!("/Texloom_{id} BMC");
+    marked.insert_str(range.end, &underline_probe_literal("EMC", &target, false));
+    marked.insert_str(range.start, &format!("\\TexloomItemMarker{{{}}}", underline_probe_literal(&target, "EMC", false)));
+    Ok(marked)
+}
+
+/// Define the list-item marker in a private proof, just before the document.
+///
+/// Microtype reads the first letter after `\item` to hang it into the margin.
+/// A marker in front would hide that letter and move the line, so the proof
+/// emits the marker first and then lets microtype read the letter.
+pub fn add_item_probe_support(document: &str) -> Result<String> {
+    let (preamble, _, _) = document_bounds(document)?;
+    let mut marked = document.to_owned();
+    marked.insert_str(preamble, concat!(
+        "\\protected\\def\\TexloomItemMarker#1{#1}%\n",
+        "\\ifdefined\\leftprotrusion\n",
+        "\\let\\TexloomLeftProtrusion\\leftprotrusion\n",
+        "\\protected\\def\\leftprotrusion{\\futurelet\\TexloomNextToken\\TexloomProtrusion}%\n",
+        "\\def\\TexloomProtrusion{\\ifx\\TexloomNextToken\\TexloomItemMarker \\expandafter\\TexloomMarkedProtrusion\n",
+        "\\else\\ifx\\TexloomNextToken\\TexloomFragmentOpen \\expandafter\\expandafter\\expandafter\\TexloomMarkedProtrusion\n",
+        "\\else\\expandafter\\expandafter\\expandafter\\TexloomLeftProtrusion\\fi\\fi}%\n",
+        "\\def\\TexloomMarkedProtrusion#1#2{#1{#2}\\TexloomLeftProtrusion}%\n",
+        "\\fi\n",
+    ));
+    Ok(marked)
+}
+
+/// Mark part of a line without starting a group or changing its spacing.
+/// The main document also needs [`add_fragment_probe_support`].
+pub fn mark_fragment_probe(source: &str, range: Range<usize>, id: &str) -> Result<String> {
+    if !crate::objects::valid_id(id) || source.get(range.clone()).is_none_or(|text| text.trim().is_empty()) {
+        return Err("Invalid text proof range or marker".into());
+    }
+    let mut marked = source.to_owned();
+    marked.insert_str(range.end, &format!("\\TexloomFragmentClose{{{id}}}"));
+    marked.insert_str(range.start, &format!("\\TexloomFragmentOpen{{{id}}}"));
+    Ok(marked)
+}
+
+/// Define the fragment markers in a private proof, just before the document.
+pub fn add_fragment_probe_support(document: &str) -> Result<String> {
+    let (preamble, _, _) = document_bounds(document)?;
+    let target = "/Texloom_#1 BMC";
+    let open = underline_probe_literal(target, "EMC", true);
+    let close = underline_probe_literal("EMC", target, true);
+    // LaTeX adds an italic correction after a font command only when a letter
+    // is the last item. Measure that correction before the closing marker and
+    // return it when the font command asks for it, so the line keeps its width.
+    let support = format!(
+        "\\let\\TexloomItalicCorrection\\/%\n\\newdimen\\TexloomItalicSpace\n\\newcount\\TexloomLastNode\n\
+         \\protected\\def\\TexloomFragmentOpen#1{{\\leavevmode {open}}}%\n\
+         \\protected\\def\\TexloomFragmentClose#1{{\\TexloomLastNode=\\lastnodetype \\TexloomItalicCorrection\n\
+         \\ifnum\\TexloomLastNode=12 \\else\\ifnum\\lastnodetype=12 \\global\\TexloomItalicSpace=\\lastkern \\unkern\\fi\\fi\n\
+         {close}}}%\n\
+         \\protected\\def\\/{{\\TexloomItalicCorrection\\ifnum\\lastnodetype=9 \\ifdim\\TexloomItalicSpace=0pt \\else\n\
+         \\kern\\TexloomItalicSpace\\global\\TexloomItalicSpace=0pt \\fi\\fi}}%\n\
+         \\expandafter\\let\\csname @@italiccorr\\endcsname\\/%\n"
+    );
+    let mut marked = document.to_owned();
+    marked.insert_str(preamble, &support);
     Ok(marked)
 }
 
@@ -552,7 +693,7 @@ fn mark_inline_underline_boxes(
         next = rule.start;
     }
     let outer = underline_probe_literal(&target, "EMC", false);
-    let opening = if list_item { outer } else { format!("\\leavevmode {outer}") };
+    let opening = if list_item { format!("\\TexloomItemMarker{{{outer}}}") } else { format!("\\leavevmode {outer}") };
     marked.insert_str(range.start, &opening);
     Ok(marked)
 }
@@ -719,6 +860,7 @@ fn append_scope(
             heading: None,
             list_item: false, bullet_item: false, numbered_tail: false,
             partial_start,
+            fragment: false,
             pieces,
             hard_lines,
         });
@@ -797,7 +939,7 @@ fn list_item_flow(
     if !only_line_breaks || text.split('\n').any(|line| line.trim().is_empty()) {
         return None;
     }
-    Some(InlineFlow { range, text, heading: None, list_item: true, bullet_item, numbered_tail, partial_start: false, pieces, hard_lines: false })
+    Some(InlineFlow { range, text, heading: None, list_item: true, bullet_item, numbered_tail, partial_start: false, fragment: false, pieces, hard_lines: false })
 }
 
 fn append_list(
@@ -990,6 +1132,15 @@ fn flows_in(
     if cursor == end {
         append_scope(source, scope..end, definitions, false, polyglossia, &mut flows);
     }
+    for flow in &mut flows {
+        // A closing row break separates this text from whatever follows it.
+        while flow.pieces.last().is_some_and(|piece| piece.text == "\n") {
+            let last = flow.pieces.pop().unwrap();
+            flow.range.end = last.source.start;
+            flow.text.truncate(flow.text.len() - 1);
+        }
+    }
+    flows.retain(|flow| !flow.pieces.is_empty());
     let fits=|flow: &InlineFlow| !flow.text.trim().is_empty()
         && flow.text.len()<=4096 && flow.text.split('\n').count()<=24;
     flows.into_iter().flat_map(|flow| {
@@ -1037,7 +1188,7 @@ fn split_inline_flow(
         let text: String=pieces.iter().map(|piece|piece.text.as_str()).collect();
         (!text.trim().is_empty() && text.len()<=4096 && !text.contains('\n'))
             .then(||InlineFlow{partial_start:flow.partial_start && range.start==flow.range.start,
-                range,text,heading:None,list_item:false,bullet_item:false,numbered_tail:false,pieces:pieces.to_vec(),hard_lines:false})
+                range,text,heading:None,list_item:false,bullet_item:false,numbered_tail:false,fragment:false,pieces:pieces.to_vec(),hard_lines:false})
     }).collect()
 }
 
@@ -1056,7 +1207,7 @@ pub fn inline_paragraph_range(source: &str, flow: &InlineFlow, range: Range<usiz
     let joined = parts.iter().map(|part| part.text.as_str()).collect::<Vec<_>>().join("\n");
     (text == joined && text.len() <= 4096 && parts.len() <= 24)
         .then_some(InlineFlow { partial_start: flow.partial_start && range.start == flow.range.start,
-            range, text, heading: None, list_item: false, bullet_item: false, numbered_tail: false, pieces, hard_lines: false })
+            range, text, heading: None, list_item: false, bullet_item: false, numbered_tail: false, fragment: false, pieces, hard_lines: false })
 }
 
 fn plain_paragraph(source: &str, part: &InlineFlow) -> bool {
@@ -1369,14 +1520,44 @@ fn literal_inputs<'a>(source: &str, range: Range<usize>, sources: &'a crate::doc
 /// Literal project-local includes contribute their own byte ranges in document
 /// order. A reused input and its descendants have no single editable occurrence.
 pub fn project_inline_flows<'a>(sources: &'a crate::document::Sources, main: &str) -> Vec<(&'a str,InlineFlow)> {
+    project_flows(sources, main, |source, range, definitions, polyglossia|
+        flows_in(source, range, definitions, polyglossia))
+}
+
+/// Find text that paragraphs leave out: arguments of commands, table cells,
+/// link labels and the parts of a line around math or spacing commands.
+/// The rendered PDF decides which of these ranges can be edited.
+pub fn project_inline_fragments<'a>(sources: &'a crate::document::Sources, main: &str) -> Vec<(&'a str,InlineFlow)> {
+    let macros = fragments::Macros::new(sources, main);
+    let mut found = project_flows(sources, main, |source, range, definitions, polyglossia|
+        fragments::fragments_in(source, range, definitions, polyglossia, &macros));
+    if let Some((main, document)) = sources.get_key_value(main) {
+        if let Ok((preamble_end, _, _)) = document_bounds(document) {
+            let polyglossia = crate::has_package(&document[..preamble_end], "polyglossia");
+            let titles = fragments::title_fragments(
+                document, preamble_end, &simple_definitions(document), polyglossia, &macros,
+            );
+            found.splice(0..0, titles.into_iter().map(|flow| (main.as_str(), flow)));
+        }
+    }
+    found
+}
+
+fn project_flows<'a>(
+    sources: &'a crate::document::Sources,
+    main: &str,
+    scan: impl Fn(&'a str, Range<usize>, &[(String, String)], bool) -> Vec<InlineFlow>,
+) -> Vec<(&'a str,InlineFlow)> {
+    #[allow(clippy::too_many_arguments)]
     fn walk<'a>(
         file: &'a str, range: Range<usize>, sources: &'a crate::document::Sources,
+        scan: &impl Fn(&'a str, Range<usize>, &[(String, String)], bool) -> Vec<InlineFlow>,
         defs: &[(String, String)], polyglossia: bool, seen: &mut BTreeSet<&'a str>,
         reused: &mut BTreeSet<&'a str>, out: &mut Vec<(&'a str, InlineFlow)>,
     ) {
         if !seen.insert(file) {reused.insert(file);return}
         let source=&sources[file];
-        let mut flows=flows_in(source, range.clone(), defs, polyglossia).into_iter().peekable();
+        let mut flows=scan(source, range.clone(), defs, polyglossia).into_iter().peekable();
         for (position,input,standalone) in literal_inputs(source,range,sources) {
             if !standalone {
                 // Another use at an opaque source location prevents editing
@@ -1387,7 +1568,7 @@ pub fn project_inline_flows<'a>(sources: &'a crate::document::Sources, main: &st
             while flows.peek().is_some_and(|flow|flow.range.start<position) {
                 out.push((file,flows.next().unwrap()));
             }
-            walk(input, 0..sources[input].len(), sources, defs, polyglossia, seen, reused, out);
+            walk(input, 0..sources[input].len(), sources, scan, defs, polyglossia, seen, reused, out);
         }
         out.extend(flows.map(|flow|(file,flow)));
     }
@@ -1397,7 +1578,7 @@ pub fn project_inline_flows<'a>(sources: &'a crate::document::Sources, main: &st
     let mut seen=BTreeSet::new();
     let mut reused=BTreeSet::new();
     let mut out=Vec::new();
-    walk(main, start..end, sources, &simple_definitions(document), polyglossia, &mut seen, &mut reused, &mut out);
+    walk(main, start..end, sources, &scan, &simple_definitions(document), polyglossia, &mut seen, &mut reused, &mut out);
     let mut pending:Vec<_>=reused.iter().copied().collect();
     while let Some(file)=pending.pop() {
         for (_,child,_) in literal_inputs(&sources[file],0..sources[file].len(),sources) {
@@ -1976,7 +2157,7 @@ pub fn insert_inline_soft_break_in_document(
     flow: &InlineFlow,
     draft: &str,
 ) -> Result<(String, Range<usize>)> {
-    if flow.heading.is_some() || flow.list_item {
+    if flow.heading.is_some() || flow.list_item || flow.fragment {
         return Err("This passage needs its own line-break command.".into());
     }
     let changes = differences(&flow.text, draft);
@@ -2007,6 +2188,9 @@ fn edit_inline_flow_with_breaks(
     }
     if flow.heading.is_some() && draft.contains(['\n', '\t']) {
         return Err("A PDF heading edit must stay on one source text line".into());
+    }
+    if flow.fragment && draft.contains('\n') {
+        return Err("Keep this text on one line. Add lines in the source editor.".into());
     }
     if flow.list_item && draft.contains('\n')
         && draft.split('\n').any(|line| line.trim().is_empty())
@@ -2076,11 +2260,29 @@ fn edit_inline_flow_with_breaks(
             } else {
                 "\n"
             };
-            replacement.push_str(&encode(
+            let mut encoded = encode(
                 &value,
                 explicit_break || flow.hard_lines || flow.list_item,
                 line_ending,
-            ));
+            );
+            if edits.len() == 1 {
+                // Between two authored words an ordinary space is enough.
+                let from = if preserve_boundary { piece.source.end } else { piece.source.start };
+                let visible = |byte: Option<&u8>| byte.is_some_and(|byte| byte.is_ascii_alphanumeric() || b".,;:!?)".contains(byte));
+                let bytes = source.as_bytes();
+                if from > flow.range.start && value.starts_with(' ') && !value.starts_with("  ") && value.len() > 1
+                    && visible(bytes.get(from - 1)) && !separates_control_word_at(source, from)
+                {
+                    encoded.remove(0);
+                }
+                if piece.source.end < flow.range.end && value.ends_with(' ') && !value.ends_with("  ") && value.len() > 1
+                    && visible(bytes.get(piece.source.end))
+                {
+                    encoded.truncate(encoded.len() - 2);
+                    encoded.push(' ');
+                }
+            }
+            replacement.push_str(&encoded);
             if ends_with_empty_line {
                 replacement.push_str(EMPTY_LINE);
             }

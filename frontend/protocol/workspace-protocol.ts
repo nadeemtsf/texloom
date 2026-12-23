@@ -173,7 +173,8 @@ export function acceptWorkspaceReply<C extends keyof WorkspaceRequests>(name: C,
   }
   else if (name === 'inline_flows') {
     buffers(a.sources);require(nonempty(a.main)&&Object.hasOwn(a.sources,a.main)&&Array.isArray(value));
-    const ends = new Map<string, number>();
+    // Text inside commands is a second ordered list over the same files.
+    const passages = new Map<string, number>(), fragments = new Map<string, number>();
     for (const group of value) {
       record(group, ['file', 'primary', 'paragraphs']);
       require(text(group.file)&&Object.hasOwn(a.sources,group.file)&&Array.isArray(group.paragraphs));
@@ -190,9 +191,11 @@ export function acceptWorkspaceReply<C extends keyof WorkspaceRequests>(name: C,
         const literal=Object.hasOwn(flow, 'literal_text');
         const partial=Object.hasOwn(flow, 'partial_start');
         const generated=Object.hasOwn(flow, 'generated_anchors');
+        const fragment=Object.hasOwn(flow, 'fragment');
         record(flow, ['range', 'expected', 'text', ...(heading ? ['numbered_heading'] : []),
             ...(headingAfter ? ['heading_after'] : []), ...(item ? ['list_item'] : []),
-            ...(bullet ? ['ordinary_bullet'] : []), ...(numberedTail ? ['numbered_tail'] : []), ...(literal ? ['literal_text'] : []), ...(partial ? ['partial_start'] : []), ...(generated ? ['generated_anchors'] : [])]);
+            ...(bullet ? ['ordinary_bullet'] : []), ...(numberedTail ? ['numbered_tail'] : []), ...(literal ? ['literal_text'] : []), ...(partial ? ['partial_start'] : []), ...(generated ? ['generated_anchors'] : []), ...(fragment ? ['fragment'] : [])]);
+        require(!fragment || (!heading && !item && !partial && flow.fragment===true));
         require(!literal || (nonempty(flow.literal_text) && flow.literal_text!==flow.text));
         require(!partial || (!heading && !item && flow.partial_start===true));
         require(!heading || typeof flow.numbered_heading === 'boolean');
@@ -221,6 +224,9 @@ export function acceptWorkspaceReply<C extends keyof WorkspaceRequests>(name: C,
         }
         return {start,end};
       };
+      record(group.primary);
+      const fragment=group.primary.fragment===true, ends=fragment?fragments:passages;
+      require(!fragment || group.paragraphs.length===0);
       const {start,end}=checkRange(group.primary,ends.get(group.file)??0,source.length);
       let previous=start;
       for(const part of group.paragraphs)previous=checkRange(part,previous,end).end;

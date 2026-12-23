@@ -42,7 +42,7 @@ pub use visual::{
     TextEditModel,
     LiteralRunView, SpacingView,
 };
-pub use visual::{project_inline_flows, InlineFlowView, InlineFormat, InlineProjectRequest, ObjectEditRequest, ObjectPlan, ResolvedSelection, SelectionPoint};
+pub use visual::{project_editable_text, InlineFlowView, InlineFormat, InlineProjectRequest, ObjectEditRequest, ObjectPlan, ResolvedSelection, SelectionPoint};
 #[cfg(feature="typegen")]
 pub(crate) use visual::InlineRangeView;
 #[cfg(feature="typegen")]
