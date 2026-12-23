@@ -112,3 +112,21 @@ for(const backwards of [false,true])test(`PDF publication preserves the ${backwa
   surface.adoptPage({},{...newEntry,rows:[unproved]},1,{});
   assert.deepEqual(surface.rebound,{offset:head,at:unproved,start:anchor,side:null});
 });
+
+test('a draft keeps its text while Home hides the document',()=>{
+  // innerText leaves out text whose computed visibility is hidden.
+  const body={children:[],append(node){this.children.push(node);node.parent=this}};
+  const node=(text,style={visibility:'hidden'})=>({
+    style,ownerDocument:{body},removeAttribute(){},
+    get innerText(){return /visibility:visible/u.test(this.style.cssText||'')&&this.parent===body?text:''},
+    checkVisibility(options){assert.equal(options.visibilityProperty,true);return false},
+    cloneNode(deep){assert.equal(deep,true);return node(text,{})},
+    remove(){body.children.splice(body.children.indexOf(this),1)},
+  });
+  const surface=Object.create(InlineSurface.prototype);
+  surface.element=node('First paragraph.\r\nSecond paragraph.');
+  assert.equal(surface.value,'First paragraph.\nSecond paragraph.');
+  assert.deepEqual(body.children,[]);
+  surface.element={checkVisibility:()=>true,innerText:'Visible draft'};
+  assert.equal(surface.value,'Visible draft');
+});
