@@ -90,6 +90,11 @@ Risks to verify include PDF text-position caching, line breaks around PDF litera
 
 ## 5. Selection and interaction rules
 
+A proof marks the exact source range and compares the page around it.
+xdvipdfmx rounds text positions again after a marker, so XeLaTeX
+probes may differ in faint edge pixels of glyphs whose text and position
+already match. All other pixels must be equal.
+
 Pictures use page-space rectangles from the compiled build. The command index
 and paint order suggest a match. To approve a picture change, the native
 verifier replans against the exact source and typesets a same-size blank in

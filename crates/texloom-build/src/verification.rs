@@ -553,6 +553,51 @@ pub fn compare_inline_probe(a: &Inspection<RasterDigest>, b: &Inspection<RasterD
     })
 }
 
+/// xdvipdfmx rounds a text position again after each special. A marker inside
+/// a line can therefore move this and later glyphs by a fraction of a pixel.
+/// Every glyph must still match by text and position. Only faint edge pixels
+/// of those glyphs may differ; rules, images and blank paper must be equal.
+pub fn compare_rounded_inline_probe(plain: &Inspection, marked: &Inspection) -> Result<()> {
+    const MAX_EDGE_CHANGE: u8 = 96;
+    validate(plain)?;
+    validate(marked)?;
+    match_pages(plain, marked, true)?;
+    let mut unmarked = marked.clone();
+    for glyph in &mut unmarked.glyphs { glyph.target = false; }
+    match_glyphs_with_budget(plain, &unmarked, 0.0, 0.0, true, true)?;
+    match_graphics(plain, marked)?;
+    for (page, (old, new)) in plain.rasters.iter().zip(&marked.rasters).enumerate() {
+        require(old.same_format(new), "Raster configuration changed")?;
+        let mut ink = vec![false; old.width * old.height];
+        for glyph in plain.glyphs.iter().filter(|glyph| glyph.page == page) {
+            // Ink smoothing can reach a pixel beyond the measured box.
+            let edge = |value: f64, limit: usize| (value.max(0.0) as usize).min(limit);
+            let Rect { x, y, width, height } = glyph.bounds;
+            let (left, right) = (edge((x * old.scale).floor() - 2.0, old.width),
+                edge(((x + width) * old.scale).ceil() + 2.0, old.width));
+            for row in edge((y * old.scale).floor() - 2.0, old.height)
+                ..edge(((y + height) * old.scale).ceil() + 2.0, old.height)
+            {
+                ink[row * old.width + left..row * old.width + right].fill(true);
+            }
+        }
+        for y in 0..old.height {
+            let start = y * old.stride;
+            let end = start + old.width * old.channels;
+            let pixels = old.pixels[start..end].chunks_exact(old.channels)
+                .zip(new.pixels[start..end].chunks_exact(old.channels));
+            for (x, (before, after)) in pixels.enumerate() {
+                require(
+                    before == after || ink[y * old.width + x] && before.iter().zip(after)
+                        .all(|(a, b)| a.abs_diff(*b) <= MAX_EDGE_CHANGE),
+                    "Raster appearance changed beyond the exact operation",
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Verify the difference between the ordinary pages and an independently
 /// rendered copy of the styled page with its one attributed rule disabled.
 pub fn compare_inline_rule(

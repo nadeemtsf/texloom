@@ -1869,7 +1869,7 @@ impl Backend {
             let output=build.receipt.outputs.get(".out/preview.pdf").ok_or("PDF receipt is missing")?;
             Ok((build.directory.join(".out/preview.pdf"),output.sha256.clone()))
         };
-        let (pdf,sha)=bind(base)?;
+        let (baseline_pdf,baseline_sha)=bind(base)?;
         let tagged=probe.map(|(build,marker)|bind(build).map(|(pdf,sha)|(pdf,sha,marker))).transpose()?;
         let mut evidence = InlineEvidence { heading_format, ..InlineEvidence::default() };
         let mut outside_order = preserve_outside_order.then(Sha256::new);
@@ -1879,7 +1879,7 @@ impl Backend {
         let (mut start,mut total)=(0,None);
         loop {
             cancel.check()?;
-            let ordinary=verifier.inspect_digest_window(&pdf,&sha,None,start,BATCH,cancel)?;
+            let ordinary=verifier.inspect_digest_window(&baseline_pdf,&baseline_sha,None,start,BATCH,cancel)?;
             record_link_targets(&mut link_target_order, &ordinary)?;
             if total.is_some_and(|count|count!=ordinary.page_total) {
                 return Err("PDF page count changed during inline verification".into());
@@ -1952,7 +1952,22 @@ impl Backend {
                     }
                     glyph.target=false;
                 }
-                verification::compare_inline_probe(&ordinary.view,&marked.view).map_err(fail)?;
+                if let Err(error) = verification::compare_inline_probe(&ordinary.view, &marked.view) {
+                    // Pixels are needed only when the exact digests differ.
+                    let xetex = base.compiler.file_stem().and_then(|name| name.to_str())
+                        .is_some_and(|name| name.to_ascii_lowercase().contains("xelatex"));
+                    if !xetex || marked.target_instances != 1 {
+                        return Err(fail(error));
+                    }
+                    let plain = verifier.inspect_window(&baseline_pdf, &baseline_sha, None, start, BATCH, cancel)?;
+                    let mut pixels = if retained_markers.is_empty() {
+                        verifier.inspect_window(pdf, sha, Some(marker), start, BATCH, cancel)?
+                    } else {
+                        verifier.inspect_decorated_raster_window(pdf, sha, marker, retained_markers, start, BATCH, list_item, cancel)?
+                    };
+                    if list_item { exclude_list_label(&mut pixels.view.glyphs)?; }
+                    verification::compare_rounded_inline_probe(&plain.view, &pixels.view).map_err(fail)?;
+                }
             }else{
                 if heading_format.is_some() {
                     return Err("Missing marked heading proof".into());
