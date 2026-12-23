@@ -994,6 +994,21 @@ test('an old compiler failure does not announce failure for a newer source draft
  assert.doesNotMatch(t.elements.get('banner').textContent,/Stale compiler result/);
 });
 
+test('the plus button opens the launcher tab once and each tab holds its own close button',async()=>{
+ const t=boot();await t.context.startup;
+ const plus=t.elements.get('new-tab'),launcher=t.elements.get('new-project-tab');
+ const closes=()=>t.elements.get('project-tabs').children.map(tab=>tab.children.at(-1).getAttribute('aria-label'));
+ assert.deepEqual(closes(),['Close Fixture']);
+ assert.equal(plus.disabled,false);
+ await plus.onclick();
+ assert.equal(launcher.classList.contains('hidden'),false);
+ assert.equal(plus.disabled,true);
+ t.elements.get('close-new-tab').onclick();
+ assert.equal(launcher.classList.contains('hidden'),true);
+ assert.equal(plus.disabled,false);
+ assert.deepEqual(closes(),['Close Fixture']);
+});
+
 test('project tabs show unsaved changes for the owning project without replacing the active button',async()=>{
  const t=boot();await t.context.startup;
  const {state,updateControls,openProject,switchProjectTab}=t.context.shell;

@@ -347,6 +347,7 @@ const homeLauncher = new HomeLauncher({
   homeButton: $('home-tab'), editorButton: $('editor-tab'), recentList: $('home-recents'),
   onChanged: () => {
     $('new-project-tab').classList.toggle('hidden', !homeLauncher.newTab);
+    $('new-tab').disabled = homeLauncher.newTab;
     pdfEditMenu.hide(false);
     if (homeLauncher.onHome) endWorkspaceInput();
     if (waitingSave) status();
@@ -364,7 +365,7 @@ const projectTabs = projectSessions.createTabControls({
       return homeLauncher.openTab();
   },
   closeNewTab: () => homeLauncher.closeTab(),
-  document, eventWindow: window, strip: $('project-tabs'), homeButton: $('home-tab'),
+  document, eventWindow: window, strip: $('project-tabs'), homeButton: $('home-tab'), newButton: $('new-tab'),
   onHome: () => homeLauncher.onHome,
   isUnsaved: session => {
     const snapshot = projectSessions.stateFor(session, state);

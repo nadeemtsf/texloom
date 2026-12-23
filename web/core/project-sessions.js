@@ -118,11 +118,12 @@ export class ProjectSessions {
 // Own the tab strip and its shortcuts. Project activation, draft storage and
 // confirmation remain with the session and the commands supplied by the app.
 class ProjectTabControls {
-  constructor(sessions, {document, eventWindow, strip, homeButton, onHome, isUnsaved, activate, close, openTab, closeNewTab}) {
+  constructor(sessions, {document, eventWindow, strip, homeButton, newButton, onHome, isUnsaved, activate, close, openTab, closeNewTab}) {
     Object.assign(this, {sessions, document, eventWindow, strip, homeButton, onHome, isUnsaved, activate, close, openTab, closeNewTab});
     this.activeButton = null;
     this.keydown = event => this.navigate(event);
     eventWindow.addEventListener('keydown', this.keydown, true);
+    if (newButton) newButton.onclick = () => this.openTab();
   }
 
   dispose() {
@@ -178,6 +179,7 @@ class ProjectTabControls {
       close.className = 'project-tab-close';
       close.textContent = '×';
       close.setAttribute('aria-label', 'Close ' + name);
+      close.title = 'Close tab';
       close.dataset.projectTabClose = id;
       close.onclick = async () => {
         const hadFocus = document.activeElement === close;
