@@ -220,7 +220,7 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
       classList:{add:n=>classes.add(n),remove:n=>classes.delete(n),contains:n=>classes.has(n),
         toggle(n,force){const enabled=force??!classes.has(n);if(enabled)classes.add(n);else classes.delete(n);return enabled}},
       setAttribute(k,v){attributes.set(k,v)},getAttribute:k=>attributes.get(k)??null,removeAttribute:k=>attributes.delete(k),
-      addEventListener(){},removeEventListener(){},before(){},after(){},matches(){return false},closest(){return null},replaceChildren(...children){this.children=children},
+      listeners:{},addEventListener(name,fn){this.listeners[name]=fn},removeEventListener(){},before(){},after(){},matches(){return false},closest(){return null},replaceChildren(...children){this.children=children},
       append(...children){for(const child of children)child.parentElement=this;this.children.push(...children)},
       remove(){if(this.parentElement)this.parentElement.children=this.parentElement.children.filter(x=>x!==this)},
       contains(node){for(let current=node;current;current=current.parentElement)if(current===this)return true;return false},
@@ -312,7 +312,7 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
   const startup=example?"$('home-example').onclick()":'launchApp()';
   let script=app.replace(/^import .*;\r?$/gm,'').replace(/void launchApp\(\);\s*$/,'globalThis.startup = '+startup+';');
   if(enablePreliminary)script=script.replace('const ENABLE_PRELIMINARY_PREVIEW = false;','const ENABLE_PRELIMINARY_PREVIEW = true;');
-  vm.runInNewContext(script+'\nglobalThis.shell={state,preliminary,updateControls,applyLayoutControl,getLayoutContext:()=>layoutContext,showFailure,projectControls,homeLauncher,projectSessions,openProject,switchProjectTab,compile,commitSources};',context,{filename:'web/app.js'});
+  vm.runInNewContext(script+'\nglobalThis.shell={state,preliminary,updateControls,applyLayoutControl,getLayoutContext:()=>layoutContext,showFailure,projectControls,homeLauncher,projectSessions,openProject,switchProjectTab,compile,commitSources,setLayoutContext:context=>{layoutContext=context}};',context,{filename:'web/app.js'});
   return {context,calls,compileStates,elements,options,model,handlers,autoTimers};
 }
 
@@ -1032,6 +1032,37 @@ test('a visual edit whose compiler froze explains it and leaves source and histo
  await tick();
  assert.ok(t.elements.get('banner').textContent.startsWith(message),t.elements.get('banner').textContent);
  await checkUnchanged();
+});
+
+test('closing Layout controls cancels the change it is still compiling',async()=>{
+ const t=boot({deferCompile:true});await tick();
+ t.context.finishCompile(structuredClone(finalReply));await t.context.startup;
+ const {state,homeLauncher,setLayoutContext,getLayoutContext,applyLayoutControl}=t.context.shell;
+ const source=state.sources['main.tex'],edited=source.replace('Native shell fixture','Spaced words');
+ t.context.nativeReply=(name,args)=>{
+  if(name==='plan_adapter')return {sources:{'main.tex':edited},file:'main.tex'};
+  if(name==='document_prepare')return {token:'layout-edit',revision:args.revision+1};
+  if(name==='document_discard')return null;
+ };
+ const dialog=t.elements.get('controls-dialog');dialog.showModal();
+ setLayoutContext({client:state.client,file:'main.tex',source,sources:{...state.sources},main:'main.tex',
+  identity:transactions.sessionIdentity(state),generation:homeLauncher.generation,origin:t.elements.get('layout-controls')});
+ const applying=applyLayoutControl(getLayoutContext(),{control:0,key:'factor',value:'1.2',selection:null});
+ await tick();
+ assert.equal(t.calls.at(-1)[0],'compile_document');
+ assert.match(t.elements.get('controls-message').textContent,/Close this window to cancel/);
+ dialog.close();dialog.listeners.close();
+ const [name,args]=t.calls.at(-1);
+ assert.equal(name,'cancel_compilation');assert.equal(args.token,'layout-edit');
+ t.context.failCompile(Error('Compilation cancelled or superseded'));await applying;
+ assert.equal(state.sources['main.tex'],source);assert.equal(state.revision,0);
+ assert.equal(state.canUndo,false);assert.equal(state.busy,false);
+ assert.equal(t.calls.some(([name])=>name==='document_commit'),false);
+ // Closing the window again must not cancel a later, unrelated compile.
+ const again=t.elements.get('compile').onclick();await tick();
+ dialog.listeners.close();
+ assert.equal(t.calls.at(-1)[0],'compile_document');
+ t.context.finishCompile(structuredClone(finalReply));await again;
 });
 
 test('an old compiler failure does not announce failure for a newer source draft',async()=>{
