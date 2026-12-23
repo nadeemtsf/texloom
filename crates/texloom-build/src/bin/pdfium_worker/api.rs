@@ -145,6 +145,8 @@ api! {
     FPDFPage_CountObjects(Handle)->i32;
     FPDFPage_GetObject(Handle,i32)->Handle;
     FPDFPageObj_GetType(Handle)->i32;
+    FPDFFormObj_CountObjects(Handle)->i32;
+    FPDFFormObj_GetObject(Handle,u32)->Handle;
     FPDFPageObj_CountMarks(Handle)->i32;
     FPDFPageObj_GetMark(Handle,u32)->Handle;
     FPDFPageObjMark_GetName(Handle,*mut c_void,u32,*mut u32)->i32;

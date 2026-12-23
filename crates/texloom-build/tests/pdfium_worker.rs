@@ -197,6 +197,18 @@ fn simple_pdf_with_resources(
     if let Some(cmap) = cmap {
         objects.push(format!("<< /Length {} >>\nstream\n{cmap}\nendstream", cmap.len()));
     }
+    write_pdf(&objects)
+}
+/// Paint `form` from the page as `/Fm`, as an included letterhead does.
+fn form_pdf(stream: &str, form: &str) -> Vec<u8> {
+    write_pdf(&["<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Resources << /Font << /F1 4 0 R >> /XObject << /Fm 6 0 R >> >> /Contents 5 0 R >>".into(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+        format!("<< /Length {} >>\nstream\n{stream}\nendstream", stream.len()),
+        format!("<< /Type /XObject /Subtype /Form /BBox [0 0 300 200] /Resources << /Font << /F1 4 0 R >> >> /Length {} >>\nstream\n{form}\nendstream", form.len())])
+}
+fn write_pdf(objects: &[String]) -> Vec<u8> {
     let mut pdf = b"%PDF-1.4\n".to_vec();
     let mut offsets = vec![0];
     for (i, body) in objects.iter().enumerate() {
@@ -217,6 +229,35 @@ fn simple_pdf_with_resources(
     );
     pdf
 }
+#[test]
+#[ignore = "requires explicitly prepared pinned Windows PDFium"]
+fn text_beside_an_included_form_has_an_identity_but_the_form_never_does() {
+    use texloom_build::inspection_worker::Worker;
+    let library = PathBuf::from(std::env::var_os("TEXLOOM_PDFIUM_TEST_DLL").expect("Set pinned DLL"));
+    let program = PathBuf::from(env!("CARGO_BIN_EXE_pdfium_worker"));
+    let dir = Directory::new();
+    let worker = Worker::new(program.clone(), digest(&fs::read(&program).unwrap()), library, dir.0.join("receipts")).unwrap();
+    let text = |y: u32, text: &str| format!("BT /F1 12 Tf 20 {y} Td ({text}) Tj ET");
+    let inspect = |name: &str, stream: &str| {
+        let bytes = form_pdf(stream, &format!("{} 20 90 60 2 re f", text(100, "Header")));
+        let path = dir.0.join(name);
+        fs::write(&path, &bytes).unwrap();
+        worker.inspect_digest_window(&path, &digest(&bytes), Some("Texloom_sig"), 0, 1, &Cancellation::default())
+    };
+    let marked = format!("/Texloom_sig BMC {} EMC", text(150, "Body"));
+    let found = inspect("beside.pdf", &format!("/Fm Do {marked}")).unwrap();
+    let selected = |target| found.view.glyphs.iter().filter(|glyph| glyph.target == target)
+        .map(|glyph| glyph.text.as_str()).collect::<String>();
+    assert_eq!((selected(true).as_str(), selected(false).as_str()), ("Body", "Header"));
+    assert_eq!(found.view.graphics.len(), 1, "the included page is one protected graphic");
+    // The same visible words inside the form stay neighbors of the target.
+    let twin = inspect("twin.pdf", &format!("/Fm Do /Texloom_sig BMC {} EMC", text(150, "Header"))).unwrap();
+    assert_eq!(twin.view.glyphs.iter().filter(|glyph| glyph.target).count(), 6);
+    assert_eq!(twin.view.glyphs.len(), 12);
+    let nested = inspect("nested.pdf", &format!("/Texloom_sig BMC {} /Fm Do EMC", text(150, "Body")));
+    assert!(nested.err().unwrap().contains("non-text paint"));
+}
+
 #[test]
 #[ignore = "requires explicitly prepared pinned Windows PDFium"]
 fn supplementary_text_is_one_glyph_and_separate_surrogates_are_refused() {

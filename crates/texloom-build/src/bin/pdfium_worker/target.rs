@@ -79,7 +79,44 @@ pub fn marked<'a>(
     )?;
     Ok(MarkMatch { selected: hit, underline })
 }
-pub fn attribute(records: &mut [Value], objects: &[TextObject], height: f64) -> Result<usize> {
+const FORM_OBJECT: i32 = 5;
+
+/// Identify glyphs painted by a form on the page, including nested forms.
+/// Every other glyph must still match a text object of the page itself.
+pub fn form_characters(
+    api: &Pdfium, page: Handle, objects: i32, characters: &[usize],
+) -> Result<Vec<bool>> {
+    let mut forms = Vec::new();
+    for index in 0..objects {
+        let object = unsafe { (api.FPDFPage_GetObject)(page, index) };
+        if unsafe { (api.FPDFPageObj_GetType)(object) } == FORM_OBJECT {
+            forms.push((object, 1));
+        }
+    }
+    let mut nested = BTreeSet::new();
+    let mut visited = 0usize;
+    while let Some((form, depth)) = forms.pop() {
+        check(depth <= 8, "PDF forms are nested too deeply")?;
+        let count = unsafe { (api.FPDFFormObj_CountObjects)(form) };
+        check((0..=50_000).contains(&count), "Invalid or excessive PDF form object count")?;
+        visited += count as usize;
+        check(visited <= 50_000, "PDF form object budget exceeded")?;
+        for index in 0..count as u32 {
+            let object = unsafe { (api.FPDFFormObj_GetObject)(form, index) };
+            check(!object.is_null(), "Missing PDF form object")?;
+            match unsafe { (api.FPDFPageObj_GetType)(object) } {
+                1 => { nested.insert(object as usize); }
+                FORM_OBJECT => forms.push((object, depth + 1)),
+                _ => {}
+            }
+        }
+    }
+    Ok(characters.iter().map(|object| nested.contains(object)).collect())
+}
+pub fn attribute(
+    records: &mut [Value], objects: &[TextObject], nested: &[bool], height: f64,
+) -> Result<usize> {
+    check(records.len() == nested.len(), "Glyph object evidence is incomplete")?;
     check(
         records
             .len()
@@ -88,7 +125,11 @@ pub fn attribute(records: &mut [Value], objects: &[TextObject], height: f64) -> 
         "Target attribution budget exceeded",
     )?;
     let mut selected = 0;
-    for record in records {
+    for (record, in_form) in records.iter_mut().zip(nested) {
+        if *in_form {
+            record["target"] = json!(false);
+            continue;
+        }
         let x = record["x"].as_f64().ok_or("Missing glyph x")?;
         let top = height - record["y"].as_f64().ok_or("Missing glyph y")?;
         let right = x + record["width"].as_f64().ok_or("Missing glyph width")?;
