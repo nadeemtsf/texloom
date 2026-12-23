@@ -374,17 +374,11 @@ impl Backend {
             }
         }
     }
-    pub fn compile(
-        &self,
-        request: CompileRequest,
-        lease: &texloom_build::scheduler::Lease,
-    ) -> Result<CompileResult> {
-        self.compile_inner(&request, lease, None)
-    }
     fn compile_inner(
         &self,
         request: &CompileRequest,
         lease: &texloom_build::scheduler::Lease,
+        settled: Option<&texloom_build::settled::Settled>,
         preview: Option<&mut dyn FnMut(&str, texloom_build::engine::UnverifiedPreview)>,
     ) -> Result<CompileResult> {
         lease.cancel.check()?;
@@ -417,7 +411,7 @@ impl Backend {
             texloom_build::engine::build_with_preview(build_request, &lease.cancel,
                 Some(&self.compiler_profiles), &mut |value| observer(&engine, value))?
         } else {
-            texloom_build::engine::build_with_profiles(build_request, &lease.cancel, &self.compiler_profiles)?
+            texloom_build::engine::build_from_settled(build_request, &lease.cancel, &self.compiler_profiles, settled)?
         };
         lease.cancel.check()?;
         let mut objects = Vec::new();

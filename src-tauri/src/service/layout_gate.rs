@@ -9,6 +9,7 @@ use texloom_core::document::{intent::IntentPlan, Patch, Session};
 use texloom_build::{
     inspection_worker::{CheckedInspection, Worker},
     scheduler::{Cancellation, Lease},
+    settled::Settled,
     snapshot::Fingerprint,
     verification::{self, rtl_codepoint, rtl_letter, rtl_mark, Inspection, Operation, Rect},
 };
@@ -214,6 +215,7 @@ impl PlainRangeAction {
 pub(super) struct Plan {
     baseline: Arc<Build>,
     policy: Policy,
+    settled: std::sync::OnceLock<Option<Settled>>,
 }
 enum Policy {
     Semantic,
@@ -421,6 +423,16 @@ fn adapter_approval(request: super::AdapterRequest) -> Result<(Sources, Policy)>
 }
 
 impl Plan {
+    /// Typed text usually leaves TeX's auxiliary files as they were. Start its
+    /// builds from the accepted build's files. Other operations start empty.
+    pub(super) fn settled(&self) -> Option<&Settled> {
+        if !matches!(self.policy, Policy::Underline { .. } | Policy::DirectText { origin: Some(_), .. }) {
+            return None;
+        }
+        self.settled.get_or_init(|| {
+            self.baseline.eligible.then(|| Settled::capture(&self.baseline.receipt)).flatten()
+        }).as_ref()
+    }
     pub(super) fn reorder_intent(&self) -> Option<&IntentPlan> {
         let Policy::Reorder { intent, .. } = &self.policy else {
             return None;
@@ -723,7 +735,7 @@ impl Plan {
         if expected == *before {
             return Err("This visual operation does not change the source".into());
         }
-        Ok((Self { baseline, policy }, source_patch))
+        Ok((Self { baseline, policy, settled: Default::default() }, source_patch))
     }
 }
 
@@ -1712,6 +1724,7 @@ impl Backend {
         &self,
         request: &CompileRequest,
         sources: Sources,
+        settled: Option<&Settled>,
         lease: &Lease,
     ) -> Result<Arc<Build>> {
         let request = CompileRequest {
@@ -1722,7 +1735,7 @@ impl Backend {
             revision: request.revision,
             purpose: "verification".into(),
         };
-        let result = self.compile(request, lease)?;
+        let result = self.compile_inner(&request, lease, settled, None)?;
         if !result.ok || !result.verification_eligible {
             return Err("The private layout probe did not compile cleanly".into());
         }
@@ -1735,7 +1748,7 @@ impl Backend {
         unmarked: &Build,
         lease: &Lease,
     ) -> Result<Arc<Build>> {
-        let probe = self.private_layout_build(request, sources.clone(), lease)?;
+        let probe = self.private_layout_build(request, sources.clone(), None, lease)?;
         same_recipe(unmarked, &probe)?;
         let original = self.inspect_layout(unmarked, None, &lease.cancel)?;
         let marked = self.inspect_layout(&probe, None, &lease.cancel)?;
@@ -2068,7 +2081,7 @@ impl Backend {
                             .filter(|probe| matching_probe_artifact(original_build, probe, reference_probe, &request.main));
                         let reference_build = match retained {
                             Some(probe) => Arc::clone(probe),
-                            None => self.private_layout_build(request, reference_probe.clone(), lease)?,
+                            None => self.private_layout_build(request, reference_probe.clone(), None, lease)?,
                         };
                         same_recipe(original_build, &reference_build)?;
                         let bound = bind(&reference_build)?;
@@ -2309,9 +2322,9 @@ impl Backend {
                 let retained_markers: Vec<_> = retained_markers.iter().map(String::as_str).collect();
                 let before = match matching_inline_probe(&plan.baseline, marker, before_probe, &request.main) {
                     Some(retained) => Arc::clone(&retained.build),
-                    None => self.private_layout_build(request, before_probe.clone(), lease)?,
+                    None => self.private_layout_build(request, before_probe.clone(), plan.settled(), lease)?,
                 };
-                let after = self.private_layout_build(request, after_probe.clone(), lease)?;
+                let after = self.private_layout_build(request, after_probe.clone(), plan.settled(), lease)?;
                 same_recipe(&plan.baseline, &before)?;
                 same_recipe(&build, &after)?;
                 let reference = self.verify_underline(
@@ -2341,7 +2354,7 @@ impl Backend {
                 } else { None };
                 let probe = match retained {
                     Some(probe) => Arc::clone(&probe.build),
-                    None => self.private_layout_build(request, sources.clone(), lease)?,
+                    None => self.private_layout_build(request, sources.clone(), plan.settled(), lease)?,
                 };
                 same_recipe(&plan.baseline, &probe)?;
                 let verify_before = || -> Result<Arc<InlineEvidence>> {
@@ -2376,11 +2389,11 @@ impl Backend {
                         });
                         let (before, next) = match inspection {
                             Ok(inspection) => {
-                                let next = self.private_layout_build(request, sources.clone(), lease);
+                                let next = self.private_layout_build(request, sources.clone(), plan.settled(), lease);
                                 let before = inspection.join().map_err(|_| "Inline verification stopped unexpectedly")??;
                                 (before, next?)
                             }
-                            Err(_) => (verify_before()?, self.private_layout_build(request, sources.clone(), lease)?),
+                            Err(_) => (verify_before()?, self.private_layout_build(request, sources.clone(), plan.settled(), lease)?),
                         };
                         Ok((before, Some(next)))
                     })?
@@ -2547,7 +2560,7 @@ impl Backend {
                 dy,
                 zero,
             } => {
-                let probe = self.private_layout_build(request, zero.clone(), lease)?;
+                let probe = self.private_layout_build(request, zero.clone(), None, lease)?;
                 same_recipe(&plan.baseline, &probe)?;
                 let old = self.inspect_layout(&plan.baseline, Some(marker), &lease.cancel)?;
                 let next = self.inspect_layout(&probe, Some(marker), &lease.cancel)?;

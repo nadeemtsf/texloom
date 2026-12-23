@@ -23,6 +23,27 @@ cargo run --locked --release -p texloom-build --example compile_profile -- (Join
 python research/tools/compare_compile_profiles.py $output.FullName (Join-Path $output.FullName 'summary.json') --pages
 ```
 
+## Starting typed edits from settled files
+
+A typed text edit starts its builds from the accepted build's auxiliary files.
+[The engine recipe](BUILD-SERVICE.md#engine-recipe) lists what a single pass has
+to prove before it counts as final.
+
+A release build of the Rust service timed two edits in each of three one-page
+documents, from the visual compile request to its approval. Three rounds
+alternated the arms on Windows 11 Pro (build 26300) with an Intel i7-11370H.
+Both arms ran TeX one process at a time.
+
+| Document | Empty auxiliary state, median (s) | Settled files, median (s) |
+| --- | ---: | ---: |
+| pdfLaTeX résumé | 8.57 | 4.83 |
+| pdfLaTeX letter | 7.28 | 4.07 |
+| XeLaTeX letter | 11.71 | 6.42 |
+
+Every candidate settled in one pass instead of two. Edits that change a heading,
+reference or page break still need more. The timings exclude typing, PDF.js
+preparation and display.
+
 ## Reusing the verified proof for the same passage
 
 After Texloom commits an inline edit, the accepted build retains its tagged

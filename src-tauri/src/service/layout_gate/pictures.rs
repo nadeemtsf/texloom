@@ -519,7 +519,7 @@ impl Backend {
             |source: &str, full: &LayoutContentEvidence, expected: &Build| -> Result<Arc<Build>> {
                 let mut sources = request.sources.clone();
                 sources.insert(request.main.clone(), source.to_owned());
-                let hidden = self.private_layout_build(request, sources, lease)?;
+                let hidden = self.private_layout_build(request, sources, None, lease)?;
                 same_recipe(expected, &hidden)?;
                 let blank = self.layout_content_evidence(&hidden, &lease.cancel)?;
                 disappeared(full, &blank, proof.ordinal)?;

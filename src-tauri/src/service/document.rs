@@ -689,7 +689,8 @@ impl Backend {
         if let Some(record) = &mut attempt {
             record.source(&request);
         }
-        let result = self.compile_inner(&request, &lease, preview)?;
+        let settled = plan.as_ref().and_then(|plan| plan.settled());
+        let result = self.compile_inner(&request, &lease, settled, preview)?;
         if let Some(record) = &mut attempt {
             record.compiled(&result, result.ok && result.verification_eligible && plan.is_some());
         }
