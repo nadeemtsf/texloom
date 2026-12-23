@@ -8,9 +8,9 @@ use std::{
 /// CPU ticks and I/O calls of every process in the group.
 /// Writing to the output pipe is an I/O call too.
 #[cfg(target_os = "linux")]
-fn group_activity(group: u32) -> Option<u64> {
+fn group_activity(group: u32) -> Option<Activity> {
     let group = group.to_string();
-    let mut total = 0u64;
+    let (mut ticks, mut io) = (0u64, 0u64);
     for entry in std::fs::read_dir("/proc").ok()?.flatten() {
         if !entry.file_name().to_string_lossy().bytes().all(|byte| byte.is_ascii_digit()) {
             continue;
@@ -21,20 +21,21 @@ fn group_activity(group: u32) -> Option<u64> {
         if fields.get(2) != Some(&group.as_str()) {
             continue;
         }
-        for ticks in fields.get(11..15)? {
-            total = total.wrapping_add(ticks.parse().ok()?);
+        for value in fields.get(11..15)? {
+            ticks = ticks.wrapping_add(value.parse().ok()?);
         }
-        let io = std::fs::read_to_string(entry.path().join("io")).ok()?;
-        for line in io.lines() {
+        let counters = std::fs::read_to_string(entry.path().join("io")).ok()?;
+        for line in counters.lines() {
             if let Some(calls) = line.strip_prefix("syscr: ").or(line.strip_prefix("syscw: ")) {
-                total = total.wrapping_add(calls.parse().ok()?);
+                io = io.wrapping_add(calls.parse().ok()?);
             }
         }
     }
-    Some(total)
+    let per_second = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).ok().filter(|n| *n > 0)?;
+    Some(Activity { cpu: Duration::from_millis(ticks.saturating_mul(1000) / per_second), io })
 }
 #[cfg(not(target_os = "linux"))]
-fn group_activity(_: u32) -> Option<u64> {
+fn group_activity(_: u32) -> Option<Activity> {
     None
 }
 pub(super) fn run(spec: &CommandSpec<'_>, cancel: &Cancellation) -> io::Result<Output> {

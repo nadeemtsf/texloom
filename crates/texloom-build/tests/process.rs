@@ -125,6 +125,18 @@ fn a_frozen_process_is_ended_after_the_stall_limit() {
     assert!(started.elapsed() >= Duration::from_secs(2));
     assert!(started.elapsed() < Duration::from_secs(20));
 }
+#[test]
+fn stray_system_calls_do_not_hide_a_freeze() {
+    let started = Instant::now();
+    let result = run_with_stall(
+        &["freeze-with-stray-calls".into()],
+        &Cancellation::default(),
+        Some(Duration::from_secs(20)),
+        Some(Duration::from_secs(2)),
+    );
+    assert!(result.stalled && !result.timed_out);
+    assert!(started.elapsed() >= Duration::from_secs(2));
+}
 /// Runs for five seconds, well past the two-second limit.
 fn check_busy(mode: &str) -> process::Output {
     let started = Instant::now();

@@ -59,6 +59,11 @@ fn main() {
             println!("before-freeze");
             freeze();
         }
+        Some("freeze-with-stray-calls") => loop {
+            // Windows makes similar calls in a process that does nothing.
+            let _ = std::fs::metadata(&args[0]);
+            std::thread::sleep(Duration::from_millis(500));
+        },
         Some("slow") => {
             for _ in 0..50 {
                 println!("page");

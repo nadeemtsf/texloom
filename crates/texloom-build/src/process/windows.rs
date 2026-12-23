@@ -109,7 +109,7 @@ fn quote(s: &str) -> String {
 }
 /// CPU time of the whole job, plus the I/O operations of its live processes.
 /// Writing to the output pipe is an I/O operation too.
-fn job_activity(job: &Handle) -> Option<u64> {
+fn job_activity(job: &Handle) -> Option<Activity> {
     #[repr(C)]
     struct ProcessIds {
         assigned: u32,
@@ -119,25 +119,26 @@ fn job_activity(job: &Handle) -> Option<u64> {
     unsafe {
         let mut usage: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = zeroed();
         query_job(job, JobObjectBasicAccountingInformation, &mut usage)?;
-        let mut total = (usage.TotalUserTime as u64).wrapping_add(usage.TotalKernelTime as u64);
+        // Counted in units of 100 ns.
+        let cpu = Duration::from_nanos((usage.TotalUserTime + usage.TotalKernelTime) as u64 * 100);
+        let mut io = 0u64;
         // The job's own I/O totals change only when a process exits.
         let mut processes: ProcessIds = zeroed();
         query_job(job, JobObjectBasicProcessIdList, &mut processes)?;
         for id in processes.ids.iter().take(processes.listed as usize) {
-            // A process that has just exited changes the total, which is activity.
+            // A process that has just exited changes the count, which is activity.
             let Ok(process) =
                 Handle::checked(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, *id as u32))
             else {
                 continue;
             };
-            let mut io: IO_COUNTERS = zeroed();
-            check(GetProcessIoCounters(process.0, &mut io)).ok()?;
-            total = total
-                .wrapping_add(io.ReadOperationCount)
-                .wrapping_add(io.WriteOperationCount)
-                .wrapping_add(io.OtherOperationCount);
+            let mut counters: IO_COUNTERS = zeroed();
+            check(GetProcessIoCounters(process.0, &mut counters)).ok()?;
+            io = io
+                .wrapping_add(counters.ReadOperationCount)
+                .wrapping_add(counters.WriteOperationCount);
         }
-        Some(total)
+        Some(Activity { cpu, io })
     }
 }
 unsafe fn query_job<T>(job: &Handle, class: JOBOBJECTINFOCLASS, value: &mut T) -> Option<()> {
