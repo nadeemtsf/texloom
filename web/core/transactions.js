@@ -5,8 +5,8 @@ export class StaleCandidate extends Error {
 }
 export class CompilationFailure extends Error {
   constructor(log,diagnostics=[]){
-    const preflight=diagnostics.find(d=>d.severity==='error'&&typeof d.code==='string'&&d.code.startsWith('compiler_preflight_')&&typeof d.message==='string');
-    super(preflight?.message||compileDiagnostic(log));this.name='CompilationFailure';this.log=log;this.diagnostics=diagnostics;
+    const process=diagnostics.find(d=>d.severity==='error'&&typeof d.code==='string'&&(d.code==='compiler_stalled'||d.code.startsWith('compiler_preflight_'))&&typeof d.message==='string');
+    super(process?.message||compileDiagnostic(log));this.name='CompilationFailure';this.log=log;this.diagnostics=diagnostics;
   }
 }
 export class CommittedPresentationFailure extends Error {

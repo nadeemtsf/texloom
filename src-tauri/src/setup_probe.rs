@@ -68,6 +68,7 @@ fn compile_sample(compiler: &Path, directory: &Path, install_packages: bool) -> 
                 directory,
                 env: environment,
                 timeout: Some(seconds),
+                stall: None,
                 memory_bytes: 2 * 1024 * 1024 * 1024,
             },
             &Cancellation::default(),
@@ -147,7 +148,7 @@ mod tests {
     fn setup_retries_only_a_complete_package_database_lock_failure() {
         let lock_message = "The package database is locked and cannot be accessed";
         let mut output = process::Output {
-            success: false, cancelled: false, timed_out: false, truncated: false,
+            success: false, cancelled: false, timed_out: false, stalled: false, truncated: false,
             text: lock_message.into(),
         };
         assert!(package_database_locked(&output));

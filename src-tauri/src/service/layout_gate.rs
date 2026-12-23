@@ -1723,6 +1723,9 @@ impl Backend {
             purpose: "verification".into(),
         };
         let result = self.compile(request, lease)?;
+        if let Some(stall) = result.diagnostics.iter().find(|d| d.code == "compiler_stalled") {
+            return Err(stall.message.clone());
+        }
         if !result.ok || !result.verification_eligible {
             return Err("The private layout probe did not compile cleanly".into());
         }

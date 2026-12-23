@@ -130,7 +130,7 @@ States: idle -> selecting -> selected -> previewing -> preparing -> compiling ->
 
 Prepare a complete immutable candidate snapshot including required .sty files. Compile it with a unique build ID and proposed revision. Parse the candidate PDF and compute marked object bounds offscreen. For a translation, check the target exists on exactly one physical page, remains inside its page, and preserves the number of pages. Check the session revision again after every asynchronous boundary, including PDF parsing/rendering. Only then atomically publish source, PDF, selection geometry, and one history entry.
 
-If the user types while the candidate compiles, preserve the newer source and discard the older visual transaction. Coalesce a subsequent automatic compile; never overwrite typed content with an older candidate. Inspector Apply uses the same protocol as dragging. A failed PDF parse must preserve source/history just as a failed compiler exit does.
+If the user types while the candidate compiles, preserve the newer source and discard the older visual transaction. Coalesce a subsequent automatic compile; never overwrite typed content with an older candidate. Inspector Apply uses the same protocol as dragging. A failed PDF parse must preserve source/history just as a failed compiler exit does. So must a TeX process that freezes: it is ended after a period without any CPU use or I/O, never for being slow. Cancel stays available until the native commit begins, and no TeX process runs after that point.
 
 ## 7. Project and repository design
 

@@ -4,7 +4,7 @@ import {readFile} from 'node:fs/promises';
 import vm from 'node:vm';
 import * as transactions from '../web/core/transactions.js';
 import {buildInlineIndex} from '../web/core/inline-text.js';
-import {DocumentClient,editorText,sameSources} from '../web/core/document-client.js';
+import {DocumentClient,VisualCommitRefused,editorText,sameSources} from '../web/core/document-client.js';
 import {TypingRecoveryController} from '../web/core/typing-recovery.js';
 import {captureCloseEdits,CloseController} from '../web/core/close-controller.js';
 import {createWorkspaceInvoke} from '../web/core/workspace-protocol.js';
@@ -242,7 +242,7 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
     saveViewState:()=>({}),restoreViewState(){},setPosition(position){handlers.lastPosition=position},focus(){}};
   let nativeSource=source;
   const autoTimers=new Map();let nextTimer=0;
-  const context={buildInlineIndex,draftRecoveryEnabled:false,...transactions,bindPDFScrolling,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,DocumentClient,editorText,sameSources,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,renderProjectRecents,HomeLauncher,canParkProject,ProjectSessions,PDFEditMenu,PDFSearch,PDFPageActions,SetupHelp,installPerformanceDiagnostics,performanceOutcome,AbortController,structuredClone,console,
+  const context={buildInlineIndex,draftRecoveryEnabled:false,...transactions,bindPDFScrolling,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,DocumentClient,VisualCommitRefused,editorText,sameSources,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,renderProjectRecents,HomeLauncher,canParkProject,ProjectSessions,PDFEditMenu,PDFSearch,PDFPageActions,SetupHelp,installPerformanceDiagnostics,performanceOutcome,AbortController,structuredClone,console,
     captureCloseEdits,workspaceShortcut,
     createCompileInvoke,startPDFWorker,PreliminaryPreview,PreliminaryPDFSurface,renderPreliminaryPDF,acceptUnverifiedPreview,
     capturePDFScrollAnchor:()=>null,parkPDFView:()=>({top:0,left:0}),returnPDFView(){},
@@ -266,6 +266,7 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
     open:async()=>null,save:async()=>null,confirm:async()=>true,
     nativeInvoke:async(name,args)=>{
       calls.push([name,args]);
+      const reply=context.nativeReply?.(name,args);if(reply!==undefined)return reply;
       if(name==='startup_project_path')return startupPath;
       if(name==='recent_projects')return recents;
       if(name==='open_recent'){
@@ -311,7 +312,7 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
   const startup=example?"$('home-example').onclick()":'launchApp()';
   let script=app.replace(/^import .*;\r?$/gm,'').replace(/void launchApp\(\);\s*$/,'globalThis.startup = '+startup+';');
   if(enablePreliminary)script=script.replace('const ENABLE_PRELIMINARY_PREVIEW = false;','const ENABLE_PRELIMINARY_PREVIEW = true;');
-  vm.runInNewContext(script+'\nglobalThis.shell={state,preliminary,updateControls,applyLayoutControl,getLayoutContext:()=>layoutContext,showFailure,projectControls,homeLauncher,projectSessions,openProject,switchProjectTab,compile};',context,{filename:'web/app.js'});
+  vm.runInNewContext(script+'\nglobalThis.shell={state,preliminary,updateControls,applyLayoutControl,getLayoutContext:()=>layoutContext,showFailure,projectControls,homeLauncher,projectSessions,openProject,switchProjectTab,compile,commitSources};',context,{filename:'web/app.js'});
   return {context,calls,compileStates,elements,options,model,handlers,autoTimers};
 }
 
@@ -981,6 +982,56 @@ test('compiler announces the settled outcome and retains the prior PDF on failur
  assert.equal(state.view,previous);
  assert.equal(visible.textContent,'Compile canceled');
  assert.equal(announcement.textContent,'Compilation canceled.');
+});
+
+// Starts a visual edit whose native compile stays unanswered, as a frozen TeX process would.
+async function startVisualEdit(){
+ const t=boot({deferCompile:true});await tick();
+ t.context.finishCompile(structuredClone(finalReply));await t.context.startup;
+ const {state,commitSources}=t.context.shell;
+ t.context.nativeReply=(name,args)=>{
+  if(name==='document_prepare')return {token:'typed-edit',revision:args.revision+1};
+  if(name==='document_discard')return null;
+ };
+ const before={sources:structuredClone(state.sources),revision:state.revision,view:state.view};
+ const edited={'main.tex':state.sources['main.tex'].replace('Native shell fixture','Typed words')};
+ const editing=commitSources(edited,{operation:{kind:'edit'},baselineBuildId:'settled'});
+ await tick();
+ assert.equal(t.calls.at(-1)[0],'compile_document');
+ assert.equal(t.calls.at(-1)[1].token,'typed-edit');
+ return {t,state,before,editing,async checkUnchanged(){
+  assert.equal(await editing,false);
+  assert.deepEqual({...state.sources},{...before.sources});assert.equal(state.revision,before.revision);
+  assert.equal(state.canUndo,false);assert.equal(state.view,before.view);
+  assert.equal(t.calls.some(([name])=>name==='document_commit'),false);
+  assert.equal(state.busy,false);assert.equal(state.mutating,false);
+  // The app stays usable: the next compile starts and publishes.
+  assert.equal(t.elements.get('compile').disabled,false);
+  const again=t.elements.get('compile').onclick();await tick();
+  t.context.finishCompile({...structuredClone(finalReply),build_id:'after'});await again;
+  assert.equal(state.result.build_id,'after');
+ }};
+}
+
+test('a compile frozen during a visual edit can be canceled without changing source or history',async()=>{
+ const {t,state,checkUnchanged}=await startVisualEdit();
+ assert.equal(state.busy,true);assert.equal(state.mutating,false);
+ assert.equal(t.elements.get('cancel-compile').disabled,false);
+ await t.elements.get('cancel-compile').onclick();
+ const [name,args]=t.calls.at(-1);
+ assert.equal(name,'cancel_compilation');assert.equal(args.token,'typed-edit');
+ t.context.failCompile(Error('Compilation cancelled or superseded'));
+ await checkUnchanged();
+});
+
+test('a visual edit whose compiler froze explains it and leaves source and history unchanged',async()=>{
+ const {t,checkUnchanged}=await startVisualEdit();
+ const message='pdflatex stopped responding, so Texloom ended it. Your source was not changed. Try again.';
+ t.context.finishCompile({...structuredClone(finalReply),ok:false,verification_eligible:false,build_id:'stalled',
+  revision:1,pdf:[],log:'! Partial output',diagnostics:[{code:'compiler_stalled',severity:'error',message,file:null,line:null}]});
+ await tick();
+ assert.ok(t.elements.get('banner').textContent.startsWith(message),t.elements.get('banner').textContent);
+ await checkUnchanged();
 });
 
 test('an old compiler failure does not announce failure for a newer source draft',async()=>{

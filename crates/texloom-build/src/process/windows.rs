@@ -107,6 +107,49 @@ fn quote(s: &str) -> String {
     out.push('"');
     out
 }
+/// CPU time of the whole job, plus the I/O operations of its live processes.
+/// Writing to the output pipe is an I/O operation too.
+fn job_activity(job: &Handle) -> Option<u64> {
+    #[repr(C)]
+    struct ProcessIds {
+        assigned: u32,
+        listed: u32,
+        ids: [usize; 256],
+    }
+    unsafe {
+        let mut usage: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = zeroed();
+        query_job(job, JobObjectBasicAccountingInformation, &mut usage)?;
+        let mut total = (usage.TotalUserTime as u64).wrapping_add(usage.TotalKernelTime as u64);
+        // The job's own I/O totals change only when a process exits.
+        let mut processes: ProcessIds = zeroed();
+        query_job(job, JobObjectBasicProcessIdList, &mut processes)?;
+        for id in processes.ids.iter().take(processes.listed as usize) {
+            // A process that has just exited changes the total, which is activity.
+            let Ok(process) =
+                Handle::checked(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, *id as u32))
+            else {
+                continue;
+            };
+            let mut io: IO_COUNTERS = zeroed();
+            check(GetProcessIoCounters(process.0, &mut io)).ok()?;
+            total = total
+                .wrapping_add(io.ReadOperationCount)
+                .wrapping_add(io.WriteOperationCount)
+                .wrapping_add(io.OtherOperationCount);
+        }
+        Some(total)
+    }
+}
+unsafe fn query_job<T>(job: &Handle, class: JOBOBJECTINFOCLASS, value: &mut T) -> Option<()> {
+    check(QueryInformationJobObject(
+        job.0,
+        class,
+        (value as *mut T).cast(),
+        size_of::<T>() as u32,
+        null_mut(),
+    ))
+    .ok()
+}
 pub(super) fn run(spec: &CommandSpec<'_>, cancel: &Cancellation) -> io::Result<Output> {
     unsafe {
         // Assignment occurs inside CreateProcess, before child code can spawn descendants.
@@ -201,6 +244,8 @@ pub(super) fn run(spec: &CommandSpec<'_>, cancel: &Cancellation) -> io::Result<O
         let started = Instant::now();
         let mut timed_out = false;
         let mut cancelled = false;
+        let mut stalled = false;
+        let mut watch = StallWatch::new(spec.stall);
         let mut wait_error = None;
         loop {
             let result = WaitForSingleObject(process.0, 25);
@@ -214,6 +259,10 @@ pub(super) fn run(spec: &CommandSpec<'_>, cancel: &Cancellation) -> io::Result<O
             cancelled = cancel.cancelled();
             timed_out = spec.timeout.is_some_and(|limit| started.elapsed() >= limit);
             if cancelled || timed_out {
+                break;
+            }
+            stalled = watch.stalled(|| job_activity(&job));
+            if stalled {
                 break;
             }
         }
@@ -232,9 +281,10 @@ pub(super) fn run(spec: &CommandSpec<'_>, cancel: &Cancellation) -> io::Result<O
         check(got_code)?;
         let (text, truncated) = capture.finish();
         Ok(Output {
-            success: code == 0 && !cancelled && !timed_out,
+            success: code == 0 && !cancelled && !timed_out && !stalled,
             cancelled,
             timed_out,
+            stalled,
             truncated,
             text,
         })

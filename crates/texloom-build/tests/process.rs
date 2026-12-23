@@ -8,6 +8,14 @@ use texloom_build::{
     scheduler::Cancellation,
 };
 fn run(args: &[String], cancel: &Cancellation, timeout: Option<Duration>) -> process::Output {
+    run_with_stall(args, cancel, timeout, None)
+}
+fn run_with_stall(
+    args: &[String],
+    cancel: &Cancellation,
+    timeout: Option<Duration>,
+    stall: Option<Duration>,
+) -> process::Output {
     process::run(
         &CommandSpec {
             program: Path::new(env!("CARGO_BIN_EXE_process_fixture")),
@@ -15,6 +23,7 @@ fn run(args: &[String], cancel: &Cancellation, timeout: Option<Duration>) -> pro
             directory: &std::env::current_dir().unwrap(),
             env: &BTreeMap::new(),
             timeout,
+            stall,
             memory_bytes: 2 * 1024 * 1024 * 1024,
         },
         cancel,
@@ -101,4 +110,73 @@ fn cancellation_and_timeout_stop_descendants_and_close_their_pipes() {
         std::fs::remove_file(path).unwrap();
         assert!(start.elapsed() < Duration::from_secs(12));
     }
+}
+#[test]
+fn a_frozen_process_is_ended_after_the_stall_limit() {
+    let started = Instant::now();
+    let result = run_with_stall(
+        &["freeze".into()],
+        &Cancellation::default(),
+        None,
+        Some(Duration::from_secs(2)),
+    );
+    assert!(result.stalled && !result.success && !result.cancelled && !result.timed_out);
+    assert!(result.text.contains("before-freeze"));
+    assert!(started.elapsed() >= Duration::from_secs(2));
+    assert!(started.elapsed() < Duration::from_secs(20));
+}
+/// Runs for five seconds, well past the two-second limit.
+fn check_busy(mode: &str) -> process::Output {
+    let started = Instant::now();
+    let result = run_with_stall(
+        &[mode.into()],
+        &Cancellation::default(),
+        None,
+        Some(Duration::from_secs(2)),
+    );
+    assert!(result.success && !result.stalled, "{}", result.text);
+    assert!(started.elapsed() >= Duration::from_secs(5));
+    result
+}
+#[test]
+fn a_slow_process_that_still_prints_is_never_taken_for_a_freeze() {
+    assert_eq!(check_busy("slow").text.lines().count(), 50);
+}
+#[test]
+fn a_silent_process_that_still_uses_cpu_is_never_taken_for_a_freeze() {
+    assert_eq!(check_busy("quiet").text, "");
+}
+#[test]
+fn work_in_a_descendant_keeps_an_idle_parent_running() {
+    let path = std::env::temp_dir().join(format!("texloom-busy-child-{}", std::process::id()));
+    let cancel = Cancellation::default();
+    let stop = cancel.clone();
+    let worker = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(5));
+        stop.cancel();
+    });
+    let result = run_with_stall(
+        &["tree".into(), path.to_string_lossy().into()],
+        &cancel,
+        None,
+        Some(Duration::from_secs(2)),
+    );
+    worker.join().unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(result.cancelled && !result.stalled);
+}
+#[test]
+fn cancel_ends_a_frozen_process_without_waiting_for_the_stall_limit() {
+    let cancel = Cancellation::default();
+    let stop = cancel.clone();
+    let worker = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(1));
+        stop.cancel();
+        Instant::now()
+    });
+    let result =
+        run_with_stall(&["freeze".into()], &cancel, None, Some(process::STALL_LIMIT));
+    let cancelled = worker.join().unwrap();
+    assert!(result.cancelled && !result.stalled && !result.success);
+    assert!(cancelled.elapsed() < Duration::from_secs(5));
 }
