@@ -4,7 +4,7 @@ import {readFile} from 'node:fs/promises';
 import vm from 'node:vm';
 import * as transactions from '../web/core/transactions.js';
 import {buildInlineIndex} from '../web/core/inline-text.js';
-import {DocumentClient,editorText,sameSources} from '../web/core/document-client.js';
+import {DocumentClient,VisualCommitRefused,editorText,sameSources} from '../web/core/document-client.js';
 import {TypingRecoveryController} from '../web/core/typing-recovery.js';
 import {captureCloseEdits,CloseController} from '../web/core/close-controller.js';
 import {createWorkspaceInvoke} from '../web/core/workspace-protocol.js';
@@ -220,7 +220,7 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
       classList:{add:n=>classes.add(n),remove:n=>classes.delete(n),contains:n=>classes.has(n),
         toggle(n,force){const enabled=force??!classes.has(n);if(enabled)classes.add(n);else classes.delete(n);return enabled}},
       setAttribute(k,v){attributes.set(k,v)},getAttribute:k=>attributes.get(k)??null,removeAttribute:k=>attributes.delete(k),
-      addEventListener(){},removeEventListener(){},before(){},after(){},matches(){return false},closest(){return null},replaceChildren(...children){this.children=children},
+      listeners:{},addEventListener(name,fn){this.listeners[name]=fn},removeEventListener(){},before(){},after(){},matches(){return false},closest(){return null},replaceChildren(...children){this.children=children},
       append(...children){for(const child of children)child.parentElement=this;this.children.push(...children)},
       remove(){if(this.parentElement)this.parentElement.children=this.parentElement.children.filter(x=>x!==this)},
       contains(node){for(let current=node;current;current=current.parentElement)if(current===this)return true;return false},
@@ -242,7 +242,7 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
     saveViewState:()=>({}),restoreViewState(){},setPosition(position){handlers.lastPosition=position},focus(){}};
   let nativeSource=source;
   const autoTimers=new Map();let nextTimer=0;
-  const context={buildInlineIndex,draftRecoveryEnabled:false,...transactions,bindPDFScrolling,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,DocumentClient,editorText,sameSources,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,renderProjectRecents,HomeLauncher,canParkProject,ProjectSessions,PDFEditMenu,PDFSearch,PDFPageActions,SetupHelp,installPerformanceDiagnostics,performanceOutcome,AbortController,structuredClone,console,
+  const context={buildInlineIndex,draftRecoveryEnabled:false,...transactions,bindPDFScrolling,SourceHighlight,selectionSourceRange,applyTextInputAppearance,renderProtectedCommands,positionDialogNear,clearDialogPosition,DocumentClient,VisualCommitRefused,editorText,sameSources,TypingRecoveryController,CloseController,createWorkspaceInvoke,ProjectControls,renderProjectRecents,HomeLauncher,canParkProject,ProjectSessions,PDFEditMenu,PDFSearch,PDFPageActions,SetupHelp,installPerformanceDiagnostics,performanceOutcome,AbortController,structuredClone,console,
     captureCloseEdits,workspaceShortcut,
     createCompileInvoke,startPDFWorker,PreliminaryPreview,PreliminaryPDFSurface,renderPreliminaryPDF,acceptUnverifiedPreview,
     capturePDFScrollAnchor:()=>null,parkPDFView:()=>({top:0,left:0}),returnPDFView(){},
@@ -266,6 +266,7 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
     open:async()=>null,save:async()=>null,confirm:async()=>true,
     nativeInvoke:async(name,args)=>{
       calls.push([name,args]);
+      const reply=context.nativeReply?.(name,args);if(reply!==undefined)return reply;
       if(name==='startup_project_path')return startupPath;
       if(name==='recent_projects')return recents;
       if(name==='open_recent'){
@@ -311,7 +312,7 @@ function boot({markup=html,openFailure=null,pathFailure=null,badSnapshot=false,a
   const startup=example?"$('home-example').onclick()":'launchApp()';
   let script=app.replace(/^import .*;\r?$/gm,'').replace(/void launchApp\(\);\s*$/,'globalThis.startup = '+startup+';');
   if(enablePreliminary)script=script.replace('const ENABLE_PRELIMINARY_PREVIEW = false;','const ENABLE_PRELIMINARY_PREVIEW = true;');
-  vm.runInNewContext(script+'\nglobalThis.shell={state,preliminary,updateControls,applyLayoutControl,getLayoutContext:()=>layoutContext,showFailure,projectControls,homeLauncher,projectSessions,openProject,switchProjectTab,compile};',context,{filename:'web/app.js'});
+  vm.runInNewContext(script+'\nglobalThis.shell={state,preliminary,updateControls,applyLayoutControl,getLayoutContext:()=>layoutContext,showFailure,projectControls,homeLauncher,projectSessions,openProject,switchProjectTab,compile,commitSources,setLayoutContext:context=>{layoutContext=context}};',context,{filename:'web/app.js'});
   return {context,calls,compileStates,elements,options,model,handlers,autoTimers};
 }
 
@@ -981,6 +982,87 @@ test('compiler announces the settled outcome and retains the prior PDF on failur
  assert.equal(state.view,previous);
  assert.equal(visible.textContent,'Compile canceled');
  assert.equal(announcement.textContent,'Compilation canceled.');
+});
+
+// Starts a visual edit whose native compile stays unanswered, as a frozen TeX process would.
+async function startVisualEdit(){
+ const t=boot({deferCompile:true});await tick();
+ t.context.finishCompile(structuredClone(finalReply));await t.context.startup;
+ const {state,commitSources}=t.context.shell;
+ t.context.nativeReply=(name,args)=>{
+  if(name==='document_prepare')return {token:'typed-edit',revision:args.revision+1};
+  if(name==='document_discard')return null;
+ };
+ const before={sources:structuredClone(state.sources),revision:state.revision,view:state.view};
+ const edited={'main.tex':state.sources['main.tex'].replace('Native shell fixture','Typed words')};
+ const editing=commitSources(edited,{operation:{kind:'edit'},baselineBuildId:'settled'});
+ await tick();
+ assert.equal(t.calls.at(-1)[0],'compile_document');
+ assert.equal(t.calls.at(-1)[1].token,'typed-edit');
+ return {t,state,before,editing,async checkUnchanged(){
+  assert.equal(await editing,false);
+  assert.deepEqual({...state.sources},{...before.sources});assert.equal(state.revision,before.revision);
+  assert.equal(state.canUndo,false);assert.equal(state.view,before.view);
+  assert.equal(t.calls.some(([name])=>name==='document_commit'),false);
+  assert.equal(state.busy,false);assert.equal(state.mutating,false);
+  // The app stays usable: the next compile starts and publishes.
+  assert.equal(t.elements.get('compile').disabled,false);
+  const again=t.elements.get('compile').onclick();await tick();
+  t.context.finishCompile({...structuredClone(finalReply),build_id:'after'});await again;
+  assert.equal(state.result.build_id,'after');
+ }};
+}
+
+test('a compile frozen during a visual edit can be canceled without changing source or history',async()=>{
+ const {t,state,checkUnchanged}=await startVisualEdit();
+ assert.equal(state.busy,true);assert.equal(state.mutating,false);
+ assert.equal(t.elements.get('cancel-compile').disabled,false);
+ await t.elements.get('cancel-compile').onclick();
+ const [name,args]=t.calls.at(-1);
+ assert.equal(name,'cancel_compilation');assert.equal(args.token,'typed-edit');
+ t.context.failCompile(Error('Compilation cancelled or superseded'));
+ await checkUnchanged();
+});
+
+test('a visual edit whose compiler froze explains it and leaves source and history unchanged',async()=>{
+ const {t,checkUnchanged}=await startVisualEdit();
+ const message='pdflatex stopped responding, so Texloom ended it. Your source was not changed. Try again.';
+ t.context.finishCompile({...structuredClone(finalReply),ok:false,verification_eligible:false,build_id:'stalled',
+  revision:1,pdf:[],log:'! Partial output',diagnostics:[{code:'compiler_stalled',severity:'error',message,file:null,line:null}]});
+ await tick();
+ assert.ok(t.elements.get('banner').textContent.startsWith(message),t.elements.get('banner').textContent);
+ await checkUnchanged();
+});
+
+test('closing Layout controls cancels the change it is still compiling',async()=>{
+ const t=boot({deferCompile:true});await tick();
+ t.context.finishCompile(structuredClone(finalReply));await t.context.startup;
+ const {state,homeLauncher,setLayoutContext,getLayoutContext,applyLayoutControl}=t.context.shell;
+ const source=state.sources['main.tex'],edited=source.replace('Native shell fixture','Spaced words');
+ t.context.nativeReply=(name,args)=>{
+  if(name==='plan_adapter')return {sources:{'main.tex':edited},file:'main.tex'};
+  if(name==='document_prepare')return {token:'layout-edit',revision:args.revision+1};
+  if(name==='document_discard')return null;
+ };
+ const dialog=t.elements.get('controls-dialog');dialog.showModal();
+ setLayoutContext({client:state.client,file:'main.tex',source,sources:{...state.sources},main:'main.tex',
+  identity:transactions.sessionIdentity(state),generation:homeLauncher.generation,origin:t.elements.get('layout-controls')});
+ const applying=applyLayoutControl(getLayoutContext(),{control:0,key:'factor',value:'1.2',selection:null});
+ await tick();
+ assert.equal(t.calls.at(-1)[0],'compile_document');
+ assert.match(t.elements.get('controls-message').textContent,/Close this window to cancel/);
+ dialog.close();dialog.listeners.close();
+ const [name,args]=t.calls.at(-1);
+ assert.equal(name,'cancel_compilation');assert.equal(args.token,'layout-edit');
+ t.context.failCompile(Error('Compilation cancelled or superseded'));await applying;
+ assert.equal(state.sources['main.tex'],source);assert.equal(state.revision,0);
+ assert.equal(state.canUndo,false);assert.equal(state.busy,false);
+ assert.equal(t.calls.some(([name])=>name==='document_commit'),false);
+ // Closing the window again must not cancel a later, unrelated compile.
+ const again=t.elements.get('compile').onclick();await tick();
+ dialog.listeners.close();
+ assert.equal(t.calls.at(-1)[0],'compile_document');
+ t.context.finishCompile(structuredClone(finalReply));await again;
 });
 
 test('an old compiler failure does not announce failure for a newer source draft',async()=>{

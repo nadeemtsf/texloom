@@ -742,7 +742,7 @@ async function applyLayoutControl(context, edit) {
   const baselineBuildId = state.result.build_id;
   const request = { sources: context.sources, main: context.main, file: context.file, expected_source: context.source, ...edit };
   context.applying = true;
-  layoutFeedback('Checking the layout change…');
+  layoutFeedback('Checking the layout change… Close this window to cancel.');
   try {
     const plan = await invoke('plan_adapter', { request });
     if (context !== layoutContext || !dialog.open) return;
@@ -5575,6 +5575,10 @@ $('controls-close').onclick=()=>$('controls-dialog').close();
 $('controls-dialog').addEventListener('close',()=>{
   if($('controls-dialog').open)return;
   const context=layoutContext;layoutContext=null;
+  // This modal covers the toolbar, so closing it is the way to stop its compile.
+  if(context?.applying&&state.client===context.client&&state.busy&&!state.mutating){
+    void cancelCompile();toast('Layout change canceled.');
+  }
   if(!context||document.activeElement!==document.body||state.client!==context.client||
       homeLauncher.onHome||homeLauncher.generation!==context.generation)return;
   if(!context.origin.disabled&&context.origin.isConnected)context.origin.focus({preventScroll:true});

@@ -202,12 +202,19 @@ fn run(
             directory,
             env: &receipt.environment,
             timeout,
+            stall: Some(process::STALL_LIMIT),
             memory_bytes: 2 * 1024 * 1024 * 1024,
         },
         cancel,
     )
     .map_err(|e| e.to_string())?;
     cancel.check()?;
+    if result.stalled {
+        return Err(format!(
+            "{} stopped responding, so Texloom ended it. Try again.",
+            program.file_stem().unwrap_or_default().to_string_lossy()
+        ));
+    }
     if result.timed_out || result.truncated || !result.success {
         return Err(format!(
             "Bibliography tool failed or exceeded its limits: {}",

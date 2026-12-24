@@ -22,7 +22,11 @@ This is a recorded build profile, not a hermetic OS image. Recorder coverage doe
 
 Direct pdfLaTeX, LuaLaTeX and XeLaTeX jobs use file/line errors, SyncTeX, the dependency recorder, nonstop mode, halt-on-error and no shell escape. MiKTeX is identified by its version output and receives its disable-installer flag.
 
-A build needs at least two passes, unchanged auxiliary/generated-input fingerprints, no new discovered dependencies and no rerun request. TeX passes and bibliography generation can run for as long as needed. Cancel stops the active process tree. Short compiler/tool probes still have a deadline, and the six-pass convergence limit and 2 GiB process memory limit still apply.
+A build needs at least two passes, unchanged auxiliary/generated-input fingerprints, no new discovered dependencies and no rerun request. TeX passes and bibliography generation can run for as long as they keep working. Cancel stops the active process tree. Short compiler/tool probes still have a deadline, and the six-pass convergence limit and 2 GiB process memory limit still apply.
+
+A frozen TeX or bibliography process is ended after two minutes without work. Work is at least 0.1 seconds of CPU time in that period, or a file or pipe read or write, by any process in its tree, so a long document, a slow helper program or a silent calculation is never ended for being slow. Windows makes a few other system calls in a frozen process, and those are ignored. Time while the computer sleeps does not count, and neither does a period that cannot be measured. The build then fails with `compiler_stalled` and no PDF, so source and history stay unchanged. A bibliography tool reports `bibliography_tool_failed`.
+
+A TeX pass that froze before it wrote or changed any file in `.out` is started once more, at most once per build. The second run has exactly the same private input as the first, so the restart cannot change the result. This covers a freeze while the engine starts, seen once with MiKTeX 25.12. A freeze after output began is not retried: the auxiliary files are partial and the document itself may be the cause. Compiler output records a restart. An edit compiled from the settled files of the last build may also start again once after a freeze that wrote output, because it first returns to an empty output folder. A second freeze always ends the build.
 
 A typed text edit starts its candidate and private proof builds from the accepted build's `.out` files and hashed toolchain inputs. The first pass then plays the part of a second one. It is final only if it writes every one of those files again with the same bytes, leaves no other file behind, reads no dependency that was not already hashed, runs no bibliography tool and asks for no rerun. Otherwise the ordinary passes continue. If the old files break the edited source, or the edit no longer writes one of them, the build clears `.out` and starts again from empty state. The reuse needs the same project, main file, compiler, environment and arguments, and stays below 600 files and 16 MiB. Projects with a bibliography, ordinary previews and exports always start from empty state.
 
@@ -42,9 +46,9 @@ Eligibility means the result may enter the visual validation pipeline. Independe
 
 ## Process lifetime
 
-On Windows, CreateProcess receives a Job Object through PROC_THREAD_ATTRIBUTE_JOB_LIST before child code runs. Handle inheritance is restricted. The job has memory and kill-on-close limits; cancellation, timeout and parent completion terminate remaining descendants, then drain their output pipes. Failure to establish supervision fails the launch. There is no taskkill fallback.
+On Windows, CreateProcess receives a Job Object through PROC_THREAD_ATTRIBUTE_JOB_LIST before child code runs. Handle inheritance is restricted. The job has memory and kill-on-close limits; cancellation, timeout, a detected freeze and parent completion terminate remaining descendants, then drain their output pipes. Failure to establish supervision fails the launch. There is no taskkill fallback.
 
-Unix development/CI uses a separate process group and address-space limit. Actual Windows tests check quoted/Unicode argv, large output, cancellation, timeout and descendant heartbeat termination.
+Unix development/CI uses a separate process group and address-space limit. Freeze detection reads `/proc` there and is unavailable on Unix systems without it. Actual Windows tests check quoted/Unicode argv, large output, cancellation, timeout and descendant heartbeat termination.
 
 Implementation references:
 - https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-updateprocthreadattribute
