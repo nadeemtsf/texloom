@@ -1,5 +1,5 @@
 use crate::{
-    process::{self, CommandSpec},
+    process::{self, CommandSpec, STALL_LIMIT},
     scheduler::Cancellation,
     snapshot::{self, Fingerprint, Receipt},
 };
@@ -10,7 +10,7 @@ use std::{
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
     sync::Mutex,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 const MAX_PDF_BYTES: u64 = 60 * 1024 * 1024;
@@ -191,14 +191,23 @@ const MEMORY: usize = 2 * 1024 * 1024 * 1024;
 const MAX_PASSES: usize = 6;
 pub fn bibliography_search_path(root:&Path)->String { crate::bibliography::search_path(root) }
 pub fn build(request: Request<'_>, cancel: &Cancellation) -> Result<Outcome, String> {
-    build_inner(request, cancel, None, None)
+    build_inner(request, cancel, None, STALL_LIMIT, None)
+}
+/// Same build with a shorter freeze limit, so tests need not wait minutes.
+#[doc(hidden)]
+pub fn build_with_stall_limit(
+    request: Request<'_>,
+    cancel: &Cancellation,
+    limit: Duration,
+) -> Result<Outcome, String> {
+    build_inner(request, cancel, None, limit, None)
 }
 pub fn build_with_profiles(
     request: Request<'_>,
     cancel: &Cancellation,
     profiles: &CompilerProfiles,
 ) -> Result<Outcome, String> {
-    build_inner(request, cancel, Some(profiles), None)
+    build_inner(request, cancel, Some(profiles), STALL_LIMIT, None)
 }
 /// Development observer for a future provisional view. Ordinary builds do
 /// not read the first PDF and retain the existing final-result contract.
@@ -208,12 +217,13 @@ pub fn build_with_preview(
     profiles: Option<&CompilerProfiles>,
     preview: &mut dyn FnMut(UnverifiedPreview),
 ) -> Result<Outcome, String> {
-    build_inner(request, cancel, profiles, Some(preview))
+    build_inner(request, cancel, profiles, STALL_LIMIT, Some(preview))
 }
 fn build_inner(
     request: Request<'_>,
     cancel: &Cancellation,
     profiles: Option<&CompilerProfiles>,
+    stall_limit: Duration,
     mut preview: Option<&mut dyn FnMut(UnverifiedPreview)>,
 ) -> Result<Outcome, String> {
     let started = Instant::now();
@@ -271,6 +281,7 @@ fn build_inner(
                 directory: &receipt.directory,
                 env: &environment,
                 timeout: Some(Duration::from_secs(10)),
+                stall: None,
                 memory_bytes: MEMORY,
             },
             cancel,
@@ -330,24 +341,27 @@ fn build_inner(
     let mut bibliography_disabled = false;
     let mut bibliography_errors = Vec::new();
     let mut matched_runtime_after_source_error = false;
+    let mut restarted = false;
+    let mut stalled = false;
     for pass in 1..=MAX_PASSES {
         cancel.check()?;
         let verify_started = Instant::now();
         receipt.verify()?;
         timings.verify_seconds += verify_started.elapsed().as_secs_f64();
         let engine_started = Instant::now();
-        let output = process::run(
+        let output = run_pass(
             &CommandSpec {
                 program: &receipt.invocation,
                 args: &args,
                 directory: &receipt.directory,
                 env: &environment,
                 timeout: None,
+                stall: Some(stall_limit),
                 memory_bytes: MEMORY,
             },
             cancel,
-        )
-        .map_err(|e| format!("Compiler process failed: {e}"))?;
+            &mut restarted,
+        )?;
         let pass_seconds = engine_started.elapsed().as_secs_f64();
         timings.engine_seconds += pass_seconds;
         if pass == 1 {
@@ -371,6 +385,7 @@ fn build_inner(
         truncated |= output.truncated;
         diagnostics = parse_diagnostics(&output.text, request.sources);
         if !output.success {
+            stalled = output.stalled;
             // An attributed TeX error can confirm an existing identity. Only a
             // successful, eligible build can add a new compiler profile.
             matched_runtime_after_source_error = timings.version_reused
@@ -454,6 +469,17 @@ fn build_inner(
         ));
     }
     diagnostics.extend(bibliography_errors);
+    if stalled {
+        // First, because it explains any incomplete output that follows.
+        diagnostics.insert(0, Diagnostic::new(
+            "compiler_stalled",
+            Severity::Error,
+            format!(
+                "{} stopped responding, so Texloom ended it. Your source was not changed. Try again.",
+                request.engine
+            ),
+        ));
+    }
     if truncated {
         diagnostics.push(Diagnostic::new(
             "log_truncated",
@@ -499,6 +525,49 @@ fn build_inner(
         converged,
         timings,
     })
+}
+/// Run one TeX pass. A process that freezes before it writes any file is
+/// started once more per build: the second run sees exactly the same input as
+/// the first. After a later freeze the output folder holds partial files, and
+/// the document itself may be the cause, so that build ends instead.
+fn run_pass(
+    spec: &CommandSpec<'_>,
+    cancel: &Cancellation,
+    restarted: &mut bool,
+) -> Result<process::Output, String> {
+    let run = || process::run(spec, cancel).map_err(|e| format!("Compiler process failed: {e}"));
+    let out = spec.directory.join(".out");
+    let before = output_files(&out)?;
+    let first = run()?;
+    if !first.stalled || *restarted || output_files(&out)? != before {
+        return Ok(first);
+    }
+    *restarted = true;
+    let mut second = run()?;
+    second.text = format!(
+        "{}\n[Texloom: the compiler stopped responding while starting, so it was started again.]\n{}",
+        first.text, second.text
+    );
+    second.truncated |= first.truncated;
+    Ok(second)
+}
+/// Size and modification time of everything in the output folder.
+fn output_files(root: &Path) -> Result<BTreeMap<PathBuf, (u64, SystemTime)>, String> {
+    let mut files = BTreeMap::new();
+    let mut directories = vec![root.to_path_buf()];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(directory).map_err(|e| e.to_string())? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            // Reads the file itself. Directory listings can lag behind on Windows.
+            let metadata = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+            if metadata.is_dir() {
+                directories.push(path);
+            } else {
+                files.insert(path, (metadata.len(), metadata.modified().map_err(|e| e.to_string())?));
+            }
+        }
+    }
+    Ok(files)
 }
 fn read_completed_pdf(path: &Path) -> Result<Vec<u8>, String> {
     let file = fs::File::open(path).map_err(|error| error.to_string())?;
@@ -821,6 +890,7 @@ mod tests {
             success: false,
             cancelled: false,
             timed_out: false,
+            stalled: false,
             truncated: false,
             text: "unrecognized initialization failure".repeat(1000),
         };

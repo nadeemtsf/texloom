@@ -79,6 +79,7 @@ pub(super) fn run(command: Command, cancel: &Cancellation) -> Result<String> {
             directory: &directory,
             env: &environment,
             timeout: Some(Duration::from_secs(10)),
+            stall: None,
             memory_bytes: 2 * 1024 * 1024 * 1024,
         },
         cancel,
@@ -390,6 +391,7 @@ mod tests {
             let output = process::Output {
                 success,
                 timed_out,
+                stalled: false,
                 truncated,
                 cancelled,
                 text: text.into(),

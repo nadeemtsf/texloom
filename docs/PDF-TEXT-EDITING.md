@@ -87,7 +87,7 @@ With Auto compile off, use Compile or Save to apply the structural draft. An uns
 
 Use **Layout controls** to change an existing first-line indentation or paragraph gap assignment, a vertical gap, or the extra space at a supported explicit line break. Ctrl-click in the PDF to locate the LaTeX command in an included file. A parameter on the source cursor's line is selected when it is the only option on that line. When several commands share a line or the selection spans a mixed range, choose the exact parameter. Indentation and paragraph-gap assignments affect their existing TeX scope.
 
-Explicit line breaks keep their existing unit. A plain break without a length, an inherited default, a computed length or a table-row break requires source editing. Texloom compiles the change before adding one Undo step. If protected rendered content changes or the new value has no visible effect, the controls stay open so you can try another value.
+Explicit line breaks keep their existing unit. A plain break without a length, an inherited default, a computed length or a table-row break requires source editing. Texloom compiles the change before adding one Undo step. Close the window to cancel a change that is still compiling. If protected rendered content changes or the new value has no visible effect, the controls stay open so you can try another value.
 
 ## Undo and Redo
 
