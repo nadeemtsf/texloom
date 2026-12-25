@@ -90,6 +90,19 @@ Risks to verify include PDF text-position caching, line breaks around PDF litera
 
 ## 5. Selection and interaction rules
 
+Text inside command arguments, table cells and links is projected as
+fragments, separate from whole passages. The core reads the project's own
+command definitions and offers only arguments that are typeset as text. The
+frontend matches each fragment to part of a PDF line, using its source
+neighbors when the same words repeat. This match is a proposal. The private
+probe marks the exact source range, and the native gate requires one rendered
+occurrence at the clicked position with matching glyphs and graphics on the
+rest of the page. The probe restores TeX's italic correction around its
+marker. It also lets microtype read the first letter after `\item`, so the
+letter still hangs into the margin as it does in the document. xdvipdfmx rounds text positions again after a marker, so XeLaTeX
+probes may differ in faint edge pixels of glyphs whose text and position
+already match. All other pixels must be equal.
+
 Pictures use page-space rectangles from the compiled build. The command index
 and paint order suggest a match. To approve a picture change, the native
 verifier replans against the exact source and typesets a same-size blank in

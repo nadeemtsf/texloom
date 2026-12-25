@@ -38,6 +38,7 @@ function centeredRow(view, anchor) {
     const delta = y - (line.y + line.height / 2);
     if (Math.abs(delta) > line.height * 0.7) continue;
     if (match) return null;
+    if (view.inlineIndex.segments?.has(line)) return null;
     const item = view.inlineIndex.byLine.get(line);
     if (!plain(item?.entry) || !plainRow(item.row) || item.row.line.page !== number) return null;
     match = { entry: item.entry, offset: item.row.start, delta };

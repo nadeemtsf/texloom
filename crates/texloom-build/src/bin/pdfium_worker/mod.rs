@@ -225,6 +225,7 @@ fn inspect(request: &Request, prefix: &Path) -> Result<Value> {
             api.FPDFText_ClosePage,
         )?;
         let record_start = records.len();
+        let mut character_objects = Vec::new();
         let mut text_objects = Vec::new();
         let mut selected_objects = Vec::new();
         let mut underline_marks = BTreeMap::new();
@@ -252,6 +253,9 @@ fn inspect(request: &Request, prefix: &Path) -> Result<Value> {
             let [left, bottom, right, top] = character_box(&api, text.raw, i)?;
             check(records.len() < 50_000, "Document exceeds glyph budget")?;
             if !requested_rules.is_empty() { underline_characters.push(i); }
+            if request.target_marker.is_some() {
+                character_objects.push(unsafe { (api.FPDFText_GetTextObject)(text.raw, i) } as usize);
+            }
             records.push(json!({"text":value.to_string(),"page":local_page,"x":left,"y":height-top,"width":right-left,"height":top-bottom}));
         }
         let objects = bounded(unsafe { (api.FPDFPage_CountObjects)(page.raw) }, 10_000)?;
@@ -260,8 +264,8 @@ fn inspect(request: &Request, prefix: &Path) -> Result<Value> {
             check(!object.is_null(), "Missing page object")?;
             let kind = unsafe { (api.FPDFPageObj_GetType)(object) };
             check(
-                (1..=4).contains(&kind)||(kind==5&&request.target_marker.is_none()),
-                "Form XObjects or unknown paint require an inspection adapter",
+                (1..=5).contains(&kind),
+                "Unknown paint requires an inspection adapter",
             )?;
             let marks = if let Some(name) = &request.target_marker {
                 target::marked(&api, object, name, &requested_rules, index, &mut instances)?
@@ -336,7 +340,10 @@ fn inspect(request: &Request, prefix: &Path) -> Result<Value> {
             if request.page_window.is_some() && selected_objects.is_empty() {
                 for record in &mut records[record_start..]{record["target"]=json!(false);}
             }else{
-                target_glyphs+=target::attribute(&mut records[record_start..],&text_objects,height)?;
+                // An included page, such as a letterhead, keeps its text in a
+                // form. It can never be the target, only its neighbor.
+                let nested = target::form_characters(&api, page.raw, objects, &character_objects)?;
+                target_glyphs+=target::attribute(&mut records[record_start..],&text_objects,&nested,height)?;
             }
         }
         // Predict the requested drawing with the inspector's own object API,
@@ -426,7 +433,7 @@ fn inspect(request: &Request, prefix: &Path) -> Result<Value> {
         "librarySha256":api::DLL_SHA256,"pdfSha256":request.pdf_sha256,
             "pages":pages,"records":records,"graphics":graphics,"rasters":rasters,
             "target":request.target_marker.as_ref().map(|name|json!({"marker":name,"instances":instances.len(),"glyphs":target_glyphs})),"translation":request.target_translation,
-            "limitations":["Experimental Windows worker; broader marker attribution, UserUnit and native commit binding need acceptance.","Forms and nonzero page origins/rotation are refused."]});
+            "limitations":["Experimental Windows worker; broader marker attribution, UserUnit and native commit binding need acceptance.","A form is one protected graphic; nonzero page origins/rotation are refused."]});
     if request.page_window.is_some(){evidence["window"]=json!({"start":start,"total":page_count});}
     if request.page_window.is_some() && start == 0 {
         // Other edit policies can still work when a bookmark is unsupported.

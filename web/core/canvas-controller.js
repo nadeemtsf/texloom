@@ -1,5 +1,6 @@
 import {intersects,normalizedRectangle} from './geometry.js';
 import {performanceOutcome} from './performance-diagnostics.js';
+import {inlineLineItems} from './inline-fragments.js';
 import {measuredCaretStops} from './inline-text.js';
 
 /** DOM gestures are isolated from source edits and compilation. */
@@ -91,8 +92,8 @@ export class CanvasController {
       view.pagePainted=page=>{
         if(this.binding!==binding)return;
         for(const line of page.lines){
-          const mapped=view.inlineIndex?.byLine.get(line);
-          if(mapped&&!mapped.row.clusters)mapped.row.stops=measuredCaretStops(mapped.row.line,measure);
+          for(const {row} of inlineLineItems(view.inlineIndex,line))
+            if(!row.clusters)row.stops=measuredCaretStops(row.line,measure);
         }
         this.bindPage(view,page);
         this.restoreInlineRangePage?.(view,page);

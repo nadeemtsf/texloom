@@ -1,4 +1,5 @@
 import {buildPlainProjection} from './inline-plain-source.js';
+import {bindFragments} from './inline-fragments.js';
 import {bidiNumberSpans,bindBidiGlyphLayout,measureBidiOrders,normalizedDisplay,rtlAdvances} from './bidi-geometry.js';
 
 // Map the text that TeX actually painted to UTF-16 positions in the native
@@ -7,6 +8,8 @@ const space = character => character === ' ' || character === '\t' || character 
 const whitespace = character => space(character) || character === '\n';
 const ligatures = {'ﬀ':'ff','ﬁ':'fi','ﬂ':'fl','ﬃ':'ffi','ﬄ':'ffl'};
 const quotes = {'’':"'", '‘':'`'};
+// Calibri and similar fonts paint an ordinary hyphen as one of these.
+const hyphen = /^[-\u2010\u2011]$/u;
 
 const graphemeSegmenter=new Intl.Segmenter(undefined,{granularity:'grapheme'});
 const wordSegmenter=new Intl.Segmenter(undefined,{granularity:'word'});
@@ -43,7 +46,7 @@ const canonicalSpelling=text=>text.normalize('NFC');
 
 // Compare canonical spelling at grapheme boundaries and carry the authored
 // UTF-16 positions through normalization in both directions.
-function canonicalProjection(raw,normalize=canonicalSpelling){
+export function canonicalProjection(raw,normalize=canonicalSpelling){
   const text=normalize(raw);
   if(text===raw)return {text};
   const toRaw=[0],fromRaw=[0];
@@ -59,7 +62,7 @@ function canonicalProjection(raw,normalize=canonicalSpelling){
   return {text,toRaw,fromRaw};
 }
 
-function initialKey(text) {
+export function initialKey(text) {
   const first = (text ?? '').trimStart()[0];
   return (ligatures[first] || quotes[first] || first)?.[0];
 }
@@ -77,7 +80,21 @@ export function sourceReader(source) {
   return (start,end)=>source.slice(raw(start),raw(end));
 }
 
-const displayProjection=text=>canonicalProjection(text,normalizedDisplay);
+export const displayProjection=text=>canonicalProjection(text,normalizedDisplay);
+
+/** Match one rendered character. Return the next source offset, or -1. */
+export function characterEnd(visible,column,text,index){
+  const char=visible[column],literal=ligatures[char]||char;
+  if(space(char)){
+    // PDF.js sometimes splits a word at a font change. The geometry
+    // groups the runs with a synthetic space; it has no source offset.
+    while(space(text[index]))index++;
+    return index;
+  }
+  if(text.startsWith(literal,index))return index+literal.length;
+  if(quotes[char]&&text[index]===quotes[char]||hyphen.test(char)&&hyphen.test(text[index]||''))return index+1;
+  return -1;
+}
 
 export function inlineRows(lines,text,first=0){
   return matchRows(lines,lines.map(line=>displayProjection(line.text||'')),canonicalProjection(text),first);
@@ -94,16 +111,9 @@ function matchRows(lines,rendered,source,first,title=null){
     while (whitespace(text[index])) index++;
     const start = index, offsets = [start];
     for (let col = 0; col < visible.length; col++) {
-      const char = visible[col], literal = ligatures[char] || char;
-      if (space(char)) {
-        // PDF.js sometimes splits a word at a font change. The geometry
-        // groups the runs with a synthetic space; it has no source offset.
-        while (space(text[index])) index++;
-      } else if (quotes[char] && text[index] === quotes[char]) {
-        index++;
-      } else if (text.startsWith(literal,index)) {
-        index += literal.length;
-      } else if (!(char === '-' && col === visible.length-1 && n+1 < lines.length
+      const next = characterEnd(visible,col,text,index);
+      if (next >= 0) index = next;
+      else if (!(hyphen.test(visible[col]) && col === visible.length-1 && n+1 < lines.length
         && /\p{L}/u.test(text[index] || ' '))) return null;
       offsets.push(index);
     }
@@ -113,7 +123,7 @@ function matchRows(lines,rendered,source,first,title=null){
     let next = index;
     while (whitespace(text[next])) next++;
     if (next === text.length) return rows;
-    if (next === index && !line.text.endsWith('-')) return null;
+    if (next === index && !hyphen.test(line.text.at(-1))) return null;
   }
   return null;
 }
@@ -219,6 +229,7 @@ function directionalCandidates(view, groups, markedHebrew = false) {
   }
   const sourcesByBag=new Map(),seenSources=new Set();
   for(const [order,{file,primary,paragraphs}] of groups.entries()){
+    if(primary.fragment)continue;
     for(const flow of paragraphs.length?paragraphs:[primary]){
       if(flow.text.length>320||!hasRtlScript(flow.text)||/[\r\n\t]/u.test(flow.text))continue;
       const key=keyFor(flow.text);
@@ -424,6 +435,8 @@ export function bindBidiPage(index,sources,document,candidates,glyphs,pageLines)
 
 export function buildInlineIndex(view, groups, sources, measure=null) {
   const byLine = new Map(), bySource = new Map(), entries=[];
+  const fragments=groups.filter(group=>group.primary.fragment);
+  if(fragments.length)groups=groups.filter(group=>!group.primary.fragment);
   const lines = (view.pages || []).flatMap(page=>
     ('inlineReason' in page?page.inlineReason:page.selectionReason)?[]:page.lines);
   const rendered=lines.map(line=>displayProjection(line.text||''));
@@ -579,7 +592,9 @@ export function buildInlineIndex(view, groups, sources, measure=null) {
       byLine.set(row.line.originalLine||row.line,{entry,row});
     }
   }
-  return {byLine,bySource,entries,sourceSlices:slices};
+  const index={byLine,bySource,entries,segments:new Map(),sourceSlices:slices};
+  if(fragments.length)bindFragments(index,fragments,lines,rendered,sources,measure);
+  return index;
 }
 
 export function findInlineFlow(view,policy) {
@@ -622,6 +637,7 @@ export function findSplitBullet(view, policy) {
 }
 
 export function measuredCaretStops(line,measure) {
+  if(line.segment)return measuredCaretStops(line.originalLine,measure).slice(line.segment[0],line.segment[1]+1);
   if(line.prefixLength)return measuredCaretStops(line.originalLine,measure).slice(line.prefixLength);
   // Use the individual PDF font and width of each run, including mixed style.
   const stops=[],rtl=isRTLLine(line);

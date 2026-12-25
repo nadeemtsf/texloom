@@ -448,6 +448,7 @@ fn prepare_text_probe(request: &ObjectEditRequest, marked: String) -> Result<BTr
     let mut sources = request.sources.clone();
     sources.insert(request.file.clone(), marked);
     let main = texloom_core::ensure_objects_package(&sources[&request.main])?;
+    let main = texloom_core::inline_flow::add_item_probe_support(&main)?;
     sources.insert(request.main.clone(), main);
     prepare_object_style(&mut sources)?;
     Ok(sources)
@@ -484,6 +485,10 @@ pub struct InlineRangeView {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "typegen", ts(optional))]
     pub numbered_tail: Option<bool>,
+    /// Part of a line: a command argument, table cell or link label.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "typegen", ts(optional))]
+    pub fragment: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -517,6 +522,7 @@ fn inline_range(source:&str, editor:&EditorProjection, flow:texloom_core::inline
         expected: source[flow.range].to_owned(),
         text: flow.text,
         partial_start: flow.partial_start.then_some(true),
+        fragment: flow.fragment.then_some(true),
         literal_text,
         generated_anchors: (!generated_anchors.is_empty()).then_some(generated_anchors),
         numbered_heading: flow.heading.map(|heading| heading.numbered),
@@ -527,19 +533,37 @@ fn inline_range(source:&str, editor:&EditorProjection, flow:texloom_core::inline
     })
 }
 
-pub fn project_inline_flows(request:&InlineProjectRequest) -> Result<Vec<InlineFlowView>> {
+type ProjectScan = for<'a> fn(&'a BTreeMap<String, String>, &str) -> Vec<(&'a str, texloom_core::inline_flow::InlineFlow)>;
+
+fn project_views(request: &InlineProjectRequest, scan: ProjectScan) -> Result<Vec<InlineFlowView>> {
     if request.sources.len()>MAX_FILES || request.sources.values().any(|source|source.len()>4_000_000) {
         return Err("The source project exceeds the inline editing budget".into());
     }
     relative(&request.main)?;
     let mut editors=BTreeMap::new();
-    texloom_core::inline_flow::project_inline_flows(&request.sources,&request.main).into_iter().map(|(file,flow)|{
+    scan(&request.sources,&request.main).into_iter().map(|(file,flow)|{
         let source=&request.sources[file];
         let editor=editors.entry(file).or_insert_with(||EditorProjection::new(source));
         let paragraphs=texloom_core::inline_flow::inline_paragraphs(source,&flow).into_iter()
             .map(|part|inline_range(source,editor,part)).collect::<Result<_>>()?;
         Ok(InlineFlowView {file:file.into(),paragraphs,primary:inline_range(source,editor,flow)?})
     }).collect()
+}
+
+pub fn project_inline_flows(request: &InlineProjectRequest) -> Result<Vec<InlineFlowView>> {
+    project_views(request, texloom_core::inline_flow::project_inline_flows)
+}
+
+/// Whole passages, followed by the text inside commands and table cells.
+pub fn project_editable_text(request: &InlineProjectRequest) -> Result<Vec<InlineFlowView>> {
+    let mut flows = project_inline_flows(request)?;
+    flows.extend(project_inline_fragments(request)?);
+    Ok(flows)
+}
+
+/// Text that whole passages leave out, in source order.
+pub fn project_inline_fragments(request: &InlineProjectRequest) -> Result<Vec<InlineFlowView>> {
+    project_views(request, texloom_core::inline_flow::project_inline_fragments)
 }
 
 #[cfg(test)]
@@ -555,7 +579,14 @@ fn mark_inline_flow(
     range: std::ops::Range<usize>,
     heading: Option<texloom_core::inline_flow::InlineHeading>,
     list_item: bool,
+    fragment: bool,
 ) -> Result<BTreeMap<String, String>> {
+    if fragment {
+        let mut sources = prepare_text_probe(request, texloom_core::inline_flow::mark_fragment_probe(source, range, &request.id)?)?;
+        let main = texloom_core::inline_flow::add_fragment_probe_support(&sources[&request.main])?;
+        sources.insert(request.main.clone(), main);
+        return Ok(sources);
+    }
     if let Some(heading) = heading {
         // A marker inside the title can change kerning or stretch the number-to-title gap.
         let marked = texloom_core::inline_flow::mark_heading_probe(source, heading, range.end, &request.id)?;
@@ -611,6 +642,7 @@ pub(super) fn plan_direct_text_with_session(
     let mut displacement = None;
     let mut heading = None;
     let mut list_item = false;
+    let mut fragment = false;
     let mut underline = None;
     let mut retained_rules = 0;
     let mut exact_range_crosses_line_boundary = false;
@@ -678,7 +710,7 @@ pub(super) fn plan_direct_text_with_session(
                 return Err("The joined text does not match the requested edit.".into());
             }
             list_item = true;
-            let before = mark_inline_flow(request, source, range, None, list_item)?;
+            let before = mark_inline_flow(request, source, range, None, list_item, false)?;
             (updated, new_range, Some(before))
         }
         "delete_plain_range" | "replace_plain_range" | "split_plain_paragraph" if request.plain && request.literal_edits.is_none()
@@ -749,7 +781,7 @@ pub(super) fn plan_direct_text_with_session(
                 delete_markers = Some([format!("Texloom_{first_marker}"), format!("Texloom_{last_marker}")]);
                 probe
             } else {
-                mark_inline_flow(request, source, edit.before, None, false)?
+                mark_inline_flow(request, source, edit.before, None, false, false)?
             };
             (edit.source, edit.after, Some(before))
         }
@@ -787,7 +819,7 @@ pub(super) fn plan_direct_text_with_session(
                 updated,
                 body,
                 Some(mark_inline_flow(
-                    request, source, range, heading, list_item,
+                    request, source, range, heading, list_item, false,
                 )?),
             )
         }
@@ -807,7 +839,12 @@ pub(super) fn plan_direct_text_with_session(
                 .find_map(|(_,flow)| {
                     if flow.range==range {Some(flow)}
                     else {texloom_core::inline_flow::inline_paragraph_range(source,&flow,range.clone())}
-                }).ok_or("Select a current inline text flow with a unique project file")?;
+                })
+                .or_else(|| texloom_core::inline_flow::project_inline_fragments(&request.sources, &request.main)
+                    .into_iter()
+                    .find(|(file, flow)| *file == request.file && flow.range == range)
+                    .map(|(_, flow)| flow))
+                .ok_or("Select a current inline text flow with a unique project file")?;
             let flow = if request.inline_origin.as_ref().is_some_and(|origin| origin.literal_punctuation == Some(true)) {
                 texloom_core::inline_flow::literal_inline_flow(source, &flow)
                     .ok_or("The selected literal punctuation changed. Select it again.")?
@@ -847,6 +884,11 @@ pub(super) fn plan_direct_text_with_session(
             };
             heading = flow.heading;
             list_item = flow.list_item;
+            // titlesec can draw a rule with the title. Mark only the title text
+            // there so the rule remains outside the edited passage.
+            let decorated = heading.is_some() && request.inline_format.is_none()
+                && texloom_core::uses_package(document, "titlesec");
+            fragment = flow.fragment || decorated;
             let current_rule = underline.as_ref().and_then(|(rule, _)| (!rule.added).then_some(&rule.range));
             let before_rules = texloom_core::inline_flow::inline_underline_ranges(source, range.clone())?;
             let after_rules = texloom_core::inline_flow::inline_underline_ranges(&updated, new_range.clone())?;
@@ -858,7 +900,7 @@ pub(super) fn plan_direct_text_with_session(
             let before = if retained_rules > 0 || underline.is_some() {
                 mark_underline_flow(request, source, range, current_rule.cloned(), list_item)?
             } else {
-                mark_inline_flow(request, source, range, heading, list_item)?
+                mark_inline_flow(request, source, range, heading, list_item, fragment)?
             };
             (updated, new_range, Some(before))
         }
@@ -956,7 +998,7 @@ pub(super) fn plan_direct_text_with_session(
         {
             None
         } else {
-            Some(mark_inline_flow(request, &updated, range.clone(), heading, list_item)?)
+            Some(mark_inline_flow(request, &updated, range.clone(), heading, list_item, fragment)?)
         }
     } else {
         Some(mark_text_range(request, &updated, range.clone())?)

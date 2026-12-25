@@ -26,7 +26,7 @@ function neighboringBoundary(length,boundaries,offset,step){
 
 function adjacent(a,b,read) {
   return a.file===b.file && a.expected_source===b.expected_source && a.end<=b.start
-    && !a.listItem && !b.listItem && !a.rows[0].line.originalLine && !b.rows[0].line.originalLine
+    && !a.listItem && !b.listItem && !a.fragment && !b.fragment && !a.rows[0].line.originalLine && !b.rows[0].line.originalLine
     && paragraphGap.test(read(a.end,b.start));
 }
 
@@ -196,7 +196,7 @@ export function inlineRangeParts(index, anchor, head) {
 // Build source boundaries for plain PDF prose, including the single space
 // TeX displays for indentation or a physical source line break.
 function literalParagraphs(entry){
-  if(entry.listItem||entry.rows[0]?.line.originalLine)return null;
+  if(entry.listItem||entry.fragment||entry.rows[0]?.line.originalLine)return null;
   const {text,content,start}=entry;
   const cached=plainProjections.get(entry);
   if(cached?.text===text&&cached.content===content&&cached.start===start&&cached.literalPunctuation===entry.literalPunctuation)return cached.paragraphs;
@@ -370,7 +370,7 @@ export function exactPdfParagraphSplit(index,file,firstStart,secondStart,firstTe
 export function sourceCaretForPdfPoint(point){
   const {entry,offset}=point;
   if(!isMappedBoundary(entry,offset))return null;
-  const ordinary=!entry.listItem&&entry.headingAfter===undefined;
+  const ordinary=!entry.listItem&&!entry.fragment&&entry.headingAfter===undefined;
   const paragraphs=ordinary?literalParagraphs(entry):buildPlainProjection(entry);
   if(!paragraphs&&ordinary&&entry.generatedAnchors?.length&&!entry.rows[0]?.line.originalLine){
     const position=literalParagraphSourceOffset(entry,offset);
@@ -382,7 +382,8 @@ export function sourceCaretForPdfPoint(point){
     if(position!==undefined)return {file:entry.file,position};
     remaining-=text.length+1;
   }
-  return null;
+  // SyncTeX can point at the command definition instead of this argument.
+  return entry.fragment?{file:entry.file,position:entry.start}:null;
 }
 
 /** A generated value can link to its use site after SyncTeX confirms its line. */

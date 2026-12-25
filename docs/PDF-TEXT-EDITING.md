@@ -59,6 +59,12 @@ Character edits that fit on a mapped line display a draft at the compiled baseli
 
 Supported text can contain LaTeX nonbreaking spaces such as `256~MiB`, explicit punctuation commands, and ordinary TeX shorthand for dashes and paired quotation marks. Texloom matches the punctuation printed by the project's font. Editing a nearby word preserves the original TeX spelling.
 
+### Text inside commands, tables and links
+
+Résumé and letterhead templates often pass their text to custom commands such as `\resumeItem{...}`. Texloom reads the command definitions in the project's `.tex`, `.sty` and `.cls` files and offers each argument that the command prints. Table cells, link labels, title fields, centered lines and text beside math use the same path. Click one of these pieces to type in it. Several pieces can share one PDF line, and each keeps its own source range.
+
+An edit replaces only the selected argument. Texloom compiles a private copy with that argument marked, checks that it is the text under the caret, and publishes the change when the surrounding text, graphics and links are unchanged. These pieces stay on one source line, so Enter is unavailable in them. Use the source editor to add an entry or a line. Math, generated text such as page numbers, and arguments that a command prints more than once remain read-only in the PDF.
+
 In **Type in PDF**, Ctrl-click rendered text to open its source location without changing the document. A uniquely mapped literal caret opens at its source column. For a supported local macro expansion, Texloom can open the command that produced it when SyncTeX confirms the source line for the displayed build. Repeated or unprojectable text such as cross-references uses the compiler-reported source line. If the lookup is ambiguous or resolves outside the opened project, the app leaves the editor where it was.
 
 Run the packaged Windows pointer, typing, join, Undo and Save regression with Node from the repository root. Supply the path to the executable in a complete portable build. Test documents and results go under `artifacts/native-pdf-typing/`.
@@ -66,6 +72,7 @@ Run the packaged Windows pointer, typing, join, Undo and Save regression with No
 ```powershell
 node scripts/check-native-pdf-typing.mjs "C:\path\to\Texloom.exe"
 node scripts/check-native-pdf-typing.mjs "C:\path\to\Texloom.exe" --long-project
+node scripts/check-native-pdf-typing.mjs "C:\path\to\Texloom.exe" --command-text
 ```
 
 The long-project test uses a generated LaTeX project with included files. To replay the same checks on a local copy of the Texloom report, pass `--full-report` followed by its private `main.tex` path.
@@ -79,7 +86,7 @@ A future incremental experiment should compare full and incremental PDFs and Syn
 - Inside ordinary prose, Enter replaces the selected text or splits at the caret. Texloom writes a blank LaTeX line and keeps the caret with the second paragraph, even when it flows onto the next PDF page.
 - At the end of ordinary prose or a supported heading, Enter opens a draft for the following paragraph. The source update keeps any heading short title and attached labels. The draft needs text to become a saved paragraph.
 - In an ordinary bullet, Enter splits the item or opens a new one at the end. Backspace at the start of an item and Delete at the end join ordinary neighboring bullets. Standard nested bullets can be edited within their own list. A reference label on the second item blocks a join. Enter at the end of the last plain numbered item adds the next number.
-- Ctrl+B, Ctrl+I and Ctrl+U apply supported character formatting. The source editor handles custom item labels, numbered-list renumbering, unsupported macros, tables and math. Published structural edits share the app's Undo history.
+- Ctrl+B, Ctrl+I and Ctrl+U apply supported character formatting. The source editor handles custom item labels, numbered-list renumbering, table structure and math. Published structural edits share the app's Undo history.
 
 With Auto compile off, use Compile or Save to apply the structural draft. An unsuccessful verification leaves the draft on the page and preserves the last verified PDF and source.
 

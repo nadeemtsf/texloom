@@ -384,3 +384,29 @@ fn append_uses_only_the_candidate_mark_to_bound_the_existing_prefix() {
         .unwrap_err()
         .contains("Missing appended text target"));
 }
+
+#[test]
+fn a_rounded_probe_allows_faint_glyph_edges_and_nothing_else() {
+    let mut plain = baseline();
+    for glyph in &mut plain.glyphs { glyph.target = false; }
+    let marked = baseline();
+    compare_rounded_inline_probe(&plain, &marked).unwrap();
+    let change = |x: usize, y: usize, value: u8| {
+        let mut changed = marked.clone();
+        let raster = &mut changed.rasters[0];
+        let offset = y * raster.stride + x * raster.channels;
+        raster.pixels[offset] = value;
+        compare_rounded_inline_probe(&plain, &changed)
+    };
+    // One pixel left of either glyph is a smoothed edge. Paper is not.
+    change(19, 21, 200).unwrap();
+    change(99, 21, 200).unwrap();
+    assert!(change(19, 21, 120).is_err(), "a dark change is new ink");
+    assert!(change(60, 80, 254).is_err(), "blank paper must stay equal");
+    let mut shifted = marked.clone();
+    shifted.glyphs[1].bounds.x += 0.05;
+    assert!(compare_rounded_inline_probe(&plain, &shifted).is_err());
+    let mut renamed = marked;
+    renamed.glyphs[0].text = "B".into();
+    assert!(compare_rounded_inline_probe(&plain, &renamed).is_err());
+}

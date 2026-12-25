@@ -64,6 +64,17 @@ function paragraphDraftText(element){
   return paragraphs.join('\n');
 }
 
+// innerText is empty while Home or another project hides the document. Read
+// a rendered copy then, or leaving the page would look like deleting the text.
+function visibleText(element) {
+  if(element.checkVisibility?.({visibilityProperty:true})!==false)return element.innerText;
+  const copy=element.cloneNode(true),{body}=element.ownerDocument;
+  copy.removeAttribute('id');copy.removeAttribute('contenteditable');copy.hidden=false;
+  copy.style.cssText='position:fixed;left:-100000px;display:block;white-space:pre-wrap;visibility:visible;opacity:0';
+  body.append(copy);
+  try{return copy.innerText}finally{copy.remove()}
+}
+
 // The browser owns the caret, IME, selection and keyboard editing. Keep each
 // logical break as an actual newline so Backspace can traverse styled spans.
 export class InlineSurface {
@@ -87,7 +98,7 @@ export class InlineSurface {
   }
   get value() {
     return (this.paragraphDeletion?paragraphDraftText(this.element):null)??
-      this.element.innerText.replace(/\r\n?/gu,'\n');
+      visibleText(this.element).replace(/\r\n?/gu,'\n');
   }
   get selection() {
     const node=this.element,selection=node.ownerDocument.getSelection();

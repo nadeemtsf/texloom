@@ -32,6 +32,7 @@ import draftRecoveryEnabled from './draft-recovery.json';
 import { validateSelectionProbe } from './core/selection-proof.js';
 import { bidiCaretAtX, bidiRangeEdge, moveBidiCaret } from './core/bidi-geometry.js';
 import { bindBidiPage, buildInlineIndex, findBidiCandidates, findInlineFlow, findSplitBullet, insertedAtInlineChange, isRTLLine, adjacentBulletJoin } from './core/inline-text.js';
+import { inlineLineItemAt, inlineLineItems } from './core/inline-fragments.js';
 import { InlineSurface, inlineSelectionMark } from './core/inline-surface.js';
 import {currentRangeCaret,exactPdfParagraph,exactPdfParagraphSplit,extendPlainParagraphDelete,generatedSourceUseAtRow,inlineRangeParts,literalPdfHistoryRange,moveRangeHead,moveRangeRow,moveRangeWord,planAdjacentPdfDelete,planPlainParagraphChange,planPlainParagraphDelete,rangePointAtRow,provenBidiCaret,reprojectRangePoint,restoreProvenBidiCaret,sourceCaretForPdfPoint,tailPdfParagraph} from './core/inline-range.js';
 import { createWorkspaceInvoke } from './core/workspace-protocol.js';
@@ -774,6 +775,11 @@ function scheduleCompile() {
     if ($('auto').checked && state.client === client && state.buildEpoch === epoch) compile('auto');
   }, 800);
 }
+// A refused PDF edit leaves the last compiled source and its PDF in place.
+function failureBanner(error, session) {
+  return message(error) + (session.compiled === session.revision ? ' The source was not changed.' :
+    ' Visual editing is paused until the current source compiles. Read text is still available.');
+}
 function showFailure(error) {
   if (error instanceof CommittedPresentationFailure || error instanceof CommitStatusUnknown) {
     $('banner').textContent = error.message; $('banner').classList.remove('hidden'); return;
@@ -784,7 +790,7 @@ function showFailure(error) {
   renderDiagnostics(error.diagnostics || []);
   setupHelp.update(error);
   if (error.log) $('log').textContent = error.log;
-  $('banner').textContent = message(error) + ' Visual editing is paused until the current source compiles. Read text is still available.';
+  $('banner').textContent = failureBanner(error, state);
   $('banner').classList.remove('hidden');
 }
 function renderDiagnostics(diagnostics) {
@@ -1957,7 +1963,7 @@ async function compilePreview(reason, selectionAbort) {
       const display = session.presentation;
       display.error = error;
       if (error.log) display.log = error.log;
-      display.banner = message(error) + ' Visual editing is paused until the current source compiles.';
+      display.banner = failureBanner(error, destination);
       display.bannerHidden = false;
     }
   } finally {
@@ -2507,7 +2513,7 @@ function hasCurrentPdfCaret() {
   if (!context || !inlineSessions.has(context) || context.composing || hasInlineDrafts()) return false;
   const { entry } = context, line = entry.rows[0].line;
   return state.revision === state.compiled && state.mode === 'inline' && state.sources[entry.file] === entry.expected_source &&
-    state.view?.inlineIndex?.byLine.get(line.originalLine || line)?.entry === entry;
+    inlineLineItems(state.view?.inlineIndex, line).some(item => item.entry === entry);
 }
 function canZoom() {
   return !!state.pdf && !!state.result && !!state.view?.zoomTo && !state.busy && !state.opening &&
@@ -2584,7 +2590,7 @@ async function revealPDFSource(line, page, x) {
     identity === sessionIdentity(state) && state.client === client && state.view === view &&
     state.file === file && document.activeElement === focus && !inlineEditContext?.composing && !hasInlineDrafts();
   try {
-    const mapped = view.inlineIndex?.byLine.get(line.originalLine || line);
+    const mapped = inlineLineItemAt(view.inlineIndex, line, x);
     const exact = mapped && !mapped.entry.repeatedText &&
       mapped.entry.expected_source === state.sources[mapped.entry.file];
     const point = exact && x >= mapped.row.line.x && rangePointAtRow(mapped.entry, mapped.row, x);
@@ -2929,11 +2935,11 @@ function closeInlineEdit(context) {
 
 function openInlineEdit(line, page, x, { extend = false, drag = false, word = false, verticalX = null } = {}) {
   if (!(fresh() || inlineTransaction && state.revision === state.compiled) || state.mode !== 'inline') return;
-  const index = state.view.inlineIndex, mapped = index?.byLine.get(line.originalLine || line);
+  const index = state.view.inlineIndex, mapped = inlineLineItemAt(index, line, x);
   if (!mapped) return toast(index?.error || 'This text is read-only in the PDF. Ctrl+click to find its source line.');
   const { entry, row } = mapped;
   if (!Number.isFinite(x)) return;
-  if (verticalX === null && row.line.originalLine && x < row.line.x) {
+  if (verticalX === null && !row.line.segment && row.line.originalLine && x < row.line.x) {
     if (row.line.prefixLength) return toast('This text is read-only in the PDF. Ctrl+click to find its source line.');
     return toast(entry.listItem
       ? 'Ctrl+click to find the list item in the source.'
@@ -3283,7 +3289,7 @@ function openInlineEdit(line, page, x, { extend = false, drag = false, word = fa
     const target = destination === page ? rows.reduce((nearest, row) => distance(row) < distance(nearest) ? row : nearest) : null;
     if (!surface.draftRows && fresh() && !hasInlineDrafts()) {
       if (!mappedPages.has(destination)) mappedPages.set(destination,
-        (destination.lines || []).map(line => index.byLine.get(line)).filter(Boolean));
+        (destination.lines || []).flatMap(line => inlineLineItems(index, line)));
       const neighbor = mappedPages.get(destination).reduce((nearest, hit) =>
         !nearest || distance(hit.row) < distance(nearest.row) ? hit : nearest, target ? { entry, row: target } : null);
       if (neighbor && (neighbor.entry !== entry || entry.multiPage)) {
@@ -3549,7 +3555,7 @@ function pickPdfPointerRange(line,page,x){
   }
   const {view,anchor,context}=attempt,index=view.inlineIndex;
   if(view.pages[page.number-1]!==page||!page.shell.isConnected)return;
-  const mapped=index.byLine.get(line.originalLine||line);
+  const mapped=inlineLineItemAt(index,line,x);
   const point=mapped&&Number.isFinite(x)&&x>=mapped.row.line.x&&!mapped.entry.repeatedText&&
     mapped.entry.expected_source===state.sources[mapped.entry.file]&&rangePointAtRow(mapped.entry,mapped.row,x);
   if(!point)return toast('Choose text that maps to a unique source passage.');
@@ -3727,8 +3733,8 @@ function updatePdfInputCommands(){
   for(const button of pdfFormatButtons)button.disabled=!canFormat;
   const canBreak=canChange&&ownsEditablePdfPassage(context)&&!inlineCutPending&&!inlinePastePending&&
     !context.pendingSplit&&!context.pendingJoin&&!context.pendingContinuation&&!!context.surface.selection;
-  pdfLineBreakButton.disabled=!canBreak||!context.entry.listItem&&hasInlineDrafts();
-  pdfParagraphBreakButton.disabled=!canBreak||context.pendingSoftBreak||hasInlineDrafts()||
+  pdfLineBreakButton.disabled=!canBreak||context.entry.fragment||!context.entry.listItem&&hasInlineDrafts();
+  pdfParagraphBreakButton.disabled=!canBreak||context.entry.fragment||context.pendingSoftBreak||hasInlineDrafts()||
     context.entry.listItem&&!context.entry.ordinaryBullet&&!context.entry.numberedTail;
   pdfInsertTabButton.disabled=!canInsertPdfTab(context)||inlineCutPending||inlinePastePending;
   pdfJoinButtons.forEach((button,index)=>{button.disabled=!clean||!planPdfBoundaryJoin(context,pdfJoinKeys[index])});
@@ -4090,6 +4096,7 @@ function applyPdfBreak(context,soft){
   if(!ownsEditablePdfPassage(context))return toast('Choose one current editable PDF passage.');
   if(context.pendingSplit||context.pendingJoin||context.pendingContinuation)
     return toast('Apply the pending structural edit before adding another break.');
+  if(context.entry.fragment)return toast('This text stays on one line. Add another line or entry in the source editor.');
   const {surface,entry}=context,selection=surface.selection;
   if(soft){
     if(!selection)return;
@@ -4580,7 +4587,7 @@ async function flushInlineEdit(context,format=null,{automatic=false,splitAt=null
   const line = (continuation ?? paragraphSplit ?? exact)?.line ?? entry.rows[0].line;
   const policy = {
     kind: 'inline-text', file: entry.file, page: entry.page,
-    line: line.prefixLength ? line : (line.originalLine || line), start: entry.start, text
+    line: line.prefixLength || line.segment ? line : (line.originalLine || line), start: entry.start, text
   };
   let content = format ? undefined : (exact?.joined ?? text);
   if (replacement) policy.exactReplacement = true;

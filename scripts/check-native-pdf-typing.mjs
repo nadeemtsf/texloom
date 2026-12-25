@@ -325,6 +325,57 @@ async function checkLineBoundaries(){
   assert.equal(await save(wrapFile),wrapSource.replace(prose,withoutSpace),'Backspace deletes the source space at a soft wrap');
   console.log('Passed line-start caret, row navigation, wrapped-line Backspace, paragraph join and Undo.');
 }
+/** Résumé-style commands: each argument is its own editable piece of a line. */
+async function checkCommandText(){
+  const source=String.raw`\documentclass{article}
+\usepackage[hidelinks]{hyperref}
+\pagestyle{empty}
+\newcommand{\entry}[3]{\begin{tabular*}{\textwidth}[t]{l@{\extracolsep{\fill}}r}
+  \textbf{#1} & #2 \\ \textit{#3} & \\ \end{tabular*}}
+\newcommand{\weblink}[2]{\href{#1}{\underline{#2}}}
+\begin{document}
+\begin{center}Phone 555 0100 $|$ \weblink{https://example.org}{Portfolio}\end{center}
+\noindent\entry{North University}{Autumn 2023}{Computing}
+
+\noindent\begin{tabular}{|l|r|}\hline Left cell & Right cell\\\hline\end{tabular}
+
+Keep this closing paragraph.
+\end{document}
+`;
+  const file=await setup(source,'Command text');
+  const edits=[
+    ['North University',0.98,' West','{North University}','{North University West}'],
+    ['Autumn 2023',0.98,'x','{Autumn 2023}','{Autumn 2023x}'],
+    ['Phone 555 0100 | Portfolio',0.98,'s','{Portfolio}','{Portfolios}'],
+    ['Right cell',0.98,'s','Right cell','Right cells'],
+  ];
+  let expected=source;
+  // Table cells can share one PDF line. Every target ends its line.
+  const lineEnding=label=>evaluate(`[...document.querySelectorAll('.line-hit')].map(hit=>hit.ariaLabel.slice(13))
+    .find(text=>text.endsWith(${JSON.stringify(label)}))`);
+  const tabWidth=()=>evaluate("document.querySelector('.project-tab:last-child').getBoundingClientRect().width");
+  for(const [label,at,text,from,to] of edits){
+    const line=await lineEnding(label);
+    assert.ok(line,'Missing PDF text '+label);
+    const width=await tabWidth();
+    await clickLine(line,at);await key('End',35);await type(text);
+    await until("!!document.querySelector('.project-tab [data-unsaved=\"true\"]')",'unsaved marker');
+    assert.equal(await tabWidth(),width,'The unsaved marker does not widen its tab');
+    await rendered(label+text);
+    expected=expected.replace(from,to);
+    assert.equal(await save(file),expected,'Only the clicked argument changes: '+label);
+  }
+  // Home hides the document. The caret's passage must survive a visit there.
+  for(const label of ['Keep this closing paragraph.','Computing']){
+    await clickLine(await lineEnding(label),0.5);
+    await button('home-tab');
+    await sleep(2500);
+    await button('editor-tab');
+    await rendered(label);
+    assert.equal(await save(file),expected,'Visiting Home keeps '+label);
+  }
+  console.log('Passed command arguments, table cells, links and Home without an edit.');
+}
 try{
   const target=await waitFor(async()=>{
     if(child.exitCode!==null)throw Error('Texloom exited before the test opened.');
@@ -344,11 +395,14 @@ try{
   await until('document.querySelector(".line-hit")!==null','example PDF');
   if(process.argv.includes('--line-boundaries')){
     await checkLineBoundaries();
+  }else if(process.argv.includes('--command-text')){
+    await checkCommandText();
   }else if(process.argv.includes('--long-project')||privateReport){
     await longProject(privateReport);
     await verifyPageReflow();
   }else{
   await checkLineBoundaries();
+  await checkCommandText();
   const sample=await readFile(join(repo,'resources','main.tex'),'utf8');
   const file=await setup(sample,'Macro signature');
   await evaluate(`window.caretTimes=[];document.addEventListener('pointerdown',()=>{window.pressTime=performance.now()},true);
