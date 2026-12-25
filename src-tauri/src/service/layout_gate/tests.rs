@@ -1162,6 +1162,10 @@ fn inline_caret_real_engine_workflow() {
             id, 0, planned.sources, &baseline.build_id, Some(typed_inline_flow(request)),
         ).unwrap();
         let result = f.backend.compile_document(id, 0, Some(&prepared.token), None, sequence).unwrap();
+        assert!(baseline.passes >= 2);
+        assert_eq!(result.passes, 1, "{engine}: the accepted auxiliary files already fit this edit");
+        assert!(f.backend.builds.lock().unwrap().values()
+            .filter(|build| build.sequence == result.job_id).all(|build| build.receipt.passes == 1));
         let committed = f.backend.document_commit(id, &prepared.token, &result.build_id).unwrap();
         assert_eq!(committed.sources, sources(&expected));
         assert_eq!(fs::read_to_string(&path).unwrap(), source);

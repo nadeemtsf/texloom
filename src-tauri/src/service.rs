@@ -374,20 +374,15 @@ impl Backend {
             }
         }
     }
-    pub fn compile(
-        &self,
-        request: CompileRequest,
-        lease: &texloom_build::scheduler::Lease,
-    ) -> Result<CompileResult> {
-        self.compile_inner(&request, lease, None)
-    }
     fn compile_inner(
         &self,
         request: &CompileRequest,
-        lease: &texloom_build::scheduler::Lease,
+        sequence: u64,
+        cancel: &texloom_build::scheduler::Cancellation,
+        settled: Option<&texloom_build::settled::Settled>,
         preview: Option<&mut dyn FnMut(&str, texloom_build::engine::UnverifiedPreview)>,
     ) -> Result<CompileResult> {
-        lease.cancel.check()?;
+        cancel.check()?;
         let root = self.project_root(&request.project_id)?;
         let main_source = request
             .sources
@@ -414,12 +409,12 @@ impl Backend {
                 engine: &engine,
             };
         let output = if let Some(observer) = preview {
-            texloom_build::engine::build_with_preview(build_request, &lease.cancel,
+            texloom_build::engine::build_with_preview(build_request, cancel,
                 Some(&self.compiler_profiles), &mut |value| observer(&engine, value))?
         } else {
-            texloom_build::engine::build_with_profiles(build_request, &lease.cancel, &self.compiler_profiles)?
+            texloom_build::engine::build_from_settled(build_request, cancel, &self.compiler_profiles, settled)?
         };
-        lease.cancel.check()?;
+        cancel.check()?;
         let mut objects = Vec::new();
         let mut ids = std::collections::HashSet::new();
         if output.ok {
@@ -449,7 +444,7 @@ impl Backend {
                     });
                 }
             }
-            lease.cancel.check()?;
+            cancel.check()?;
         }
         // Failed workspaces are removed on return. Bind their native
         // observations now, without publishing a build or retaining files.
@@ -459,9 +454,9 @@ impl Backend {
                 &output,
                 &engine,
                 request.sources.contains_key(OBJECT_STYLE_FILE),
-                &lease.cancel,
+                cancel,
             );
-            lease.cancel.check()?;
+            cancel.check()?;
         }
         if output.ok {
             self.builds.lock().map_err(fail)?.insert(
@@ -475,8 +470,8 @@ impl Backend {
                     eligible: output.eligible,
                     purpose: request.purpose.clone(),
                     receipt: output.receipt.clone(),
-                    cancel: lease.cancel.clone(),
-                    sequence: lease.id,
+                    cancel: cancel.clone(),
+                    sequence,
                     bytes: build_cache::directory_bytes(&output.receipt.directory)?,
                     inline_probe: Default::default(),
                 }),
@@ -496,7 +491,7 @@ impl Backend {
             verification_eligible: output.eligible,
             passes: output.receipt.passes,
             diagnostics: output.diagnostics,
-            job_id: lease.id,
+            job_id: sequence,
         })
     }
     pub fn cancel_compilation(&self, id: &str, sequence: u64, token: Option<&str>) {

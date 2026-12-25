@@ -8,5 +8,6 @@ pub mod persistence;
 pub mod process;
 pub mod recovery;
 pub mod scheduler;
+pub mod settled;
 pub mod snapshot;
 pub mod verification;

@@ -265,7 +265,21 @@ button:disabled{opacity:1;background:var(--disabled-control);color:var(--disable
 #controls-list fieldset:has(.table-editor){min-inline-size:0}
 #controls-dialog:has(.table-editor){width:min(960px,94vw)}
 
-#new-project-tab{padding-left:10px;border-bottom:2px solid currentColor;white-space:nowrap}
+/* A tab is one shape that holds its name and its close button. */
+.project-tab{gap:0;padding-inline-end:5px;border:1px solid var(--workspace-border);border-radius:6px;background:#fafbf6}
+.project-tab:hover{background:#e9efdf}
+.project-tab:has([aria-pressed="true"],[aria-current="page"]){
+  background:var(--selected-fill);box-shadow:inset 0 0 0 1px var(--selected-stroke);
+}
+.workspace-nav .project-tab button{border:0;background:transparent;box-shadow:none}
+.workspace-nav .project-tab .project-tab-close{
+  display:grid;place-items:center;min-width:0;width:22px;min-height:0;height:22px;padding:0;
+  border-radius:50%;font-size:15px;line-height:1;
+}
+.workspace-nav .project-tab .project-tab-close:hover{background:#253d3322}
+#new-project-tab{min-height:36px;padding-inline-start:10px;gap:6px;white-space:nowrap}
+#new-tab{flex-shrink:0;width:34px;padding:0;border-color:transparent;background:transparent;font-size:20px;line-height:1}
+#new-tab:hover:enabled{background:#e9efdf}
 #pdf-edit-menu{position:fixed;z-index:1000;max-height:100vh;max-width:100vw;overflow:auto;padding:4px;border:1px solid #9eaea6;border-radius:8px;background:Canvas;color:CanvasText;box-shadow:0 4px 12px #0002}
 #pdf-edit-menu button{display:flex;justify-content:space-between;gap:24px;width:100%;text-align:left;border:0;background:transparent;color:inherit}
 #pdf-edit-menu kbd{font:inherit;white-space:nowrap}

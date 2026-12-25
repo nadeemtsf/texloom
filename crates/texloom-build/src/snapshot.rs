@@ -312,10 +312,25 @@ impl Receipt {
         if r.inputs.len() > 600 {
             return Err("Snapshot exceeds 600 inputs".into());
         }
-        fs::create_dir_all(r.directory.join(".out")).map_err(fail)?;
-        for name in r.inputs.keys() {if let Some(parent)=Path::new(name).parent(){fs::create_dir_all(r.directory.join(".out").join(parent)).map_err(fail)?;}}
+        r.create_output_folders()?;
         r.verify()?;
         Ok(r)
+    }
+    fn create_output_folders(&self) -> Result<()> {
+        let output = self.directory.join(".out");
+        fs::create_dir_all(&output).map_err(fail)?;
+        for parent in self.inputs.keys().filter_map(|name| Path::new(name).parent()) {
+            fs::create_dir_all(output.join(parent)).map_err(fail)?;
+        }
+        Ok(())
+    }
+    /// Return an unfinished build to the state it had before its first run.
+    pub(crate) fn clear_outputs(&mut self) -> Result<()> {
+        fs::remove_dir_all(self.directory.join(".out")).map_err(fail)?;
+        self.toolchain_inputs.clear();
+        self.used_project_inputs.clear();
+        self.generated_inputs.clear();
+        self.create_output_folders()
     }
     fn write_input(&mut self, name: &str, bytes: &[u8]) -> Result<()> {
         let path = self.directory.join(relative(name)?);

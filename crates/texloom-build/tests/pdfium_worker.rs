@@ -65,6 +65,7 @@ fn run(path: &Path) -> process::Output {
             directory: path.parent().unwrap(),
             env: &BTreeMap::new(),
             timeout: Some(Duration::from_secs(10)),
+            stall: None,
             memory_bytes: 512 * 1024 * 1024,
         },
         &Cancellation::default(),
