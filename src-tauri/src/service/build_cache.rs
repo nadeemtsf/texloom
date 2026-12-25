@@ -237,10 +237,12 @@ impl Backend {
                     .collect::<std::collections::HashSet<_>>(),
                 Err(_) => return,
             };
+            // Builds of one edit finish in any order, and it still needs them all.
+            let job = builds.get(protected).map(|build| build.sequence);
             let mut candidates: Vec<_> = builds
                 .iter()
                 .filter(|(id, b)| {
-                    id.as_str() != protected && !pins.contains(*id) && Arc::strong_count(b) == 1
+                    Some(b.sequence) != job && !pins.contains(*id) && Arc::strong_count(b) == 1
                 })
                 .map(|(id, b)| (b.sequence, id.clone()))
                 .collect();
@@ -426,6 +428,32 @@ mod tests {
         b.close_document(&id).unwrap();
         assert!(b.pin_displayed_build(&id, "export").is_err());
         assert!(b.displayed.lock().unwrap().is_empty());
+        fs::remove_dir_all(temp).unwrap();
+    }
+    #[test]
+    fn finishing_one_build_of_an_edit_never_evicts_the_others() {
+        let (b, temp, _) = export_fixture();
+        b.build_root().unwrap();
+        let fixture = b.builds.lock().unwrap()["export"].clone();
+        let add = |id: String, sequence| {
+            let build = Arc::new(Build { sequence, ..(*fixture).clone() });
+            b.builds.lock().unwrap().insert(id, Arc::clone(&build));
+            build
+        };
+        // Enough displayed or borrowed builds to fill the cache on their own.
+        let borrowed: Vec<_> = (0..12).map(|index| add(format!("open-{index}"), 100 + index)).collect();
+        for id in ["edited", "before", "after"] {
+            drop(add(id.into(), 200));
+        }
+        for finished in ["edited", "after", "before"] {
+            b.prune_builds(finished);
+            let builds = b.builds.lock().unwrap();
+            assert!(["edited", "before", "after"].iter().all(|id| builds.contains_key(*id)));
+        }
+        drop(borrowed);
+        b.prune_builds("before");
+        assert_eq!(b.builds.lock().unwrap().len(), 12);
+        drop(b);
         fs::remove_dir_all(temp).unwrap();
     }
     #[test]

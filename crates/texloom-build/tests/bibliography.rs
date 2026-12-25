@@ -69,6 +69,7 @@ fn real_bibtex_and_biber_recipes_resolve_citations_and_seal_their_tools() {
                 }
                 if out.ok {
                     out.receipt.verify().unwrap();
+                    assert!(texloom_build::settled::Settled::capture(&out.receipt).is_none());
                 }
                 assert_eq!(fs::read_to_string(project.join("main.tex")).unwrap(), main);
                 assert_eq!(fs::read_to_string(project.join("refs.bib")).unwrap(), bib);

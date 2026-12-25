@@ -135,4 +135,4 @@ In **Type in PDF**, click **Edit** below the preview, right-click the preview or
 
 Use Ctrl+C, Ctrl+X, Ctrl+V or Delete for selections and Ctrl+B, Ctrl+I or Ctrl+U for formatting. Enter starts a paragraph or item, Shift+Enter inserts a line break and Tab inserts a tab where supported. At a paragraph boundary, Backspace joins with the previous paragraph and Delete joins with the next one. Ctrl+Shift+Enter opens the dialog to append a paragraph at the end of the document.
 
-Ctrl+T opens a new tab with the project launcher while keeping unsaved work in its original tab. Choose a project or create one. Ctrl+W dismisses the empty tab and returns to the previous project. On a project tab, Ctrl+W follows the usual close and save prompts. Ctrl+PageUp and Ctrl+PageDown switch open projects.
+Ctrl+T or the + button after the last tab opens a new tab with the project launcher while keeping unsaved work in its original tab. Choose a project or create one. Ctrl+W dismisses the empty tab and returns to the previous project. On a project tab, Ctrl+W follows the usual close and save prompts. Ctrl+PageUp and Ctrl+PageDown switch open projects.

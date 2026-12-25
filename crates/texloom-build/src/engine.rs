@@ -1,6 +1,7 @@
 use crate::{
     process::{self, CommandSpec, STALL_LIMIT},
     scheduler::Cancellation,
+    settled::Settled,
     snapshot::{self, Fingerprint, Receipt},
 };
 use serde::Serialize;
@@ -109,7 +110,7 @@ struct CompilerProfile {
     runtime: String,
 }
 
-fn probe_environment(environment: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+pub(crate) fn probe_environment(environment: &BTreeMap<String, String>) -> BTreeMap<String, String> {
     // Snapshot paths and the font helper policy affect compilation after the version probe.
     environment.iter()
         .filter(|(key, _)| {
@@ -179,7 +180,7 @@ fn stable_runtime_banner(line: &str) -> Option<String> {
     })
 }
 
-fn runtime_banner(directory: &Path) -> Option<String> {
+pub(crate) fn runtime_banner(directory: &Path) -> Option<String> {
     let path = directory.join(".out/preview.log");
     snapshot::check_plain(&path).ok()?;
     let mut reader = BufReader::new(fs::File::open(path).ok()?.take(4096));
@@ -191,23 +192,24 @@ const MEMORY: usize = 2 * 1024 * 1024 * 1024;
 const MAX_PASSES: usize = 6;
 pub fn bibliography_search_path(root:&Path)->String { crate::bibliography::search_path(root) }
 pub fn build(request: Request<'_>, cancel: &Cancellation) -> Result<Outcome, String> {
-    build_inner(request, cancel, None, STALL_LIMIT, None)
+    build_inner(request, cancel, None, None, STALL_LIMIT, None)
 }
 /// Same build with a shorter freeze limit, so tests need not wait minutes.
 #[doc(hidden)]
 pub fn build_with_stall_limit(
     request: Request<'_>,
     cancel: &Cancellation,
+    settled: Option<&Settled>,
     limit: Duration,
 ) -> Result<Outcome, String> {
-    build_inner(request, cancel, None, limit, None)
+    build_inner(request, cancel, None, settled, limit, None)
 }
 pub fn build_with_profiles(
     request: Request<'_>,
     cancel: &Cancellation,
     profiles: &CompilerProfiles,
 ) -> Result<Outcome, String> {
-    build_inner(request, cancel, Some(profiles), STALL_LIMIT, None)
+    build_inner(request, cancel, Some(profiles), None, STALL_LIMIT, None)
 }
 /// Development observer for a future provisional view. Ordinary builds do
 /// not read the first PDF and retain the existing final-result contract.
@@ -217,12 +219,23 @@ pub fn build_with_preview(
     profiles: Option<&CompilerProfiles>,
     preview: &mut dyn FnMut(UnverifiedPreview),
 ) -> Result<Outcome, String> {
-    build_inner(request, cancel, profiles, STALL_LIMIT, Some(preview))
+    build_inner(request, cancel, profiles, None, STALL_LIMIT, Some(preview))
+}
+/// Compile an edited copy of a project from the settled files of its last build.
+/// The result meets the same convergence rule as a build from an empty folder.
+pub fn build_from_settled(
+    request: Request<'_>,
+    cancel: &Cancellation,
+    profiles: &CompilerProfiles,
+    settled: Option<&Settled>,
+) -> Result<Outcome, String> {
+    build_inner(request, cancel, Some(profiles), settled, STALL_LIMIT, None)
 }
 fn build_inner(
     request: Request<'_>,
     cancel: &Cancellation,
     profiles: Option<&CompilerProfiles>,
+    settled: Option<&Settled>,
     stall_limit: Duration,
     mut preview: Option<&mut dyn FnMut(UnverifiedPreview)>,
 ) -> Result<Outcome, String> {
@@ -266,12 +279,19 @@ fn build_inner(
     );
     for key in ["BIBINPUTS","BSTINPUTS"] {environment.insert(key.into(),bibliography_search_path(&receipt.directory));}
     receipt.environment = environment.clone();
+    let settled = settled.filter(|settled| settled.matches(&receipt));
     let version_started = Instant::now();
     let mut expected_runtime = None;
     let (version, miktex) = if let Some(profile) = profiles.and_then(|p| p.take(&receipt)) {
         timings.version_reused = true;
         expected_runtime = Some(profile.runtime);
         (profile.version, profile.miktex)
+    } else if let Some(settled) = settled {
+        // Builds that run together share one identification. The first run
+        // still has to report the same engine and format.
+        timings.version_reused = true;
+        expected_runtime = Some(settled.runtime.clone());
+        (settled.version.clone(), settled.miktex)
     } else {
         let version_args = vec!["--version".into()];
         let version = process::run(
@@ -331,6 +351,12 @@ fn build_inner(
     }
     args.push(request.main.into());
     receipt.arguments = args.clone();
+    let mut settled = settled.filter(|settled| settled.same_arguments(&args));
+    if settled.is_some_and(|settled| settled.restore(&mut receipt).is_err()) {
+        receipt.clear_outputs()?;
+        settled = None;
+    }
+    let mut discarded_runs = 0;
     let mut previous = None;
     let mut converged = false;
     let mut success = false;
@@ -343,7 +369,11 @@ fn build_inner(
     let mut matched_runtime_after_source_error = false;
     let mut restarted = false;
     let mut stalled = false;
-    for pass in 1..=MAX_PASSES {
+    for run in 1..=MAX_PASSES + usize::from(settled.is_some()) {
+        let pass = run - discarded_runs;
+        if pass > MAX_PASSES {
+            break;
+        }
         cancel.check()?;
         let verify_started = Instant::now();
         receipt.verify()?;
@@ -368,6 +398,20 @@ fn build_inner(
             timings.first_pass_seconds = pass_seconds;
         }
         cancel.check()?;
+        let mut unchanged = false;
+        // A second freeze ends the build, whichever files it started from.
+        let frozen_again = output.stalled && restarted;
+        if let Some(settled) = settled.take().filter(|_| !frozen_again) {
+            // Old auxiliary files can break an edited source or outlive the
+            // command that wrote them. Neither may affect this result.
+            if !output.success || !settled.all_rewritten(&receipt.directory)? {
+                restarted |= output.stalled;
+                receipt.clear_outputs()?;
+                discarded_runs = 1;
+                continue;
+            }
+            unchanged = settled.unchanged(&receipt.directory)?;
+        }
         receipt.passes = pass;
         // Per-process capture is bounded; keep this build's aggregate bounded too.
         log.push_str(&format!(
@@ -449,8 +493,7 @@ fn build_inner(
                 Fingerprint::file(&receipt.directory.join(name))?,
             );
         }
-        if pass >= 2
-            && previous.as_ref() == Some(&state)
+        if (unchanged || pass >= 2 && previous.as_ref() == Some(&state))
             && !discovered
             && !bibliography_ran
             && !rerun_requested(&output.text)

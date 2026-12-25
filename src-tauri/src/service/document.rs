@@ -689,7 +689,10 @@ impl Backend {
         if let Some(record) = &mut attempt {
             record.source(&request);
         }
-        let result = self.compile_inner(&request, &lease, preview)?;
+        let result = match &plan {
+            Some(plan) => self.compile_candidate(plan, &request, &lease)?,
+            None => self.compile_inner(&request, lease.id, &lease.cancel, None, preview)?,
+        };
         if let Some(record) = &mut attempt {
             record.compiled(&result, result.ok && result.verification_eligible && plan.is_some());
         }

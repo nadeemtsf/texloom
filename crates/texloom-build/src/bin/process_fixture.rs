@@ -14,16 +14,16 @@ fn compile(mode: &str) {
     match mode {
         "freeze-first" if launch == 1 => freeze(),
         "freeze-starting" => freeze(),
-        "freeze-writing" => {
+        "freeze-writing" | "freeze-writing-first" if mode == "freeze-writing" || launch == 1 => {
             std::fs::write(".out/preview.aux", b"partial").unwrap();
             println!("fixture-partial-output");
             freeze();
         }
         _ => {}
     }
-    std::fs::write(".out/preview.log", b"This is fixture TeX\n").unwrap();
+    std::fs::write(".out/preview.log", b"This is fixture TeX (TeX Live)\n").unwrap();
     std::fs::write(".out/preview.aux", b"complete").unwrap();
-    std::fs::write(".out/preview.fls", b"INPUT main.tex\n").unwrap();
+    std::fs::write(".out/preview.fls", b"INPUT main.tex\nOUTPUT .out/preview.aux\n").unwrap();
     std::fs::write(".out/preview.pdf", b"%PDF-1.7 fixture").unwrap();
     println!("fixture-pass");
 }

@@ -23,6 +23,44 @@ cargo run --locked --release -p texloom-build --example compile_profile -- (Join
 python research/tools/compare_compile_profiles.py $output.FullName (Join-Path $output.FullName 'summary.json') --pages
 ```
 
+## Starting typed edits from settled files
+
+A typed text edit starts its builds from the accepted build's auxiliary files.
+[The engine recipe](BUILD-SERVICE.md#engine-recipe) lists what a single pass has
+to prove before it counts as final.
+
+A release build of the Rust service timed two edits in each of three one-page
+documents, from the visual compile request to its approval. Three rounds
+alternated the arms on Windows 11 Pro (build 26300) with an Intel i7-11370H.
+Both arms ran TeX one process at a time.
+
+| Document | Empty auxiliary state, median (s) | Settled files, median (s) |
+| --- | ---: | ---: |
+| pdfLaTeX résumé | 8.57 | 4.83 |
+| pdfLaTeX letter | 7.28 | 4.07 |
+| XeLaTeX letter | 11.71 | 6.42 |
+
+Every candidate settled in one pass instead of two. Edits that change a heading,
+reference or page break still need more. The timings exclude typing, PDF.js
+preparation and display.
+
+## Compiling an edit and its proofs side by side
+
+A typed text edit with pdfLaTeX or XeLaTeX compiles its candidate and marked
+proof PDFs at the same time. The same runs as
+[above](#starting-typed-edits-from-settled-files) included a third arm that
+added this to the settled files.
+
+| Document | One process at a time, median (s) | Side by side, median (s) |
+| --- | ---: | ---: |
+| pdfLaTeX résumé | 4.83 | 2.70 |
+| pdfLaTeX letter | 4.07 | 2.30 |
+| XeLaTeX letter | 6.42 | 3.30 |
+
+Together with the settled files, approval took between 28% and 32% of its
+earlier time. Every arm approved every edit. Peak memory was not measured. Up to
+three TeX processes now run at once, each under the existing 2 GiB limit.
+
 ## Reusing the verified proof for the same passage
 
 After Texloom commits an inline edit, the accepted build retains its tagged

@@ -162,10 +162,10 @@ test('Ctrl+T respects dialogs, composition and repeats, then Ctrl+W closes only 
   const sessions = new ProjectSessions();
   const first = projectFixture('first', 4);
   sessions.remember(first.project, first.client);
-  const calls = [];
+  const calls = [], newButton = {};
   let dialogs = [], pending = false;
   const tabs = sessions.createTabControls({
-    document: { querySelectorAll: () => dialogs }, eventWindow: {addEventListener() {}},
+    document: { querySelectorAll: () => dialogs }, eventWindow: {addEventListener() {}}, newButton,
     openTab() { calls.push('new'); pending = true; },
     closeNewTab() { if (!pending) return false; calls.push('dismiss'); pending = false; return true; },
     onHome: () => pending, close: id => calls.push(id),
@@ -183,4 +183,6 @@ test('Ctrl+T respects dialogs, composition and repeats, then Ctrl+W closes only 
   key({key: 'w', repeat: true});
   assert.deepEqual(calls, ['new', 'dismiss']);
   assert.equal(sessions.active.project.id, 'first');
+  newButton.onclick();
+  assert.deepEqual(calls, ['new', 'dismiss', 'new']);
 });

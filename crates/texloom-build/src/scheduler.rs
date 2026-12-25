@@ -5,13 +5,17 @@ use std::sync::{
 };
 
 #[derive(Clone, Default)]
-pub struct Cancellation(Arc<AtomicBool>);
+pub struct Cancellation(Arc<AtomicBool>, Option<Arc<Cancellation>>);
 impl Cancellation {
+    /// Stops with this job, and can also be stopped without stopping it.
+    pub fn child(&self) -> Self {
+        Self(Arc::default(), Some(Arc::new(self.clone())))
+    }
     pub fn cancel(&self) {
         self.0.store(true, Ordering::Release);
     }
     pub fn cancelled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.0.load(Ordering::Acquire) || self.1.as_ref().is_some_and(|parent| parent.cancelled())
     }
     pub fn check(&self) -> Result<(), String> {
         if self.cancelled() {
@@ -61,7 +65,8 @@ struct Shared {
     changed: Condvar,
 }
 
-/// Serialize compiler processes and keep only the newest request per project.
+/// Run one compile job at a time and keep only the newest request per project.
+/// A job for a visual text edit can run its private proof builds side by side.
 /// A new tab's compilation waits its turn without cancelling another tab.
 #[derive(Clone, Default)]
 pub struct Scheduler(Arc<Shared>);
@@ -181,6 +186,15 @@ mod tests {
         drop(active);
         let next = worker.join().unwrap();
         assert!(!next.cancel.cancelled());
+    }
+    #[test]
+    fn a_child_stops_with_its_job_but_cannot_stop_it() {
+        let job = Cancellation::default();
+        let (first, second) = (job.child(), job.child());
+        first.cancel();
+        assert!(first.cancelled() && !second.cancelled() && !job.cancelled());
+        job.cancel();
+        assert!(second.cancelled() && second.child().cancelled());
     }
     #[test]
     fn project_cancellation_does_not_cancel_another_project() {

@@ -72,6 +72,7 @@ Invoke-Check 'three-engine-protected-text' 'node' @('scripts/protected-text-proo
 $env:TEXLOOM_NATIVE_CORPUS=Join-Path $env:TEXLOOM_PROOF_REPORT_DIR 'compiled'
 Invoke-Check 'native-three-engine-corpus' 'cargo' @('test','--locked','-p','texloom-build','--test','engine_worker_corpus','--','--ignored','--nocapture')
 Invoke-Check 'three-engine-build-corpus' 'cargo' @('test','--locked','-p','texloom-build','--test','engine_corpus','--','--ignored','--nocapture')
+Invoke-Check 'three-engine-settled-builds' 'cargo' @('test','--locked','-p','texloom-build','--test','settled','--','--ignored')
 Invoke-Check 'bibliography' 'cargo' @('test','--locked','-p','texloom-build','--test','bibliography','--','--ignored','--nocapture')
 Invoke-Check 'windows-build' 'npm.cmd' @('run','desktop:build','--','--no-bundle','--target','x86_64-pc-windows-msvc')
 Invoke-Check 'portable-package' (Join-Path $PSHOME 'pwsh.exe') @('-NoProfile','-ExecutionPolicy','Bypass','-File','scripts/ci-package.ps1','-ArtifactRoot',(Join-Path $ArtifactRoot 'portable'))
